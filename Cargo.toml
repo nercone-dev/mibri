@@ -1,0 +1,84 @@
+[workspace]
+resolver = "3"
+members = [".", "crates/mibri-macros"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/nercone-dev/mibri"
+
+[workspace.lints.clippy]
+# Acronyms are written in capitals (GPU, SPIRV, MSL).
+upper_case_acronyms = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[package]
+name = "mibri"
+description = "A fast, high-performance, and versatile library for GPU-based image rendering and high-speed parallel computation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["gpu", "compute", "graphics", "vulkan", "metal"]
+categories = ["graphics", "hardware-support", "rendering", "concurrency"]
+
+[features]
+default = ["cpu", "vulkan", "cuda", "hip", "metal", "surface"]
+# Every backend is found at run time: none needs an SDK to build, and one whose
+# driver is missing is simply not listed.
+cpu = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "dep:rayon"]
+vulkan = ["dep:ash", "dep:gpu-allocator", "dep:spirv"]
+cuda = ["dep:libloading"]
+hip = ["dep:libloading"]
+metal = ["dep:objc2", "dep:objc2-metal", "dep:objc2-foundation", "dep:block2"]
+# Presenting to windows.
+surface = ["dep:raw-window-handle", "dep:objc2-quartz-core", "dep:objc2-core-foundation"]
+
+[dependencies]
+mibri-macros = { path = "crates/mibri-macros", version = "0.1.0" }
+bytemuck = { version = "1.25", features = ["min_const_generics"] }
+half = { version = "2.7", features = ["bytemuck"] }
+spirv = { version = "0.4", optional = true }
+cranelift-codegen = { version = "0.139", optional = true }
+cranelift-frontend = { version = "0.139", optional = true }
+cranelift-jit = { version = "0.139", optional = true }
+cranelift-module = { version = "0.139", optional = true }
+cranelift-native = { version = "0.139", optional = true }
+rayon = { version = "1.11", optional = true }
+libloading = { version = "0.9", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"], optional = true }
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"], optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-metal = { version = "0.3", optional = true }
+objc2-quartz-core = { version = "0.3", optional = true }
+objc2-core-foundation = { version = "0.3", optional = true }
+
+[lints]
+workspace = true
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dev-dependencies]
+winit = "0.30"
+
+[[example]]
+name = "window"
+required-features = ["surface"]

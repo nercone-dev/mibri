@@ -1,0 +1,72 @@
+# Mibri
+
+A fast, high-performance, and versatile library for GPU-based image rendering and high-speed parallel computation.
+
+A kernel or shader is a Rust function in your program. Mibri compiles it at run
+time for the device it runs on: a CPU, or a GPU through Vulkan, CUDA, HIP (ROCm)
+or Metal.
+
+```rust
+use mibri::prelude::*;
+
+#[kernel]
+fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    let i = Global::id().x;
+    y[i] = a * x[i] + y[i];
+}
+
+fn main() -> mibri::Result<()> {
+    let device = Device::new()?; // the best device of this machine
+    let x = device.buffer_from(&[1.0f32, 2.0, 3.0])?;
+    let y = device.buffer_from(&[10.0f32, 20.0, 30.0])?;
+
+    device.run(axpy(2.0, &x, &y), 3)?;
+    assert_eq!(y.read()?, [12.0, 24.0, 36.0]);
+    Ok(())
+}
+```
+
+- **One source.** Kernels, shaders, buffers, textures and queues work the same on
+  every backend. Devices without rendering hardware of their own (CPU, CUDA and
+  HIP) draw with a rasterizer that is itself written as Mibri kernels.
+- **Nothing to install for building.** No SDK, no shader compiler, no build
+  script. Drivers are looked for at run time, and a program without any still
+  runs on the CPU.
+- **Safe by default.** Indices are kept inside of buffers, buffers live as long as
+  work uses them, and commands wait for the ones they depend on.
+- **Fast.** Kernels are compiled for the constants and types they are used with.
+  Matrix units (Apple GPUs, Vulkan cooperative matrices, AMD WMMA), subgroups,
+  half floats, packed dot products and 64-bit atomics are within reach of
+  portable code.
+- **Algorithms included.** Reductions, running sums, sorting and matrix products.
+
+## Backends
+
+| Backend | Runs on | Needs at run time |
+|---|---|---|
+| Metal | macOS, iOS | Nothing |
+| Vulkan | Linux, Windows, Android, FreeBSD | A driver for Vulkan 1.3 |
+| CUDA | Linux, Windows | NVIDIA's driver |
+| HIP | Linux, Windows | ROCm's HIP runtime with HIPRTC |
+| CPU | AArch64 and x86-64 | Nothing |
+
+[docs/platforms.md](docs/platforms.md) says what was tested on which hardware, and
+where backends differ.
+
+## Using it
+
+```bash
+cargo add mibri
+```
+
+Each backend is a feature (`cpu`, `vulkan`, `cuda`, `hip`, `metal`), and so is
+showing pictures in windows (`surface`). All are on by default. Rust 1.95 or newer
+is required.
+
+- [docs/](docs/README.md): how to use Mibri.
+- [examples/](examples/): a window with a triangle, and a benchmark of your devices.
+- [.docs/](.docs/architecture.md): how Mibri works inside, and why it is that way.
+
+## License
+
+MIT

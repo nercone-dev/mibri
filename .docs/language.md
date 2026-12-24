@@ -1,0 +1,84 @@
+# The kernel language and its representation
+
+## Staging
+
+`#[kernel] fn f(..)` becomes a function with the host's types that returns an
+`Invocation`: a key, the arguments, and a closure that records the body. The key holds
+the function's `TypeId` for its generic parameters, the values of the constants and the
+workgroup size. Equal keys mean equal kernels, so a device compiles each once.
+
+Recording runs the body with values of another stage: a `u32` of the kernel is an
+`Expr<u32>`, the number of a value in the representation. Rust's own operators work on
+these where they can be overloaded. What cannot be overloaded, the macros rewrite:
+
+| Source | Becomes |
+|---|---|
+| `a == b`, `a < b` | `Language::eq(a, b)`, ...: Rust's comparisons always give a `bool` |
+| `a && b` | A branch, unless `b` has no effects |
+| `if`, `match`, `while`, `for` | `Flow::...` with closures |
+| `x as T` | `Language::cast` |
+| `let mut x` | A variable of the kernel, with a `Place` |
+| `1`, `1.5` | `Language::integer`, `Language::float`, whose type follows from the use |
+| `s.field`, `v.x` on a variable | A part of the `Place`, so that it can be assigned to |
+
+A `Condition` is a `bool` or an `Expr<bool>`. With a `bool`, an `if` runs one closure and
+the kernel contains only that branch.
+
+`KernelType` ties a type to its value inside a kernel (`Value`) and to its place in
+memory (`Place`). Structures are split into scalars (`Leaf`) everywhere. The targets
+never see a structure, so that no target's layout rules matter.
+
+## Representation
+
+`ir::Kernel` is structured: blocks of statements with `If`, `For` and `While`, no
+jumps. MSL and C++ need structure, SPIR-V demands it, and the CPU translator finds from
+it which lanes are active. Values are scalars that are assigned once. Variables are
+separate (`LoadLocal`, `StoreLocal`), so there are no phi nodes.
+
+Vectors were considered and left out: every GPU of today computes with scalars, and
+vectors would double each translator.
+
+### Meaning
+
+Every operation has one meaning, which translators have to reach on their target:
+
+| | |
+|---|---|
+| Integers | Wrap. The builder makes division by zero give 0 and masks shifts |
+| Float to integer | Saturates, NaN gives 0 |
+| `Min`, `Max` | A NaN loses |
+| `Fma` | Rounds once. Contraction of `a * b + c` happens in the builder and nowhere else; translators turn the target's own contraction off |
+| `f16` | Rounded when stored, converted or reinterpreted. In between a target without `f16` keeps the precision of `f32` |
+| Subgroup operations | All lanes that exist take part |
+| `Discard` | The pixel is not written, but the invocation goes on, so that derivatives of its neighbours stay right |
+
+The PTX translator forms subgroup operations over the lanes that exist and not over
+`activemask`, which may change when the hardware splits a warp. This is why all lanes
+have to reach them.
+
+Where a target's `sin`, `exp` or `pow` is missing or differs too much, `Math` has
+polynomials written in the kernel language (`Target::own_math`).
+
+### Builder
+
+The builder folds constants, simplifies (`x * 1`, `x + 0`), forms `Fma`, and tracks
+upper limits of indices to leave out bounds checks.
+
+### Optimizer
+
+It does what the targets' own compilers do not do or do late: equal computations are
+done once, computations leave loops they do not depend on, variables whose value is
+known are not read, writes nobody reads are dropped. It never moves a computation out
+of an `if`. The CPU gains most, since Cranelift is a fast compiler with few loop
+optimizations: unrolled polynomials became three times as fast when variables
+stopped going through a blend with the mask of active lanes.
+
+### Validator
+
+It checks types, visibility, placement, stages and that arrays, arguments and tiles exist. It
+cannot check addresses: a pointer without a bound may lead anywhere. This is why reaching
+the builder from outside of the crate (`Builder::access`) is `unsafe`.
+
+It runs on every kernel. Its most useful finding is a value that is used outside of the
+closure it was computed in, which safe code can do by smuggling an `Expr` through a
+`Cell`. Translators rely on it.

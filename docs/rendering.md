@@ -1,0 +1,155 @@
+# Rendering
+
+Shaders are written like [kernels](kernels.md). A vertex shader gives a position in
+clip space, and may give a value for the fragment shader as well. A fragment shader
+gives a colour, or a tuple of up to four, one for each target.
+
+```rust
+use mibri::prelude::*;
+
+#[vertex]
+fn corner(corners: &[Float2], colors: &[Float3]) -> (Float4, Float3) {
+    let i = Vertex::index();
+    (float4(corners[i].x, corners[i].y, 0.0, 1.0), colors[i])
+}
+
+#[fragment]
+fn colored(#[input] color: Float3) -> Float4 {
+    color.extend(1.0)
+}
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let corners = device.buffer_from(&[Float2::new(-1.0, -1.0), Float2::new(3.0, -1.0), Float2::new(-1.0, 3.0)])?;
+let colors = device.buffer_from(&[Float3::new(1.0, 0.0, 0.0); 3])?;
+let picture = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, 64, 64).target())?;
+
+let mut commands = device.commands();
+commands.render(&Targets::new(&picture, Load::Clear([0.0; 4])), |pass| {
+    pass.draw(corner(&corners, &colors), colored(), DrawState::default(), 0..3, 0..1)
+})?;
+commands.submit()?;
+assert_eq!(picture.read(0)?[..4], [255, 0, 0, 255]);
+# Ok(())
+# }
+```
+
+There are no vertex formats or binding numbers: a vertex shader reads its buffers
+itself, with `Vertex::index()` and `Vertex::instance()`.
+
+## Coordinates
+
+They are the same on every backend:
+
+- Clip space: x to the right, y **up**, depth from 0 (near) to 1 (far), all divided by w.
+- Pixels and textures: (0, 0) is the top left corner.
+- Pixel centres lie at one half. `FragmentInput::position()` gives them, the depth,
+  and `1 / w`.
+
+## Draws
+
+`pass.draw` takes the shaders, a `DrawState`, a range of vertices and one of
+instances. `pass.draw_indexed` takes the vertices' indices from a buffer. `DrawState`
+says how colours are blended (`Blend`), whether and how the depth is tested
+(`DepthTest`), which side of triangles is left out (`Cull`) and how vertices make
+triangles (`Topology`). In a strip the index `u32::MAX` is reserved: some devices start a new
+strip there. `pass.scissor` limits the following draws to a rectangle.
+
+Draws take effect in order, also where they overlap in a pixel.
+
+`Shader::discard()` keeps a pixel from being written, and `Shader::set_depth` replaces
+its depth, which needs a depth target. Shaders read buffers and sample textures, but cannot write to them.
+
+Integers passed from the vertex to the fragment shader are not interpolated: the
+first vertex of the triangle decides. `f32` values are interpolated with perspective.
+All of them together may have 60 numbers of 32 bits.
+
+## Targets
+
+`Targets` names the textures a pass draws to: up to four colours and a depth, with
+what happens to their old contents (`Load::Clear` or `Load::Keep`). `ColorTarget`
+draws to a mip level or layer of a texture. A texture with four samples per pixel
+gives smooth edges, and `resolve` averages it into a plain one at the end of the pass.
+
+## Textures
+
+```rust
+use mibri::prelude::*;
+
+#[kernel]
+fn shrink(from: Texture2D, sampler: Sampler, to: StorageTexture2D) {
+    let at = Global::id().xy;
+    let size = to.size();
+    let place = float2(at.x as f32 + 0.5, at.y as f32 + 0.5) / float2(size.x as f32, size.y as f32);
+    to.store(at, from.sample_level(sampler, place, 0.0));
+}
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let large = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, 2, 2))?;
+large.write(0, &[[0, 0, 0, 0], [100; 4], [100; 4], [200; 4]].concat())?;
+let small = device.texture(TextureDescriptor::new(TextureFormat::RGBA32Float, 1, 1).storage())?;
+let sampler = device.sampler(SamplerDescriptor::LINEAR)?;
+device.run(shrink(&large, &sampler, &small), [1, 1])?;
+
+let texels = small.read(0)?;
+let red = f32::from_ne_bytes([texels[0], texels[1], texels[2], texels[3]]);
+assert!((red - 100.0 / 255.0).abs() < 0.01);
+# Ok(())
+# }
+```
+
+| Parameter | Texture |
+|---|---|
+| `Texture2D` | `TextureDescriptor::new(format, width, height)` |
+| `Texture2DArray` | `.array(layers)` |
+| `Texture3D` | `.volume(depth)` |
+| `TextureCube` | `.cube()` |
+| `StorageTexture2D` | `.storage()`, which kernels can write |
+
+`sample` chooses the mip level by itself, which only fragment shaders can do. Kernels
+and vertex shaders use `sample_level`. `load` reads a texel without a sampler; outside
+of the texture it gives zero.
+
+Storage textures have the formats `RGBA8Unorm`, `R16Float`, `RGBA16Float`, `R32Float`
+or `RGBA32Float`. A kernel can read a texel and then write it, but what it reads after a
+write, its own or another invocation's, is undefined until the kernel has ended: GPUs
+keep texels in caches of their own. Use a buffer for such work.
+
+sRGB formats hold colours as screens want them; shaders always see
+and give linear ones. Textures of 32-bit floats can only be filtered linearly, and resolved,
+where `DeviceInfo::float32_filter` is true.
+
+`Texture::handle` and `Sampler::handle` give a `Handle` that fits into buffers and
+structures, so that one draw can choose among any number of textures. In the kernel,
+`handle.open()` gives the texture. As for [pointers](kernels.md#pointers) this is
+`unsafe`: the texture has to be alive, and the invocation told about it with
+`uses_texture` or `uses_sampler`.
+
+## Windows
+
+`Surface` shows pictures in a window of any library that implements
+[raw-window-handle](https://docs.rs/raw-window-handle), such as winit:
+
+```rust,ignore
+let mut surface = Surface::new(&device, window.clone(), width, height)?;
+// For each redraw:
+if let Some(frame) = surface.frame()? {
+    let mut commands = device.commands();
+    commands.render(&Targets::new(&frame.texture, Load::Clear([0.0; 4])), |pass| { /* ... */ })?;
+    commands.submit()?;
+    surface.present(frame)?;
+}
+```
+
+Call `resize` when the window changes its size. [examples/window.rs](../examples/window.rs)
+is a complete program.
+
+CPU, CUDA and HIP devices have no way to a window. Their frames are copied to a Metal
+or Vulkan device that has one, which costs time for each frame.
+
+## Not available
+
+Points and lines, geometry and tessellation shaders, stencil buffers, draws whose size
+comes from a buffer, and writing to memory from shaders. Lines and points are drawn
+as triangles; the rest is usually better done by a kernel.

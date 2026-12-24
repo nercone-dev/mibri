@@ -1,0 +1,153 @@
+use crate::backend::SurfaceObject;
+use crate::device::{BackendKind, Device, DeviceKind, DeviceOptions};
+use crate::error::{Error, Result};
+use crate::ir::TextureModel;
+use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureMemory, TextureStorage};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::any::Any;
+use std::fmt;
+
+/// The contents of a window.
+///
+/// Devices that have no way to a window of their own (CPU, CUDA and HIP) draw
+/// to a texture, which another device brings to the window.
+pub struct Surface {
+    // Dropped in this order: the surface has to go before its window.
+    object: Box<dyn SurfaceObject>,
+    /// The device that owns `object`.
+    presenter: Device,
+    device: Device,
+    size: [u32; 2],
+    vsync: bool,
+    canvas: Option<Texture>,
+    /// The frame that can be presented.
+    current: Option<TextureMemory>,
+    _window: Box<dyn Any + Send + Sync>,
+}
+
+impl fmt::Debug for Surface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Surface").field("size", &self.size).field("vsync", &self.vsync).finish_non_exhaustive()
+    }
+}
+
+/// The image a window shows next.
+#[derive(Debug)]
+pub struct Frame {
+    /// What to draw to: a render target.
+    pub texture: Texture,
+    shown: Texture,
+}
+
+impl Surface {
+    /// Connects a device to a window, which the surface keeps: an
+    /// `Arc<winit::window::Window>`, for example. Some systems want this to
+    /// happen on the main thread.
+    pub fn new<W>(device: &Device, window: W, width: u32, height: u32) -> Result<Self>
+    where
+        W: HasDisplayHandle + HasWindowHandle + Send + Sync + 'static,
+    {
+        let gone = |_| Error::Invalid("the window has no handle now".to_owned());
+        let display_handle = window.display_handle().map_err(gone)?.as_raw();
+        let window_handle = window.window_handle().map_err(gone)?.as_raw();
+        let presenter = if device.backend().target().textures == TextureModel::Hardware {
+            device.clone()
+        } else {
+            Self::presenter()?
+        };
+        // SAFETY: the window is kept until after the surface is dropped.
+        let object = unsafe { presenter.backend().surface(display_handle, window_handle) }?;
+        let mut surface = Self {
+            object,
+            presenter,
+            device: device.clone(),
+            size: [0; 2],
+            vsync: true,
+            canvas: None,
+            current: None,
+            _window: Box::new(window),
+        };
+        surface.resize(width, height)?;
+        Ok(surface)
+    }
+
+    fn presenter() -> Result<Device> {
+        let can_present = |b: BackendKind| matches!(b, BackendKind::Metal | BackendKind::Vulkan);
+        let info = Device::list().into_iter().find(|i| can_present(i.backend) && i.kind != DeviceKind::CPU);
+        let info = info.ok_or_else(|| Error::Unavailable("no device can draw to windows".to_owned()))?;
+        Device::open(&info, DeviceOptions::default())
+    }
+
+    /// The format of the frames, which pipelines are made for by themselves.
+    pub fn format(&self) -> TextureFormat {
+        self.object.format()
+    }
+
+    /// Width and height of the frames in pixels.
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Has to be called when the window changed its size. A size of zero, as
+    /// of a minimized window, is remembered but gives no frames.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.size = [width, height];
+        self.canvas = None;
+        self.current = None;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.presenter.wait()?;
+        self.object.configure(width, height, self.vsync)
+    }
+
+    /// Whether frames wait for the display, which they do at first.
+    pub fn set_vsync(&mut self, vsync: bool) -> Result<()> {
+        self.vsync = vsync;
+        let [width, height] = self.size;
+        self.resize(width, height)
+    }
+
+    /// The next frame to draw. `None` if the window cannot show one now, for
+    /// example because it is minimized; try again at the next redraw.
+    pub fn frame(&mut self) -> Result<Option<Frame>> {
+        let [width, height] = self.size;
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let image = match self.object.acquire()? {
+            Some(image) => image,
+            None => {
+                self.resize(width, height)?;
+                let Some(image) = self.object.acquire()? else { return Ok(None) };
+                image
+            }
+        };
+        let descriptor = TextureDescriptor::new(self.object.format(), width, height).target();
+        let memory = TextureMemory { descriptor, storage: TextureStorage::Object(image) };
+        self.current = Some(memory.clone());
+        let shown = Texture { device: self.presenter.clone(), memory };
+        let texture = if self.presenter.is(&self.device) {
+            shown.clone()
+        } else {
+            match &self.canvas {
+                Some(canvas) => canvas.clone(),
+                None => self.canvas.insert(self.device.texture(descriptor)?).clone(),
+            }
+        };
+        Ok(Some(Frame { texture, shown }))
+    }
+
+    /// Shows a frame after everything submitted to the device's own queue. Only
+    /// the last frame since the last [`resize`](Self::resize) can be shown.
+    pub fn present(&mut self, frame: Frame) -> Result<()> {
+        if !self.current.take().is_some_and(|current| current.is(&frame.shown.memory)) {
+            return Err(Error::Invalid("the frame is not the last one the surface gave".to_owned()));
+        }
+        if !self.presenter.is(&self.device) {
+            let texels = frame.texture.read(0)?;
+            frame.shown.write(0, &texels)?;
+        }
+        self.object.present(&**self.presenter.own_queue().object())
+    }
+}

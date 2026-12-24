@@ -1,0 +1,41 @@
+name: Release
+
+# Runs for a vX.Y.Z tag that is pushed or a release that is published: the tests, then
+# nercone-dev/workflows' release, which writes the version into the manifest and
+# publishes both crates to crates.io.
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/test.yml
+
+  release:
+    name: Release
+    needs: test
+    permissions:
+      contents: write
+    uses: nercone-dev/workflows/.github/workflows/release.yml@main
+    with:
+      version: true
+      version-files: Cargo.toml
+      publish-rust: true
+      # mibri needs mibri-macros, so both are published, in this order.
+      rust-publish-args: --workspace
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}

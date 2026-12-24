@@ -1,0 +1,106 @@
+# Backends
+
+A backend implements the traits of `src/backend.rs`. Work reaches a queue as a list of
+`Command`s with `Command::Barrier` where one has to wait for another. Submissions are
+numbered; `Fence` is such a number.
+
+The argument block starts with 16 bytes (the size of the dispatch or of the target),
+followed by the parameters. A buffer is `{ address: u64, length: u32, padding: u32 }`.
+
+A device starts only so many workgroups at once (`Target::max_groups`). `Commands` splits
+larger dispatches and passes on where each part starts. Vulkan's `vkCmdDispatchBase` cannot do
+this: its base has to keep to the same limit.
+
+## CPU
+
+`compile/native` translates to Cranelift. A subgroup is one call of the compiled
+function, and each value is a vector with a part for each lane.
+
+- `Analysis` finds values that are the same in all lanes (kept as one scalar) or grow
+  by a constant from lane to lane (indices, so that memory is read as whole vectors).
+- Branches on values that differ between lanes run both ways with a mask of active
+  lanes. Loops keep a mask of lanes that are still inside. A variable that lives in one
+  block needs no mask when written, because lanes outside of the block never see it.
+- A barrier splits the function: it returns a number for where to go on, and the caller
+  runs all subgroups of the workgroup up to the barrier before the next part. Values that
+  are needed after a barrier live in a context in memory (`Spans`). Threads for each
+  invocation or fibers were considered; both cost much more for each barrier.
+- Halves are held as `f32` and rounded when they are stored or converted, with integer
+  arithmetic that is the same on every processor.
+- `f64` becomes `f16` by way of an `f32` whose last bit remembers that something was lost
+  (rounding to odd). Without it the value would be rounded twice.
+
+Cranelift was chosen over LLVM because it is a crate: nothing has to be installed, and it
+compiles a kernel in about a millisecond. LLVM would make better loops.
+
+Workgroups are handed out to rayon threads in parts. Each thread keeps its shared memory
+and contexts.
+
+## Metal
+
+- Needs the families Apple7 and Metal 3, for addresses of buffers (`gpuAddress`),
+  resource ids and SIMD-group functions.
+- Compute encoders use concurrent dispatch, with a memory barrier for each
+  `Command::Barrier`.
+- Textures and samplers are found by number in tables of `MTLResourceID` that are bound to
+  every encoder. Putting the resource id itself into a buffer as `u64` and
+  reinterpreting it in the shader was tried. It works for textures by accident of the
+  implementation and gives samplers without their mip filter and address mode.
+- Kernels are compiled with the math mode `Safe`: the others may assume that there are no
+  NaNs and may reorder sums.
+- A storage texture cannot be read reliably after a write in the same kernel, not even by the
+  same invocation: with `fence()`, and with `memory_coherence_device`, tests on an M5 still
+  read old texels where other threadgroups write next to them. The documentation calls it
+  undefined on every backend.
+- Depth textures are read through a view that gives (depth, 0, 0, 1), as on Vulkan.
+
+## Vulkan
+
+- Version 1.3 with scalar block layout, buffer addresses, descriptor indexing, timeline
+  semaphores, dynamic rendering and `synchronization2`.
+- Arguments go through push constants when they fit, and through a buffer otherwise.
+- One descriptor set holds all textures and samplers for the life of the device.
+- A pipeline fixes its subgroup size where the device allows it, because the kernel was
+  recorded for that size.
+- `VK_KHR_shader_fma` gives an `Fma` that rounds once. Without it GLSL's `Fma` is used, which
+  the specification allows to round twice.
+- Matrices use the Vulkan memory model, as their extension demands; other kernels the one of
+  GLSL, which every driver has.
+- Validation: `DeviceOptions::validation`. The tests turn it on.
+
+Known limit: copying from a render target on one queue while another queue samples it
+changes the image's layout under the sampling queue. Keeping every render target in the
+layout `GENERAL` would avoid this, and costs compression on hardware that Mibri wants to
+be fast on.
+
+Vulkan on Apple systems (MoltenVK) is not used: Metal is there.
+
+## CUDA and HIP
+
+`stream.rs` is generic over the few functions of the driver that both have, with nearly
+the same names. Each queue is a stream, which runs in order, so barriers need nothing.
+
+- **CUDA** gets PTX, which the driver itself compiles. NVRTC would need the toolkit to be
+  installed. GPUs older than `sm_70` are not listed: their lanes can only exchange values
+  while the whole warp is in step, which no kernel can be sure of.
+- ZLUDA accepts more than NVIDIA does. `atom.add.s64`, for example, does not exist, but ran.
+- **HIP** gets C++ through HIPRTC, which belongs to ROCm's runtime. It is compiled with
+  `-fno-strict-aliasing`, because one buffer can be seen as elements of several types. Generating AMD's
+  assembly would mean a compiler backend for each generation of GPUs.
+- There is no indirect dispatch: the submitting thread waits and reads the size.
+- Textures live in plain memory in packed rows, and sampling is code (`texels.rs`). CUDA's
+  texture units have no half-pixel exactness, and arrays could not be written by the
+  rasterizer in the same way on both.
+- Writes from the host to buffers that several queues use are ordered by
+  `Device::last_upload`.
+
+A fault in a CUDA kernel makes the driver refuse everything afterwards. Mibri reports the
+error from then on and does not try to recover, because all buffers are lost.
+
+## Adding a backend
+
+1. Add a variant to `BackendKind` and a feature to `Cargo.toml`.
+2. Describe the target in an `ir::Target`: subgroup size, types, textures, tiles.
+3. Write a translator, or use one that exists.
+4. Implement the traits, and add the backend to `Backends`.
+5. Run the tests with `MIBRI_BACKEND` set to it. They have no other list of backends.

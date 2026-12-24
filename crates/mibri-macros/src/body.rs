@@ -1,0 +1,787 @@
+use proc_macro2::{Ident, Span, TokenStream};
+use quote::{quote, quote_spanned};
+use std::collections::HashMap;
+use syn::spanned::Spanned;
+use syn::{Attribute, BinOp, Block, Error, Expr, Lit, Local, Member, Pat, Result, Stmt, Type, UnOp};
+
+/// What a name of the kernel stands for.
+#[derive(Clone, Copy, PartialEq)]
+enum Name {
+    /// A value, or something of the host.
+    Value,
+    /// A variable: reading it is an operation of its own.
+    Variable,
+}
+
+/// What `return` means where it stands.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Return {
+    /// In a compute kernel it ends the invocation.
+    Kernel,
+    /// In a function it leaves the function, with a value or without.
+    Function,
+    /// Shaders give their result as the last expression.
+    Shader,
+    /// A closure runs as a part of the kernel around it.
+    Closure,
+}
+
+/// What `break` and `continue` leave.
+#[derive(Clone, Copy, PartialEq)]
+enum Loop {
+    Kernel,
+    /// Its body is repeated while the kernel is built.
+    Unrolled,
+    /// The body of a closure, which belongs to no loop.
+    Closure,
+}
+
+/// Turns the body of a kernel into code that records it.
+pub struct Translator {
+    scopes: Vec<HashMap<String, Name>>,
+    loops: Vec<Loop>,
+    returns: Return,
+    /// Whether the body has a `return`.
+    pub returned: bool,
+}
+
+impl Translator {
+    pub fn new(returns: Return) -> Self {
+        Self { scopes: vec![HashMap::new()], loops: Vec::new(), returns, returned: false }
+    }
+
+    /// The variable `return` writes the result of a function to.
+    pub fn result() -> Ident {
+        Ident::new("result", Span::mixed_site())
+    }
+
+    /// The `cfg`s among the attributes of a statement. Lints mean nothing in
+    /// what a kernel becomes; anything else would be lost without a word.
+    fn conditions(attributes: &[Attribute]) -> Result<TokenStream> {
+        let mut out = TokenStream::new();
+        for attribute in attributes {
+            let path = attribute.path();
+            if path.is_ident("cfg") {
+                out.extend(quote!(#attribute));
+            } else if !["allow", "expect", "warn", "deny", "doc", "unroll"].iter().any(|name| path.is_ident(name)) {
+                return Err(Error::new(attribute.span(), "this attribute has no meaning in a kernel"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn attributes(expr: &Expr) -> &[Attribute] {
+        macro_rules! of {
+            ($($kind:ident)*) => {
+                match expr {
+                    $(Expr::$kind(expr) => &expr.attrs,)*
+                    _ => &[],
+                }
+            };
+        }
+        of!(Array Assign Binary Block Break Call Cast Closure Continue Field ForLoop If Index Lit Loop Macro Match
+            MethodCall Paren Path Range Reference Repeat Return Struct Tuple Unary Unsafe While)
+    }
+
+    fn inside<R>(&mut self, kind: Loop, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.loops.push(kind);
+        let result = body(self);
+        self.loops.pop();
+        result
+    }
+
+    fn leave(&self, span: Span) -> Result<()> {
+        match self.loops.last() {
+            Some(Loop::Kernel) => Ok(()),
+            Some(Loop::Unrolled) => {
+                Err(Error::new(span, "an unrolled loop cannot be left: its body is repeated while the kernel is built"))
+            }
+            Some(Loop::Closure) | None => Err(Error::new(span, "there is no loop here to leave")),
+        }
+    }
+
+    pub fn declare_variable(&mut self, name: &syn::Ident) {
+        self.declare(name.to_string(), Name::Variable);
+    }
+
+    fn declare(&mut self, name: String, kind: Name) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, kind);
+        }
+    }
+
+    fn kind(&self, name: &Ident) -> Option<Name> {
+        let name = name.to_string();
+        self.scopes.iter().rev().find_map(|scope| scope.get(&name)).copied()
+    }
+
+    fn is_variable(&self, expr: &Expr) -> bool {
+        let Expr::Path(path) = expr else { return false };
+        path.path.get_ident().is_some_and(|name| self.kind(name) == Some(Name::Variable))
+    }
+
+    fn declare_pattern(&mut self, pattern: &Pat) {
+        match pattern {
+            Pat::Ident(p) => self.declare(p.ident.to_string(), Name::Value),
+            Pat::Tuple(p) => p.elems.iter().for_each(|p| self.declare_pattern(p)),
+            Pat::TupleStruct(p) => p.elems.iter().for_each(|p| self.declare_pattern(p)),
+            Pat::Slice(p) => p.elems.iter().for_each(|p| self.declare_pattern(p)),
+            Pat::Struct(p) => p.fields.iter().for_each(|f| self.declare_pattern(&f.pat)),
+            Pat::Type(p) => self.declare_pattern(&p.pat),
+            Pat::Reference(p) => self.declare_pattern(&p.pat),
+            Pat::Guard(p) => self.declare_pattern(&p.pat),
+            _ => {}
+        }
+    }
+
+    /// The statements of a block, without braces.
+    pub fn block(&mut self, block: &Block) -> Result<TokenStream> {
+        self.scopes.push(HashMap::new());
+        let mut out = TokenStream::new();
+        for (index, statement) in block.stmts.iter().enumerate() {
+            let last = index + 1 == block.stmts.len();
+            out.extend(self.statement(statement, last)?);
+        }
+        self.scopes.pop();
+        Ok(out)
+    }
+
+    fn statement(&mut self, statement: &Stmt, last: bool) -> Result<TokenStream> {
+        match statement {
+            Stmt::Local(local) => self.local(local),
+            Stmt::Item(item) => Ok(quote!(#item)),
+            Stmt::Expr(expr, end) => {
+                let conditions = Self::conditions(Self::attributes(expr))?;
+                if !conditions.is_empty() {
+                    // It may be gone, so it gives nothing.
+                    let expr = self.value(expr)?;
+                    return Ok(quote!(#conditions { let () = #expr; }));
+                }
+                if last && end.is_none() {
+                    return self.staged(expr);
+                }
+                let expr = self.value(expr)?;
+                Ok(quote!(#expr;))
+            }
+            Stmt::Macro(m) => {
+                let conditions = Self::conditions(&m.attrs)?;
+                let inner = &m.mac;
+                let expr = self.macro_call(inner);
+                Ok(if last && m.semi_token.is_none() { expr } else { quote!(#conditions { #expr; }) })
+            }
+        }
+    }
+
+    fn macro_call(&self, call: &syn::Macro) -> TokenStream {
+        if call.path.is_ident("host") {
+            let tokens = &call.tokens;
+            quote!({ #tokens })
+        } else {
+            quote!(#call)
+        }
+    }
+
+    fn local(&mut self, local: &Local) -> Result<TokenStream> {
+        let conditions = Self::conditions(&local.attrs)?;
+        let name = match &local.pat {
+            Pat::Type(typed) => &*typed.pat,
+            pattern => pattern,
+        };
+        if let Pat::Ident(name) = name
+            && !conditions.is_empty()
+        {
+            let kind = if name.mutability.is_some() { Name::Variable } else { Name::Value };
+            if self.kind(&name.ident).is_some_and(|before| before != kind) {
+                let message = "with `cfg` a name can only be declared again if both or none are `mut`";
+                return Err(Error::new(name.span(), message));
+            }
+        }
+        let (pattern, annotation) = match &local.pat {
+            Pat::Type(typed) => (&*typed.pat, Some(&*typed.ty)),
+            pattern => (pattern, None),
+        };
+        // `[T; N]` of a variable is the type of its initial value.
+        let element = match (annotation, &local.init) {
+            (Some(Type::Array(array)), Some(init)) if matches!(&*init.expr, Expr::Repeat(_)) => Some(&*array.elem),
+            _ => None,
+        };
+        let mutable = matches!(pattern, Pat::Ident(name) if name.mutability.is_some());
+        let host_type = annotation.is_some_and(|ty| !Types::is_kernel(ty)) && !(mutable && element.is_some());
+        let Some(init) = &local.init else {
+            let (Pat::Ident(name), Some(ty)) = (pattern, annotation) else {
+                return Err(Error::new(local.span(), "a variable without a value needs a type: `let x: f32;`"));
+            };
+            let ident = &name.ident;
+            self.declare(ident.to_string(), Name::Variable);
+            return Ok(quote!(#conditions let #ident = ::mibri::kernel::Flow::uninitialized::<#ty>();));
+        };
+        if init.diverge.is_some() {
+            return Err(Error::new(local.span(), "`let ... else` cannot be used in a kernel"));
+        }
+        if host_type {
+            let value = self.value(&init.expr)?;
+            if mutable {
+                return Err(Error::new(local.span(), "a value of the host cannot change in a kernel"));
+            }
+            self.declare_pattern(pattern);
+            return Ok(quote!(#conditions let #pattern: #annotation = #value;));
+        }
+        if mutable && let (Pat::Ident(name), Expr::Repeat(repeat)) = (pattern, &*init.expr) {
+            let (mut value, length) = (self.staged(&repeat.expr)?, self.value(&repeat.len)?);
+            if let Some(ty) = element {
+                value = quote!(::mibri::kernel::IntoValue::<#ty>::into_value(#value));
+            }
+            let ident = &name.ident;
+            self.declare(ident.to_string(), Name::Value);
+            return Ok(quote!(#conditions let #ident = ::mibri::kernel::Flow::array(#value, (#length) as u32);));
+        }
+        let mut value = self.staged(&init.expr)?;
+        if let Some(ty) = annotation {
+            value = quote_spanned!(init.expr.span()=> ::mibri::kernel::IntoValue::<#ty>::into_value(#value));
+        }
+        match pattern {
+            Pat::Ident(name) if name.mutability.is_some() => {
+                let ident = &name.ident;
+                self.declare(ident.to_string(), Name::Variable);
+                Ok(quote!(#conditions let #ident = ::mibri::kernel::Flow::variable(#value);))
+            }
+            Pat::Tuple(tuple) => {
+                let mut variables = TokenStream::new();
+                let mut elements = Vec::new();
+                for element in &tuple.elems {
+                    match element {
+                        Pat::Ident(name) if name.mutability.is_some() => {
+                            let ident = &name.ident;
+                            self.declare(ident.to_string(), Name::Variable);
+                            elements.push(quote!(#ident));
+                            variables.extend(quote!(#conditions let #ident = ::mibri::kernel::Flow::variable(#ident);));
+                        }
+                        element => {
+                            self.declare_pattern(element);
+                            elements.push(quote!(#element));
+                        }
+                    }
+                }
+                Ok(quote!(#conditions let (#(#elements,)*) = #value; #variables))
+            }
+            pattern => {
+                self.declare_pattern(pattern);
+                Ok(quote!(#conditions let #pattern = #value;))
+            }
+        }
+    }
+
+    /// An expression whose result is kept: a literal becomes a value of the
+    /// kernel whose type follows from its use.
+    pub fn staged(&mut self, expr: &Expr) -> Result<TokenStream> {
+        match expr {
+            Expr::Lit(literal) => Ok(Self::literal(&literal.lit, false).unwrap_or_else(|| quote!(#expr))),
+            Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => {
+                if let Expr::Lit(literal) = &*unary.expr
+                    && let Some(tokens) = Self::literal(&literal.lit, true)
+                {
+                    return Ok(tokens);
+                }
+                self.value(expr)
+            }
+            Expr::Paren(paren) => self.staged(&paren.expr),
+            Expr::Group(group) => self.staged(&group.expr),
+            Expr::Tuple(tuple) => {
+                let elements = tuple.elems.iter().map(|e| self.staged(e)).collect::<Result<Vec<_>>>()?;
+                Ok(quote!((#(#elements,)*)))
+            }
+            _ => self.value(expr),
+        }
+    }
+
+    fn literal(literal: &Lit, negative: bool) -> Option<TokenStream> {
+        let sign = negative.then(|| quote!(-));
+        let span = literal.span();
+        match literal {
+            Lit::Int(int) if int.suffix().is_empty() => {
+                Some(quote_spanned!(span=> ::mibri::kernel::Language::integer(#sign #int)))
+            }
+            Lit::Float(float) if float.suffix().is_empty() => {
+                Some(quote_spanned!(span=> ::mibri::kernel::Language::float(#sign #float)))
+            }
+            // Sizes only exist on the host.
+            Lit::Int(int) if matches!(int.suffix(), "usize" | "isize" | "u128" | "i128") => None,
+            Lit::Int(_) | Lit::Float(_) | Lit::Bool(_) => {
+                Some(quote_spanned!(span=> ::mibri::kernel::KernelType::constant(#sign #literal)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The place an expression names, if it names one.
+    fn place(&mut self, expr: &Expr) -> Result<Option<TokenStream>> {
+        Ok(match expr {
+            Expr::Path(_) if self.is_variable(expr) => Some(quote!(#expr)),
+            Expr::Index(index) => {
+                let base = match self.place(&index.expr)? {
+                    Some(place) => place,
+                    None => self.value(&index.expr)?,
+                };
+                let at = self.value(&index.index)?;
+                Some(quote_spanned!(expr.span()=> (#base).at(#at)))
+            }
+            Expr::Field(field) => match (self.place(&field.base)?, &field.member) {
+                (Some(base), Member::Named(name)) => match Swizzle::of(name) {
+                    Swizzle::Place => Some(quote_spanned!(expr.span()=> (#base).#name())),
+                    Swizzle::Value => None,
+                    Swizzle::None => Some(quote_spanned!(expr.span()=> (#base).#name)),
+                },
+                _ => None,
+            },
+            Expr::Paren(paren) => self.place(&paren.expr)?,
+            Expr::Group(group) => self.place(&group.expr)?,
+            Expr::Unary(unary) if matches!(unary.op, UnOp::Deref(_)) => self.place(&unary.expr)?,
+            _ => None,
+        })
+    }
+
+    fn condition(&mut self, expr: &Expr) -> Result<TokenStream> {
+        self.value(expr)
+    }
+
+    /// An expression as an operand: literals stay as they are.
+    pub fn value(&mut self, expr: &Expr) -> Result<TokenStream> {
+        let span = expr.span();
+        if let Some(place) = self.place(expr)? {
+            return Ok(quote_spanned!(span=> ::mibri::kernel::Variable::get(&#place)));
+        }
+        Ok(match expr {
+            Expr::Lit(_) | Expr::Path(_) | Expr::Const(_) => quote!(#expr),
+            Expr::Paren(paren) => {
+                let inner = self.value(&paren.expr)?;
+                quote_spanned!(span=> (#inner))
+            }
+            Expr::Group(group) => self.value(&group.expr)?,
+            Expr::Reference(reference) => match self.place(&reference.expr)? {
+                Some(place) if reference.mutability.is_some() => place,
+                _ => self.value(&reference.expr)?,
+            },
+            Expr::Binary(binary) => self.binary(binary)?,
+            Expr::Unary(unary) => {
+                let inner = self.value(&unary.expr)?;
+                match unary.op {
+                    UnOp::Deref(_) => inner,
+                    op => quote_spanned!(span=> (#op #inner)),
+                }
+            }
+            Expr::Assign(assign) => {
+                if matches!(&*assign.left, Expr::Infer(_)) {
+                    let right = self.value(&assign.right)?;
+                    return Ok(quote!(let _ = #right));
+                }
+                let place = self.assigned(&assign.left)?;
+                let right = self.value(&assign.right)?;
+                // The right side is computed first, as in Rust.
+                let value = Ident::new("value", Span::mixed_site());
+                quote_spanned!(span=> { let #value = #right; ::mibri::kernel::Variable::set(&#place, #value) })
+            }
+            Expr::Cast(cast) => {
+                let (inner, ty) = (self.value(&cast.expr)?, &cast.ty);
+                quote_spanned!(span=> ::mibri::kernel::Language::cast::<#ty, _>(#inner))
+            }
+            Expr::Field(field) => {
+                let base = self.value(&field.base)?;
+                match &field.member {
+                    Member::Named(name) if Swizzle::of(name) != Swizzle::None => quote_spanned!(span=> (#base).#name()),
+                    member => quote_spanned!(span=> (#base).#member),
+                }
+            }
+            Expr::Call(call) => {
+                let function = &call.func;
+                let arguments = self.arguments(&call.args)?;
+                quote_spanned!(span=> #function(#(#arguments),*))
+            }
+            Expr::MethodCall(call) => {
+                let (method, turbofish) = (&call.method, &call.turbofish);
+                let atomic = method.to_string().starts_with("atomic_");
+                let receiver = match self.place(&call.receiver)? {
+                    Some(place) if atomic => place,
+                    _ => self.value(&call.receiver)?,
+                };
+                let arguments = self.arguments(&call.args)?;
+                quote_spanned!(span=> (#receiver).#method #turbofish(#(#arguments),*))
+            }
+            Expr::If(conditional) => self.conditional(conditional)?,
+            Expr::Match(matched) => self.matched(matched)?,
+            Expr::ForLoop(for_loop) => self.for_loop(for_loop)?,
+            Expr::While(while_loop) => {
+                Self::no_label(&while_loop.label)?;
+                let condition = self.inside(Loop::Closure, |this| this.condition(&while_loop.cond))?;
+                let body = self.inside(Loop::Kernel, |this| this.block(&while_loop.body))?;
+                quote_spanned!(span=> ::mibri::kernel::Flow::while_loop(|| #condition, || { #body }))
+            }
+            Expr::Loop(endless) => {
+                Self::no_label(&endless.label)?;
+                let body = self.inside(Loop::Kernel, |this| this.block(&endless.body))?;
+                quote_spanned!(span=> ::mibri::kernel::Flow::while_loop(|| true, || { #body }))
+            }
+            Expr::Break(exit) => {
+                Self::no_target(exit.label.is_some() || exit.expr.is_some(), span)?;
+                self.leave(span)?;
+                quote_spanned!(span=> ::mibri::kernel::Flow::break_loop())
+            }
+            Expr::Continue(exit) => {
+                Self::no_target(exit.label.is_some(), span)?;
+                self.leave(span)?;
+                quote_spanned!(span=> ::mibri::kernel::Flow::continue_loop())
+            }
+            Expr::Return(exit) => self.exit(exit)?,
+            Expr::Block(block) => {
+                let body = self.block(&block.block)?;
+                quote_spanned!(span=> { #body })
+            }
+            Expr::Unsafe(block) => {
+                let body = self.block(&block.block)?;
+                quote_spanned!(span=> unsafe { #body })
+            }
+            Expr::Tuple(tuple) => {
+                let elements = tuple.elems.iter().map(|e| self.value(e)).collect::<Result<Vec<_>>>()?;
+                quote_spanned!(span=> (#(#elements,)*))
+            }
+            Expr::Array(array) => {
+                let elements = array.elems.iter().map(|e| self.value(e)).collect::<Result<Vec<_>>>()?;
+                quote_spanned!(span=> [#(#elements),*])
+            }
+            Expr::Repeat(repeat) => {
+                let (value, length) = (self.value(&repeat.expr)?, &repeat.len);
+                quote_spanned!(span=> [#value; #length])
+            }
+            Expr::Struct(structure) => self.structure(structure)?,
+            Expr::Closure(closure) => {
+                self.scopes.push(HashMap::new());
+                closure.inputs.iter().for_each(|input| self.declare_pattern(input));
+                let returns = std::mem::replace(&mut self.returns, Return::Closure);
+                let body = self.inside(Loop::Closure, |this| this.staged(&closure.body))?;
+                self.returns = returns;
+                self.scopes.pop();
+                let (movement, inputs) = (&closure.capture, &closure.inputs);
+                quote_spanned!(span=> #movement |#inputs| #body)
+            }
+            Expr::Range(range) => {
+                let start = range.start.as_ref().map(|e| self.value(e)).transpose()?;
+                let end = range.end.as_ref().map(|e| self.value(e)).transpose()?;
+                let limits = &range.limits;
+                quote_spanned!(span=> (#start #limits #end))
+            }
+            Expr::Macro(call) => self.macro_call(&call.mac),
+            Expr::Let(_) => return Err(Error::new(span, "`let` conditions cannot be tested by a kernel")),
+            _ => return Err(Error::new(span, "this expression cannot be used in a kernel")),
+        })
+    }
+
+    fn arguments(&mut self, arguments: &syn::punctuated::Punctuated<Expr, syn::Token![,]>) -> Result<Vec<TokenStream>> {
+        arguments.iter().map(|argument| self.value(argument)).collect()
+    }
+
+    fn no_label(label: &Option<syn::Label>) -> Result<()> {
+        match label {
+            Some(label) => Err(Error::new(label.span(), "loops of a kernel cannot have labels")),
+            None => Ok(()),
+        }
+    }
+
+    fn no_target(has_target: bool, span: Span) -> Result<()> {
+        if has_target {
+            return Err(Error::new(span, "loops of a kernel can only be left one at a time and without a value"));
+        }
+        Ok(())
+    }
+
+    fn assigned(&mut self, expr: &Expr) -> Result<TokenStream> {
+        self.place(expr)?.ok_or_else(|| {
+            Error::new(expr.span(), "only `let mut` variables, elements and their fields can be assigned to")
+        })
+    }
+
+    fn binary(&mut self, binary: &syn::ExprBinary) -> Result<TokenStream> {
+        let span = binary.span();
+        let compound = match binary.op {
+            BinOp::AddAssign(_) => Some(quote!(+)),
+            BinOp::SubAssign(_) => Some(quote!(-)),
+            BinOp::MulAssign(_) => Some(quote!(*)),
+            BinOp::DivAssign(_) => Some(quote!(/)),
+            BinOp::RemAssign(_) => Some(quote!(%)),
+            BinOp::BitAndAssign(_) => Some(quote!(&)),
+            BinOp::BitOrAssign(_) => Some(quote!(|)),
+            BinOp::BitXorAssign(_) => Some(quote!(^)),
+            BinOp::ShlAssign(_) => Some(quote!(<<)),
+            BinOp::ShrAssign(_) => Some(quote!(>>)),
+            _ => None,
+        };
+        if let Some(op) = compound {
+            let place = self.assigned(&binary.left)?;
+            let right = self.value(&binary.right)?;
+            let [target, value] = ["target", "value"].map(|name| Ident::new(name, Span::mixed_site()));
+            return Ok(quote_spanned!(span=> {
+                let #value = #right;
+                let #target = #place;
+                ::mibri::kernel::Variable::set(&#target, ::mibri::kernel::Variable::get(&#target) #op #value)
+            }));
+        }
+        let left = self.value(&binary.left)?;
+        let right = self.value(&binary.right)?;
+        let compare = |name: &str| {
+            let name = syn::Ident::new(name, span);
+            quote_spanned!(span=> ::mibri::kernel::Language::#name(#left, #right))
+        };
+        Ok(match binary.op {
+            BinOp::Eq(_) => compare("eq"),
+            BinOp::Ne(_) => compare("ne"),
+            BinOp::Lt(_) => compare("lt"),
+            BinOp::Le(_) => compare("le"),
+            BinOp::Gt(_) => compare("gt"),
+            BinOp::Ge(_) => compare("ge"),
+            BinOp::And(_) => quote_spanned!(span=> ::mibri::kernel::Condition::and(#left, || #right)),
+            BinOp::Or(_) => quote_spanned!(span=> ::mibri::kernel::Condition::or(#left, || #right)),
+            op => quote_spanned!(span=> (#left #op #right)),
+        })
+    }
+
+    fn conditional(&mut self, conditional: &syn::ExprIf) -> Result<TokenStream> {
+        let span = conditional.span();
+        if Self::has_let(&conditional.cond) {
+            // A pattern can only match something of the host.
+            let cond = &conditional.cond;
+            self.scopes.push(HashMap::new());
+            if let Expr::Let(matched) = &**cond {
+                self.declare_pattern(&matched.pat);
+            }
+            let then = self.block(&conditional.then_branch)?;
+            self.scopes.pop();
+            let otherwise = conditional.else_branch.as_ref().map(|(_, e)| self.value(e)).transpose()?;
+            let otherwise = otherwise.map(|e| quote!(else { #e }));
+            return Ok(quote_spanned!(span=> if #cond { #then } #otherwise));
+        }
+        let condition = self.condition(&conditional.cond)?;
+        let then = self.block(&conditional.then_branch)?;
+        Ok(match &conditional.else_branch {
+            None => quote_spanned!(span=> ::mibri::kernel::Flow::if_then(#condition, || { #then })),
+            Some((_, otherwise)) => {
+                let otherwise = self.value(otherwise)?;
+                quote_spanned!(span=> ::mibri::kernel::Flow::if_else(#condition, || { #then }, || #otherwise))
+            }
+        })
+    }
+
+    fn has_let(expr: &Expr) -> bool {
+        match expr {
+            Expr::Let(_) => true,
+            Expr::Binary(binary) => Self::has_let(&binary.left) || Self::has_let(&binary.right),
+            _ => false,
+        }
+    }
+
+    /// A `match` on integer literals becomes a chain of `if`s; any other one
+    /// is decided while the kernel is built.
+    fn matched(&mut self, matched: &syn::ExprMatch) -> Result<TokenStream> {
+        fn literals<'a>(pattern: &'a Pat, out: &mut Vec<&'a syn::ExprLit>) -> bool {
+            match pattern {
+                Pat::Lit(literal) => {
+                    out.push(literal);
+                    true
+                }
+                Pat::Or(or) => or.cases.iter().all(|case| literals(case, out)),
+                _ => false,
+            }
+        }
+        let span = matched.span();
+        let mut cases = Vec::new();
+        let mut fallback = None;
+        let mut plain = true;
+        for arm in &matched.arms {
+            let mut values = Vec::new();
+            if matches!(arm.pat, Pat::Wild(_)) {
+                fallback = Some(&arm.body);
+            } else if literals(&arm.pat, &mut values) && fallback.is_none() {
+                cases.push((values, &arm.body));
+            } else {
+                plain = false;
+            }
+        }
+        let scrutinee = self.value(&matched.expr)?;
+        let conditional = matched.arms.iter().find(|arm| !Self::conditions(&arm.attrs).is_ok_and(|c| c.is_empty()));
+        if let Some(arm) = conditional {
+            return Err(Error::new(arm.span(), "the arms of a `match` in a kernel have no attributes"));
+        }
+        let tested = Ident::new("tested", Span::mixed_site());
+        if !plain || cases.is_empty() {
+            let mut arms = TokenStream::new();
+            for arm in &matched.arms {
+                self.scopes.push(HashMap::new());
+                self.declare_pattern(&arm.pat);
+                let pattern = &arm.pat;
+                let body = self.staged(&arm.body)?;
+                self.scopes.pop();
+                arms.extend(quote!(#pattern => { #body }));
+            }
+            return Ok(quote_spanned!(span=> match #scrutinee { #arms }));
+        }
+        let Some(fallback) = fallback else {
+            return Err(Error::new(span, "a `match` in a kernel needs a `_` arm at the end"));
+        };
+        let mut chain = self.staged(fallback)?;
+        for (values, body) in cases.into_iter().rev() {
+            let body = self.staged(body)?;
+            let mut tests = values.iter().map(|v| quote!(::mibri::kernel::Language::eq(#tested, #v)));
+            let first = tests.next();
+            let test = tests.fold(quote!(#first), |all, test| quote!(::mibri::kernel::Condition::or(#all, || #test)));
+            chain = quote_spanned!(span=> ::mibri::kernel::Flow::if_else(#test, || { #body }, || { #chain }));
+        }
+        Ok(quote_spanned!(span=> { let #tested = #scrutinee; #chain }))
+    }
+
+    fn for_loop(&mut self, for_loop: &syn::ExprForLoop) -> Result<TokenStream> {
+        let span = for_loop.span();
+        Self::no_label(&for_loop.label)?;
+        let unroll = for_loop.attrs.iter().any(|a| a.path().is_ident("unroll"));
+        let source = if unroll { self.value(&for_loop.expr)? } else { self.range(&for_loop.expr)? };
+        self.scopes.push(HashMap::new());
+        self.declare_pattern(&for_loop.pat);
+        let kind = if unroll { Loop::Unrolled } else { Loop::Kernel };
+        let body = self.inside(kind, |this| this.block(&for_loop.body))?;
+        self.scopes.pop();
+        let pattern = &for_loop.pat;
+        Ok(if unroll {
+            quote_spanned!(span=> for #pattern in #source { #body })
+        } else {
+            quote_spanned!(span=> ::mibri::kernel::Flow::for_each(#source, |#pattern| { #body }))
+        })
+    }
+
+    fn range(&mut self, expr: &Expr) -> Result<TokenStream> {
+        let span = expr.span();
+        match expr {
+            Expr::Paren(paren) => self.range(&paren.expr),
+            Expr::MethodCall(call) if call.method == "step_by" || call.method == "rev" => {
+                let range = self.range(&call.receiver)?;
+                let method = &call.method;
+                let arguments = self.arguments(&call.args)?;
+                Ok(quote_spanned!(span=> #range.#method(#(#arguments),*)))
+            }
+            Expr::Range(syn::ExprRange {
+                start: Some(start),
+                end: Some(end),
+                limits: syn::RangeLimits::HalfOpen(_),
+                ..
+            }) => {
+                let plain =
+                    |e: &Expr| matches!(e, Expr::Lit(l) if matches!(&l.lit, Lit::Int(i) if i.suffix().is_empty()));
+                let turbofish = (plain(start) && plain(end)).then(|| quote!(::<u32>));
+                let (start, end) = (self.value(start)?, self.value(end)?);
+                Ok(quote_spanned!(span=> ::mibri::kernel::Flow::range #turbofish(#start, #end)))
+            }
+            _ => Err(Error::new(
+                span,
+                "a loop of a kernel goes through `a..b`, `(a..b).step_by(n)` or `(a..b).rev()`; \
+                 mark it `#[unroll]` to repeat its body while the kernel is built",
+            )),
+        }
+    }
+
+    fn exit(&mut self, exit: &syn::ExprReturn) -> Result<TokenStream> {
+        let span = exit.span();
+        self.returned = true;
+        let leave = quote_spanned!(span=> ::mibri::kernel::Flow::return_kernel());
+        match (self.returns, &exit.expr) {
+            (Return::Closure, _) => Err(Error::new(
+                span,
+                "a closure in a kernel gives its result as the last expression, not with `return`",
+            )),
+            (Return::Shader, _) => {
+                Err(Error::new(span, "a shader gives its result as the last expression, not with `return`"))
+            }
+            (_, None) => Ok(leave),
+            (Return::Kernel, Some(_)) => Err(Error::new(span, "a kernel has no result")),
+            (Return::Function, Some(value)) => {
+                let value = self.value(value)?;
+                let result = Self::result();
+                Ok(quote_spanned!(span=> { ::mibri::kernel::Variable::set(&#result, #value); #leave }))
+            }
+        }
+    }
+
+    /// `Type { field: value }` makes the kernel's counterpart of the type,
+    /// which `#[derive(KernelType)]` named `TypeValue`.
+    fn structure(&mut self, structure: &syn::ExprStruct) -> Result<TokenStream> {
+        let span = structure.span();
+        let path = &structure.path;
+        let mut value_path = path.clone();
+        if let Some(last) = value_path.segments.last_mut() {
+            last.ident = quote::format_ident!("{}Value", last.ident);
+        }
+        let mut fields = TokenStream::new();
+        for field in &structure.fields {
+            let (member, value) = (&field.member, self.value(&field.expr)?);
+            let Member::Named(name) = member else {
+                return Err(Error::new(span, "a structure of a kernel has named fields"));
+            };
+            let convert = quote::format_ident!("__value_{}", name);
+            fields.extend(quote_spanned!(field.span()=> #name: #path::#convert(#value),));
+        }
+        let rest = structure.rest.as_ref().map(|rest| self.value(rest)).transpose()?.map(|rest| quote!(..#rest));
+        Ok(quote_spanned!(span=> #value_path { #fields #rest }))
+    }
+}
+
+/// Whether a field name selects components of a vector.
+#[derive(PartialEq)]
+pub enum Swizzle {
+    None,
+    /// Consecutive components, which can be assigned to.
+    Place,
+    Value,
+}
+
+impl Swizzle {
+    /// The methods of `Vector` that choose components, besides consecutive
+    /// ones. Other combinations of these letters are ordinary names.
+    const VALUES: [&str; 24] = [
+        "xz", "xw", "yw", "yx", "xx", "yy", "zx", "zy", "wz", "xzy", "yxz", "yzx", "zxy", "zyx", "xxx", "yyy", "zzz",
+        "www", "xyzw", "wzyx", "zwxy", "bgr", "rgba", "bgra",
+    ];
+
+    pub fn of(name: &syn::Ident) -> Self {
+        let name = name.to_string();
+        if ["xyzw", "rgba"].iter().any(|all| name.len() < 4 && !name.is_empty() && all.contains(&name)) {
+            Self::Place
+        } else if Self::VALUES.contains(&&*name) {
+            Self::Value
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// The types of parameters and results.
+pub struct Types;
+
+impl Types {
+    /// Whether an annotation is about a value of the kernel.
+    fn is_kernel(ty: &Type) -> bool {
+        match ty {
+            Type::Path(path) => !path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| ["usize", "isize", "String", "Vec"].iter().any(|n| s.ident == n)),
+            _ => false,
+        }
+    }
+
+    /// What a value of the type is inside a kernel.
+    pub fn value(ty: &Type) -> TokenStream {
+        match ty {
+            Type::Tuple(tuple) => {
+                let elements = tuple.elems.iter().map(Self::value);
+                quote!((#(#elements,)*))
+            }
+            Type::Paren(paren) => Self::value(&paren.elem),
+            ty => quote!(<#ty as ::mibri::kernel::KernelType>::Value),
+        }
+    }
+}

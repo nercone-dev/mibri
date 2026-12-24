@@ -1,0 +1,439 @@
+//! Kernels compute what the same Rust code computes on the host.
+
+mod common;
+
+use common::Devices;
+use mibri::prelude::*;
+use mibri::{Access, MemoryLocation};
+
+#[kernel]
+fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    let i = Global::id().x;
+    y[i] = a * x[i] + y[i];
+}
+
+#[test]
+fn axpy_of_any_length() {
+    Devices::each(|device| {
+        for length in [1usize, 7, 64, 65, 1000, 100_003] {
+            let x: Vec<f32> = (0..length).map(|i| i as f32).collect();
+            let xs = device.buffer_from(&x).unwrap();
+            let ys = device.buffer_from(&vec![1.0f32; length]).unwrap();
+            device.run(axpy(2.0, &xs, &ys), length as u32).unwrap().wait().unwrap();
+            let expected: Vec<f32> = x.iter().map(|x| 2.0 * x + 1.0).collect();
+            assert_eq!(ys.read().unwrap(), expected);
+        }
+    });
+}
+
+#[kernel]
+fn collatz(numbers: &mut [u32]) {
+    let i = Global::id().x;
+    let mut n = numbers[i];
+    let mut steps = 0u32;
+    while n != 1 {
+        if n % 2 == 0 {
+            n /= 2;
+        } else {
+            n = 3 * n + 1;
+        }
+        steps += 1;
+    }
+    numbers[i] = steps;
+}
+
+#[test]
+fn loops_end_for_each_invocation_by_itself() {
+    fn steps(mut n: u32) -> u32 {
+        let mut steps = 0;
+        while n != 1 {
+            n = if n.is_multiple_of(2) { n / 2 } else { 3 * n + 1 };
+            steps += 1;
+        }
+        steps
+    }
+    Devices::each(|device| {
+        let numbers: Vec<u32> = (1..=5000).collect();
+        let buffer = device.buffer_from(&numbers).unwrap();
+        device.run(collatz(&buffer), numbers.len() as u32).unwrap();
+        assert_eq!(buffer.read().unwrap(), numbers.iter().map(|n| steps(*n)).collect::<Vec<_>>());
+    });
+}
+
+#[kernel]
+fn control_flow(out: &mut [u32]) {
+    let i = Global::id().x;
+    let mut sum = 0u32;
+    for j in 0..20 {
+        if j == i % 7 {
+            continue;
+        }
+        if j > i {
+            break;
+        }
+        for k in 0..j {
+            if k == 5 {
+                break;
+            }
+            sum += k * j;
+        }
+        sum += 1;
+    }
+    if sum % 3 == 0 {
+        out[i] = sum;
+        return;
+    }
+    out[i] = sum + 1000;
+}
+
+#[test]
+fn nested_breaks_continues_and_returns() {
+    fn expected(i: u32) -> u32 {
+        let mut sum = 0;
+        for j in 0..20 {
+            if j == i % 7 {
+                continue;
+            }
+            if j > i {
+                break;
+            }
+            for k in 0..j {
+                if k == 5 {
+                    break;
+                }
+                sum += k * j;
+            }
+            sum += 1;
+        }
+        if sum % 3 == 0 { sum } else { sum + 1000 }
+    }
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(300).unwrap();
+        device.run(control_flow(&out), 300).unwrap();
+        assert_eq!(out.read().unwrap(), (0..300).map(expected).collect::<Vec<_>>());
+    });
+}
+
+#[kernel(workgroup = 64)]
+fn sum_groups(values: &[u32], sums: &mut [u32]) {
+    let shared = Group::shared::<u32>(64);
+    let i = Local::index();
+    shared[i] = values[Global::id().x];
+    Group::barrier();
+    let mut width = 32u32;
+    while width > 0 {
+        if i < width {
+            shared[i] += shared[i + width];
+        }
+        Group::barrier();
+        width /= 2;
+    }
+    if i == 0 {
+        sums[Group::id().x] = shared[0];
+    }
+}
+
+#[test]
+fn barriers_order_shared_memory() {
+    Devices::each(|device| {
+        let values: Vec<u32> = (0..64 * 50).map(|i| i * 7 + 3).collect();
+        let input = device.buffer_from(&values).unwrap();
+        let sums = device.buffer::<u32>(50).unwrap();
+        device.run(sum_groups(&input, &sums), values.len() as u32).unwrap();
+        let expected: Vec<u32> = values.chunks(64).map(|c| c.iter().sum()).collect();
+        assert_eq!(sums.read().unwrap(), expected);
+    });
+}
+
+#[test]
+fn collective_kernels_need_whole_groups() {
+    Devices::each(|device| {
+        let input = device.buffer_from(&[1u32; 100]).unwrap();
+        let sums = device.buffer::<u32>(2).unwrap();
+        assert!(matches!(device.run(sum_groups(&input, &sums), 100), Err(mibri::Error::Invalid(_))));
+    });
+}
+
+#[kernel(workgroup = 64)]
+fn subgroups(out: &mut [u32], floats: &mut [f32]) {
+    let i = Global::id().x;
+    let lanes = Subgroup::size();
+    let first = i - Subgroup::lane();
+    out[i * 8] = Subgroup::add(i);
+    out[i * 8 + 1] = Subgroup::max(i);
+    out[i * 8 + 2] = Subgroup::min(i);
+    out[i * 8 + 3] = Subgroup::exclusive_add(1u32.constant());
+    out[i * 8 + 4] = Subgroup::shuffle(i, Subgroup::lane() ^ 1);
+    out[i * 8 + 5] = Subgroup::any(i == first + 1) as u32 + 2 * Subgroup::all(i >= first) as u32;
+    out[i * 8 + 6] = lanes;
+    out[i * 8 + 7] = Subgroup::lane();
+    floats[i] = Subgroup::add(i as f32 * 0.5);
+}
+
+#[test]
+fn subgroup_operations() {
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(256 * 8).unwrap();
+        let floats = device.buffer::<f32>(256).unwrap();
+        device.run(subgroups(&out, &floats), 256).unwrap();
+        let (out, floats) = (out.read().unwrap(), floats.read().unwrap());
+        for (i, values) in (0u32..).zip(out.chunks(8)) {
+            let (lanes, lane) = (values[6], values[7]);
+            assert_eq!(lanes, device.info().subgroup_size);
+            assert_eq!(lane, i % lanes, "invocations of a subgroup are neighbours");
+            let members = i - lane..i - lane + lanes;
+            let expected = [members.clone().sum(), members.end - 1, members.start, lane, members.start + (lane ^ 1), 3];
+            assert_eq!(values[..6], expected, "invocation {i}");
+            assert_eq!(floats[i as usize], members.map(|m| m as f32 * 0.5).sum::<f32>());
+        }
+    });
+}
+
+#[kernel]
+fn count(bins: &mut [u32], flags: &mut [u32], total: &mut [f32]) {
+    let i = Global::id().x;
+    bins[i % 10].atomic_add(1);
+    flags[0].atomic_max(i);
+    flags[1].atomic_or(1u32 << (i % 32));
+    flags[2].atomic_min(i + 5);
+    total[0].atomic_add(0.5);
+}
+
+#[test]
+fn atomics() {
+    Devices::each(|device| {
+        let bins = device.buffer_from(&[0u32; 10]).unwrap();
+        let flags = device.buffer_from(&[0, 0, u32::MAX]).unwrap();
+        let total = device.buffer_from(&[0.0f32]).unwrap();
+        device.run(count(&bins, &flags, &total), 10_000).unwrap();
+        assert_eq!(bins.read().unwrap(), [1000; 10]);
+        assert_eq!(flags.read().unwrap(), [9999, u32::MAX, 5]);
+        assert_eq!(total.read().unwrap(), [5000.0]);
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, KernelType)]
+#[repr(C)]
+struct Particle {
+    position: Float3,
+    mass: f32,
+    velocity: Float3,
+    id: u32,
+}
+
+#[kernel]
+fn step(particles: &mut [Particle], time: f32) {
+    let i = Global::id().x;
+    let mut particle = particles[i];
+    if particle.mass > 1.0 {
+        particle.velocity = particle.velocity + float3(0.0, -10.0, 0.0) * time;
+    }
+    particle.position += particle.velocity * time;
+    particles[i] = particle;
+    particles[i].id += 1;
+}
+
+#[test]
+fn structures() {
+    Devices::each(|device| {
+        let before: Vec<Particle> = (0..100)
+            .map(|i| Particle {
+                position: Vector([i as f32, 0.0, 1.0]),
+                mass: (i % 3) as f32,
+                velocity: Vector([1.0, 2.0, 0.0]),
+                id: i,
+            })
+            .collect();
+        let buffer = device.buffer_from(&before).unwrap();
+        device.run(step(&buffer, 0.5), 100).unwrap();
+        for (after, before) in buffer.read().unwrap().iter().zip(&before) {
+            let velocity_y = if before.mass > 1.0 { -3.0 } else { 2.0 };
+            assert_eq!(after.velocity, Vector([1.0, velocity_y, 0.0]));
+            assert_eq!(after.position, Vector([before.position.0[0] + 0.5, velocity_y * 0.5, 1.0]));
+            assert_eq!(after.id, before.id + 1);
+        }
+    });
+}
+
+#[kernel]
+fn out_of_bounds(input: &[u32], out: &mut [u32], far: u32) {
+    let i = Global::id().x;
+    out[i] = input[i * far] + 1;
+    out[i + 1_000_000] = 7;
+}
+
+#[test]
+fn accesses_outside_do_nothing() {
+    Devices::each(|device| {
+        // The buffers are neighbours in one allocation, so that a stray write
+        // would be seen.
+        let all = device.buffer_from(&[5u32; 32]).unwrap();
+        let (input, out) = (all.slice(..8), all.slice(8..16));
+        device.run(out_of_bounds(&input, &out, 4), 8).unwrap();
+        let all = all.read().unwrap();
+        assert_eq!(all[8..16], [6, 6, 1, 1, 1, 1, 1, 1]);
+        assert!(all[..8].iter().chain(&all[16..]).all(|v| *v == 5));
+    });
+}
+
+#[kernel]
+fn through_pointer(node: Pointer<Node>, out: &mut [u32]) {
+    let mut at = node;
+    let mut sum = 0u32;
+    for _ in 0..8 {
+        let node = unsafe { at.view(1) };
+        sum += node[0].value;
+        at = node[0].next;
+    }
+    out[Global::id().x] = sum;
+}
+
+#[derive(Clone, Copy, KernelType)]
+#[repr(C)]
+struct Node {
+    next: Pointer<Node>,
+    value: u32,
+    padding: u32,
+}
+
+#[test]
+fn pointers_in_memory() {
+    Devices::each(|device| {
+        let nodes = device.buffer::<Node>(8).unwrap();
+        let list: Vec<Node> = (0..8usize)
+            .map(|i| Node { next: nodes.slice((i + 3) % 8..).pointer(), value: 1 << i, padding: 0 })
+            .collect();
+        nodes.write(&list).unwrap();
+        let out = device.buffer::<u32>(3).unwrap();
+        let mut kernel = through_pointer(nodes.pointer(), &out);
+        kernel.uses(&nodes, Access::Read);
+        device.run(kernel, 3).unwrap();
+        assert_eq!(out.read().unwrap(), [255; 3]);
+    });
+}
+
+#[kernel]
+fn powers<T: Integer>(out: &mut [T], #[constant] exponent: u32) {
+    let i = Global::id().x;
+    let mut value = 1u32.constant().cast::<T>();
+    #[unroll]
+    for _ in 0..exponent {
+        value *= i.cast::<T>();
+    }
+    out[i] = value;
+}
+
+#[test]
+fn constants_and_generics_make_different_kernels() {
+    Devices::each(|device| {
+        let wide = device.buffer::<u32>(50).unwrap();
+        let narrow = device.buffer::<u8>(50).unwrap();
+        device.run(powers(&wide, 2), 50).unwrap();
+        assert_eq!(wide.read().unwrap(), (0..50).map(|i| i * i).collect::<Vec<u32>>());
+        device.run(powers(&wide, 3), 50).unwrap();
+        assert_eq!(wide.read().unwrap(), (0..50).map(|i| i * i * i).collect::<Vec<u32>>());
+        device.run(powers(&narrow, 3), 50).unwrap();
+        assert_eq!(narrow.read().unwrap(), (0..50u32).map(|i| (i * i * i) as u8).collect::<Vec<u8>>());
+    });
+}
+
+#[kernel(workgroup = [4, 4, 2])]
+fn volume(out: &mut [UInt4]) {
+    let (id, size) = (Global::id(), Global::size());
+    out[(id.z * size.y + id.y) * size.x + id.x] = uint4(id.x, id.y, id.z, Group::id().x + Local::index() * 100);
+}
+
+#[test]
+fn three_dimensions() {
+    Devices::each(|device| {
+        let [width, height, depth] = [9u32, 5, 3];
+        let out = device.buffer::<UInt4>((width * height * depth) as usize).unwrap();
+        device.run(volume(&out), [width, height, depth]).unwrap();
+        for (i, value) in (0u32..).zip(out.read().unwrap()) {
+            let (x, y, z) = (i % width, i / width % height, i / width / height);
+            let local = x % 4 + y % 4 * 4 + z % 2 * 16;
+            assert_eq!(value, Vector([x, y, z, x / 4 + local * 100]));
+        }
+    });
+}
+
+#[kernel(workgroup = 1)]
+fn write_size(size: &mut [u32]) {
+    size[0u32] = 5;
+    size[1u32] = 1;
+    size[2u32] = 1;
+}
+
+#[kernel(workgroup = 16)]
+fn mark(out: &mut [u32]) {
+    out[Global::id().x].atomic_add(1);
+}
+
+#[test]
+fn indirect_dispatch() {
+    Devices::each(|device| {
+        let size = device.buffer_from(&[0u32; 4]).unwrap();
+        let out = device.buffer_from(&[0u32; 200]).unwrap();
+        let mut commands = device.commands();
+        commands.dispatch(write_size(&size), 1).unwrap();
+        commands.dispatch(mark(&out), Dispatch::Indirect(size.clone())).unwrap();
+        commands.submit().unwrap().wait().unwrap();
+        let out = out.read().unwrap();
+        assert!(out[..80].iter().all(|v| *v == 1) && out[80..].iter().all(|v| *v == 0), "{out:?}");
+    });
+}
+
+#[test]
+fn commands_take_effect_in_order() {
+    Devices::each(|device| {
+        let a = device.buffer_from(&[1.0f32; 1000]).unwrap();
+        let b = device.buffer_from(&[0.0f32; 1000]).unwrap();
+        let mut commands = device.commands();
+        for _ in 0..10 {
+            commands.dispatch(axpy(1.0, &a, &b), 1000).unwrap();
+            commands.copy(&b, &a).unwrap();
+        }
+        commands.fill(&b.slice(..10), 2.5f32.to_bits()).unwrap();
+        commands.write(&b.slice(10..12), &[7.0, 8.0]).unwrap();
+        commands.clear(&b.slice(12..16)).unwrap();
+        commands.submit().unwrap();
+        assert!(a.read().unwrap().iter().all(|v| *v == 512.0));
+        let b = b.read().unwrap();
+        assert_eq!(b[..10], [2.5; 10]);
+        assert_eq!(b[10..17], [7.0, 8.0, 0.0, 0.0, 0.0, 0.0, 512.0]);
+    });
+}
+
+#[test]
+fn queues_wait_for_each_other() {
+    Devices::each(|device| {
+        let staging = device.buffer_in::<f32>(1 << 16, MemoryLocation::HostWrite).unwrap();
+        let x = device.buffer::<f32>(1 << 16).unwrap();
+        let y = device.buffer_from(&vec![0.0f32; 1 << 16]).unwrap();
+        let copies = device.queue(mibri::QueueKind::Copy).unwrap();
+        let compute = device.queue(mibri::QueueKind::Compute).unwrap();
+        staging.write(&vec![3.0; 1 << 16]).unwrap();
+        for round in 1..=5 {
+            let mut commands = copies.commands();
+            commands.copy(&staging, &x).unwrap();
+            let copied = commands.submit().unwrap();
+            let mut commands = compute.commands();
+            commands.wait_for(&copied);
+            commands.dispatch(axpy(1.0, &x, &y), 1 << 16).unwrap();
+            commands.submit().unwrap().wait().unwrap();
+            assert!(y.read().unwrap().iter().all(|v| *v == 3.0 * round as f32));
+        }
+    });
+}
+
+#[test]
+fn mistakes_are_errors() {
+    Devices::each(|device| {
+        assert!(matches!(device.buffer::<f32>(0), Err(mibri::Error::Invalid(_))));
+        let small = device.buffer::<f32>(4).unwrap();
+        let large = device.buffer::<f32>(8).unwrap();
+        assert!(device.commands().copy(&large, &small).is_err());
+        assert!(device.commands().write(&small, &[0.0; 5]).is_err());
+        assert!(device.commands().copy(&large.slice(..4), &large.slice(2..6)).is_err());
+    });
+}
