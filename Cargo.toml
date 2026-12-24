@@ -5,7 +5,7 @@ members = [".", "crates/mibri-macros"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/nercone-dev/mibri"
 
@@ -77,7 +77,9 @@ lto = "thin"
 codegen-units = 1
 
 [dev-dependencies]
-winit = "0.30"
+# The default features, but window decorations without a title on Wayland: drawing the
+# title needs ttf-parser, which is unmaintained (RUSTSEC-2026-0192).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 
 [[example]]
 name = "window"

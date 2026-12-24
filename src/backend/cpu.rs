@@ -109,8 +109,8 @@ impl CPUBackend {
             .unwrap_or_else(|| std::env::consts::ARCH.to_owned())
     }
 
-    /// Bytes of memory of the machine, or a careful guess.
-    fn memory() -> u64 {
+    /// Bytes of memory of the machine, where it is known how to ask.
+    fn memory() -> Option<u64> {
         #[cfg(target_vendor = "apple")]
         let memory = std::process::Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.memsize"])
@@ -124,7 +124,7 @@ impl CPUBackend {
         });
         #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
         let memory = None;
-        memory.unwrap_or(4 << 30)
+        memory
     }
 
     fn describe(lanes: u32) -> DeviceInfo {
@@ -133,7 +133,8 @@ impl CPUBackend {
             index: 0,
             name: Self::name(),
             kind: DeviceKind::CPU,
-            memory: Self::memory(),
+            // A careful guess where it is not known.
+            memory: Self::memory().unwrap_or(4 << 30),
             unified_memory: true,
             subgroup_size: lanes,
             max_workgroup_invocations: 1024,

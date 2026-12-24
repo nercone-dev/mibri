@@ -21,8 +21,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Built once for every platform; the jobs of test, and publish-rust of release.yml,
+  # unpack it and fail without it (nercone-dev/workflows, docs/build.md).
+  build:
+    name: Build
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64
+      build-rust: true
+      rust-docs: true
+
   test:
     name: Test
+    needs: build
     # security-events: write is for test-codeql, which uploads to code scanning.
     permissions:
       contents: read

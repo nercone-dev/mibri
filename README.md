@@ -60,7 +60,7 @@ cargo add mibri
 ```
 
 Each backend is a feature (`cpu`, `vulkan`, `cuda`, `hip`, `metal`), and so is
-showing pictures in windows (`surface`). All are on by default. Rust 1.95 or newer
+showing pictures in windows (`surface`). All are on by default. Rust 1.98 or newer
 is required.
 
 - [docs/](docs/README.md): how to use Mibri.
