@@ -48,9 +48,14 @@ Every operation has one meaning, which translators have to reach on their target
 | Float to integer | Saturates, NaN gives 0 |
 | `Min`, `Max` | A NaN loses |
 | `Fma` | Rounds once. Contraction of `a * b + c` happens in the builder and nowhere else; translators turn the target's own contraction off |
+| `Language::precise` | Its products are never part of an `Fma`, not even with a sum outside of it |
+| Private arrays | Undefined contents: the kernel language fills every one it makes, so targets need not |
 | `f16` | Rounded when stored, converted or reinterpreted. In between a target without `f16` keeps the precision of `f32` |
 | Subgroup operations | All lanes that exist take part |
 | `Discard` | The pixel is not written, but the invocation goes on, so that derivatives of its neighbours stay right |
+
+Blocks can lie 200 deep. Every step goes through them recursively, and a thread's stack is small,
+above all in a program built without optimization.
 
 The PTX translator forms subgroup operations over the lanes that exist and not over
 `activemask`, which may change when the hardware splits a warp. This is why all lanes
@@ -69,13 +74,17 @@ upper limits of indices to leave out bounds checks.
 It does what the targets' own compilers do not do or do late: equal computations are
 done once, computations leave loops they do not depend on, variables whose value is
 known are not read, writes nobody reads are dropped. It never moves a computation out
-of an `if`. The CPU gains most, since Cranelift is a fast compiler with few loop
+of an `if` alone. The CPU gains most, since Cranelift is a fast compiler with few loop
 optimizations: unrolled polynomials became three times as fast when variables
 stopped going through a blend with the mask of active lanes.
 
+A computation inside of an `if` inside of a loop may leave both. It may then run once although
+no lane needed it, instead of in many rounds.
+
 ### Validator
 
-It checks types, visibility, placement, stages and that arrays, arguments and tiles exist. It
+It checks types and whether operations mean something for them (`UnaryOp::accepts`), visibility,
+placement, stages and that arrays, arguments and tiles exist. It
 cannot check addresses: a pointer without a bound may lead anywhere. This is why reaching
 the builder from outside of the crate (`Builder::access`) is `unsafe`.
 

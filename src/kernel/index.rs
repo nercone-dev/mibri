@@ -123,6 +123,22 @@ impl Subgroup {
         let lane = Self::lane();
         let steps = (0..size.ilog2()).map(|step| 1u32 << step);
         if !matches!(op, SubgroupOp::InclusiveAdd | SubgroupOp::ExclusiveAdd) {
+            let invocations: u32 = Local::size().iter().product();
+            if !invocations.is_multiple_of(size) {
+                // The last subgroup has fewer lanes. In place of the others
+                // stands something that changes nothing: lane 0 is always
+                // there, and more of the same matters to sums and products only.
+                let (own, first) = (Self::shuffle(value, 0), Self::id() * size);
+                let nothing = match op {
+                    SubgroupOp::Add | SubgroupOp::Xor => T::from_f64(0.0).constant(),
+                    SubgroupOp::Mul => T::from_f64(1.0).constant(),
+                    _ => own,
+                };
+                return (1..size).fold(own, |all, lane| {
+                    let exists = (first + lane).compare(crate::ir::CompareOp::Lt, invocations);
+                    all.binary(combine, exists.select::<T>(Self::shuffle(value, lane), nothing))
+                });
+            }
             return steps.fold(value, |v, distance| v.binary(combine, Self::shuffle(v, lane ^ distance)));
         }
         let zero = T::from_f64(0.0);

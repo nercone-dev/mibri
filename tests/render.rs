@@ -901,3 +901,101 @@ fn a_pass_cannot_sample_its_targets() {
         assert!(result.is_err());
     });
 }
+
+/// Where a triangle is depends on the ratios of its corners' numbers only.
+#[test]
+fn corners_can_be_scaled() {
+    Devices::each(|device| {
+        let target = Picture::target(device, 8, 8);
+        for scale in [1.0e-30f32, 1.0e-16, 1.0e-6, 1.0, 1.0e6, 1.0e13, 1.0e30] {
+            clear(device, &target, [0.0; 4]);
+            let corners = [[-1.0f32, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+            let corners = corners.map(|[x, y]| Vector([x * scale, y * scale, 0.5 * scale, scale]));
+            draw(device, &target, &corners, [1.0; 4], DrawState::default());
+            Picture::read(&target).expect(|_, _| [1.0; 4], 0.0);
+        }
+    });
+}
+
+/// Blending uses what the target holds, which has the precision of its format,
+/// whether the triangles belong to one draw or to several.
+#[test]
+fn blending_has_the_precision_of_the_target() {
+    Devices::each(|device| {
+        let whole: Vec<Float4> = [[-1.0f32, -1.0], [3.0, -1.0], [-1.0, 3.0]]
+            .iter()
+            .cycle()
+            .take(300)
+            .map(|[x, y]| Vector([*x, *y, 0.5, 1.0]))
+            .collect();
+        for format in [TextureFormat::RGBA8Unorm, TextureFormat::BGRA8Unorm] {
+            let target = device.texture(TextureDescriptor::new(format, 4, 4).target()).unwrap();
+            // Less than half of a step of 1/255 is lost each time, more counts
+            // as a whole one.
+            for (value, expected) in [(0.4 / 255.0, 0u8), (0.6 / 255.0, 100)] {
+                clear(device, &target, [0.0; 4]);
+                draw(device, &target, &whole, [value; 4], DrawState::default().blend(Blend::Add));
+                assert_eq!(target.read(0).unwrap(), [expected; 64], "{format:?} {value}");
+            }
+        }
+    });
+}
+
+/// The codes of sRGB survive blending that changes nothing, all of them.
+#[test]
+fn blending_keeps_every_code() {
+    Devices::each(|device| {
+        let descriptor = TextureDescriptor::new(TextureFormat::RGBA8UnormSRGB, 256, 1).target();
+        let target = device.texture(descriptor).unwrap();
+        let codes: Vec<u8> = (0..=255).flat_map(|code| [code, 255 - code, code, code]).collect();
+        target.write(0, &codes).unwrap();
+        let whole = [[-1.0f32, -1.0], [3.0, -1.0], [-1.0, 3.0]].iter().cycle().take(30);
+        let whole: Vec<Float4> = whole.map(|[x, y]| Vector([*x, *y, 0.5, 1.0])).collect();
+        draw(device, &target, &whole, [0.0; 4], DrawState::default().blend(Blend::Over));
+        assert_eq!(target.read(0).unwrap(), codes);
+    });
+}
+
+/// A pass that fails leaves nothing behind, and the list can still be used.
+#[test]
+fn failed_passes_are_not_recorded() {
+    Devices::each(|device| {
+        let target = Picture::target(device, 4, 4);
+        clear(device, &target, [0.25; 4]);
+        let buffer = device.buffer_from(&[Vector([0.0f32; 4]); 3]).unwrap();
+        let mut commands = device.commands();
+        let two_colors = Targets::new(&target, Load::Clear([1.0; 4]));
+        let result = commands.render(&two_colors, |pass| {
+            pass.draw(plain(&buffer), fill(Vector([1.0; 4])), DrawState::default(), 0..3, 0..1)?;
+            pass.draw(plain(&buffer), needs_input(), DrawState::default(), 0..3, 0..1)
+        });
+        assert!(result.is_err());
+        assert!(commands.is_empty());
+        commands.submit().unwrap();
+        Picture::read(&target).expect(|_, _| [0.25; 4], 0.0);
+    });
+}
+
+#[fragment]
+fn needs_input(#[input] color: Float4) -> Float4 {
+    color
+}
+
+/// A draw whose steps would fill the memory of the host is an error where
+/// draws are divided into steps.
+#[test]
+fn endless_draws_are_refused() {
+    Devices::each(|device| {
+        if device.backend().target().textures == mibri::ir::TextureModel::Hardware {
+            return;
+        }
+        let target = Picture::target(device, 4, 4);
+        let buffer = device.buffer_from(&[Vector([0.0f32; 4]); 3]).unwrap();
+        let mut commands = device.commands();
+        let result = commands.render(&Targets::new(&target, BLACK), |pass| {
+            let color = fill(Vector([1.0; 4]));
+            pass.draw(plain(&buffer), color, DrawState::default(), 0..3_000_000, 0..u32::MAX)
+        });
+        assert!(result.is_err());
+    });
+}

@@ -72,7 +72,8 @@ impl Expr<bool> {
         T::to_leaves(&no.into_value(), &mut b);
         let leaves: Vec<_> =
             Builder::with(|builder| a.iter().zip(&b).map(|(a, b)| builder.select(self.id, *a, *b)).collect());
-        T::from_leaves(&leaves)
+        // SAFETY: either all are the leaves of `yes` or all those of `no`.
+        unsafe { T::from_leaves(&leaves) }
     }
 }
 
@@ -92,6 +93,7 @@ impl<T: Number> Expr<T> {
         self.binary(BinaryOp::Max, other)
     }
 
+    /// `max(low)`, then `min(high)`: a NaN becomes `low`, unlike in Rust.
     pub fn clamp(self, low: impl IntoValue<T>, high: impl IntoValue<T>) -> Self {
         self.max(low).min(high)
     }
@@ -512,19 +514,17 @@ impl Condition for Expr<bool> {
             return if known.bits == 1 { then() } else { otherwise() };
         }
         Builder::with(Builder::open);
-        let yes = then();
-        let (then, slot) = {
-            let slot = yes.reserve();
-            yes.store(&slot);
-            (Builder::with(Builder::close), slot)
-        };
+        let slot = R::reserve();
+        then().store(&slot);
+        let then = Builder::with(Builder::close);
         Builder::with(Builder::open);
         otherwise().store(&slot);
         Builder::with(|b| {
             let otherwise = b.close();
             b.push(Statement::If { condition: self.id, then, otherwise });
         });
-        R::load(&slot)
+        // SAFETY: both branches stored a value.
+        unsafe { R::load(&slot) }
     }
 
     fn and<B: Condition>(self, other: impl FnOnce() -> B) -> Self {
@@ -545,23 +545,30 @@ pub trait Merge: Sized {
     /// Variables both branches write their result to.
     type Slot;
 
-    fn reserve(&self) -> Self::Slot;
+    /// Whether what the variables hold at first is a value that is safe to use,
+    /// see [`KernelType::PLAIN`].
+    const PLAIN: bool = true;
+
+    fn reserve() -> Self::Slot;
     fn store(self, slot: &Self::Slot);
-    fn load(slot: &Self::Slot) -> Self;
+    /// # Safety
+    ///
+    /// A value must have been stored whenever the kernel gets here.
+    unsafe fn load(slot: &Self::Slot) -> Self;
 }
 
 impl Merge for () {
     type Slot = ();
 
-    fn reserve(&self) {}
+    fn reserve() {}
     fn store(self, (): &()) {}
-    fn load((): &()) {}
+    unsafe fn load((): &()) {}
 }
 
 impl<T: Primitive> Merge for Expr<T> {
     type Slot = Place<T>;
 
-    fn reserve(&self) -> Place<T> {
+    fn reserve() -> Place<T> {
         Flow::uninitialized::<T>()
     }
 
@@ -569,7 +576,7 @@ impl<T: Primitive> Merge for Expr<T> {
         slot.set(self);
     }
 
-    fn load(slot: &Place<T>) -> Self {
+    unsafe fn load(slot: &Place<T>) -> Self {
         slot.get()
     }
 }
@@ -577,16 +584,19 @@ impl<T: Primitive> Merge for Expr<T> {
 impl<T: Merge, const N: usize> Merge for Vector<T, N> {
     type Slot = [T::Slot; N];
 
-    fn reserve(&self) -> Self::Slot {
-        std::array::from_fn(|i| self.0[i].reserve())
+    const PLAIN: bool = T::PLAIN;
+
+    fn reserve() -> Self::Slot {
+        std::array::from_fn(|_| T::reserve())
     }
 
     fn store(self, slot: &Self::Slot) {
         self.0.into_iter().zip(slot).for_each(|(value, slot)| value.store(slot));
     }
 
-    fn load(slot: &Self::Slot) -> Self {
-        Self(std::array::from_fn(|i| T::load(&slot[i])))
+    unsafe fn load(slot: &Self::Slot) -> Self {
+        // SAFETY: passed on to the caller.
+        Self(std::array::from_fn(|i| unsafe { T::load(&slot[i]) }))
     }
 }
 
@@ -596,16 +606,19 @@ macro_rules! merge_tuples {
             impl<$($name: Merge),*> Merge for ($($name,)*) {
                 type Slot = ($($name::Slot,)*);
 
-                fn reserve(&self) -> Self::Slot {
-                    ($(self.$index.reserve(),)*)
+                const PLAIN: bool = true $(&& $name::PLAIN)*;
+
+                fn reserve() -> Self::Slot {
+                    ($($name::reserve(),)*)
                 }
 
                 fn store(self, slot: &Self::Slot) {
                     $(self.$index.store(&slot.$index);)*
                 }
 
-                fn load(slot: &Self::Slot) -> Self {
-                    ($($name::load(&slot.$index),)*)
+                unsafe fn load(slot: &Self::Slot) -> Self {
+                    // SAFETY: passed on to the caller.
+                    unsafe { ($($name::load(&slot.$index),)*) }
                 }
             }
         )*

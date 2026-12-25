@@ -32,6 +32,13 @@ lanes are always a square of pixels, which gives derivatives.
 
 Decisions:
 
+- **Corners are scaled by a power of two** for the edges, so that the largest w is near 1. The area
+  has the size of w cubed, and left the range of `f32` for w beyond 10^13. A power of two changes
+  no digit, so the promises about shared edges hold.
+- **Blended colours are rounded to the target's format after each triangle.** Otherwise the
+  picture depends on how many triangles a batch has. This happens for each triangle and sample, so
+  `Texels::round` avoids the way through bits, and has roots in place of the powers of sRGB: with
+  those, blending took 17 times as long as without rounding.
 - **Homogeneous edge functions instead of clipping.** Triangles that cross the plane
   w = 0 need no new corners.
 - **The factors of the edges are differences of products computed with twice the digits**

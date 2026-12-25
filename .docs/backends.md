@@ -25,6 +25,8 @@ function, and each value is a vector with a part for each lane.
   runs all subgroups of the workgroup up to the barrier before the next part. Values that
   are needed after a barrier live in a context in memory (`Spans`). Threads for each
   invocation or fibers were considered; both cost much more for each barrier.
+- A `bool` that is loaded counts by its lowest bit. Shared memory starts with any bytes, and a
+  mask whose bits differ would mix two values, or an index with its limit.
 - Halves are held as `f32` and rounded when they are stored or converted, with integer
   arithmetic that is the same on every processor.
 - `f64` becomes `f16` by way of an `f32` whose last bit remembers that something was lost
@@ -56,7 +58,7 @@ and contexts.
 
 ## Vulkan
 
-- Version 1.3 with scalar block layout, buffer addresses, descriptor indexing, timeline
+- Version 1.3 with buffer addresses, descriptor indexing, timeline
   semaphores, dynamic rendering and `synchronization2`.
 - Arguments go through push constants when they fit, and through a buffer otherwise.
 - One descriptor set holds all textures and samplers for the life of the device.
@@ -73,6 +75,19 @@ and contexts.
   again first was measured: it takes a wait on an RX 9060 XT from 31 to 26 microseconds
   and a processor meanwhile. A `VkEvent` that the host looks at takes 20, but the
   specification does not say that the host may read results once it is set.
+
+- Textures get their first layout from a queue of its own (`VulkanBackend::beginner`) when they
+  are made, and every submission waits for it until it is done. At first whichever submission
+  used a texture first did it. With two queues that fill different levels of a new texture, the
+  later transition could throw away what the other had written.
+- Only a lost device ends work with an error. A driver that has no memory to answer whether work
+  is done (`VK_ERROR_OUT_OF_HOST_MEMORY` of a wait) is asked again: taking that for an end would
+  free memory that the GPU still uses.
+- What finds no room in a block gets an allocation of its own before `OutOfMemory` is given: a
+  nearly full card has room for a small buffer, but not for another block.
+- The counts of an indirect dispatch are held to `maxComputeWorkGroupCount` by a small kernel
+  (`Commands::limited`), because nobody else would check them. Splitting such a dispatch
+  would need as many commands as the largest one, and refusing it is too late on the device.
 
 Known limit: copying from a render target on one queue while another queue samples it
 changes the image's layout under the sampling queue. Keeping every render target in the

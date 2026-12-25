@@ -2,6 +2,7 @@ use super::*;
 use crate::device::BackendKind;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How kernels reach textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +74,8 @@ pub struct Builder {
     /// Whether indices are compared to lengths.
     checked: bool,
     errors: Vec<String>,
+    /// No other builder has the same.
+    serial: u64,
 }
 
 thread_local! {
@@ -102,7 +105,9 @@ impl Builder {
         if workgroup.contains(&0) {
             return Err(format!("{name}: a workgroup size cannot be zero"));
         }
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let builder = Self {
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             kernel: Kernel {
                 name: name.to_owned(),
                 stage,
@@ -184,6 +189,19 @@ impl Builder {
         self.errors.push(message.into());
     }
 
+    /// Tells this kernel from all others, also from the same one built again.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Reports the use of something that was made in the kernel `serial`, if
+    /// it is not this one. Its values mean something else here.
+    pub(crate) fn expect_own(&mut self, serial: u64) {
+        if serial != self.serial {
+            self.error("something of another kernel is used, which it was carried out of");
+        }
+    }
+
     pub fn scalar(&self, value: ValueID) -> Scalar {
         self.kernel.values.get(value.0 as usize).copied().unwrap_or(Scalar::U32)
     }
@@ -252,6 +270,10 @@ impl Builder {
     }
 
     pub fn unary(&mut self, op: UnaryOp, a: ValueID) -> ValueID {
+        if !op.accepts(self.scalar(a)) {
+            self.error(format!("{op:?} means nothing for {:?}", self.scalar(a)));
+            return a;
+        }
         if let Some(result) = self.constant_of(a).and_then(|a| a.unary(op)) {
             return self.constant(result);
         }
@@ -371,6 +393,10 @@ impl Builder {
 
     pub fn binary(&mut self, op: BinaryOp, a: ValueID, b: ValueID) -> ValueID {
         let scalar = self.scalar(a);
+        if !op.accepts(scalar) {
+            self.error(format!("{op:?} means nothing for {scalar:?}"));
+            return a;
+        }
         let (x, y) = (self.constant_of(a), self.constant_of(b));
         let integer = scalar.is_integer();
         if let (Some(x), Some(y)) = (x, y)
@@ -410,7 +436,12 @@ impl Builder {
             }
             _ => {}
         }
-        self.emit(scalar, Op::Binary(op, a, b))
+        let result = self.emit(scalar, Op::Binary(op, a, b));
+        if self.precise && scalar.is_float() {
+            // Not even a sum outside of the precise part fuses with it.
+            self.definitions[result.0 as usize] = None;
+        }
+        result
     }
 
     /// Turns a sum with a product into a fused multiply-add.
@@ -534,6 +565,12 @@ impl Builder {
                 self.emit(to, Op::Cast(a))
             }
             (Scalar::F64, Scalar::F16, _) => self.narrow(a),
+            // Few targets know how to go all the way at once. What a half can
+            // hold fits into an `f32` as it is.
+            (Scalar::I64 | Scalar::U64, Scalar::F16, _) => {
+                let single = self.emit(Scalar::F32, Op::Cast(a));
+                self.emit(to, Op::Cast(single))
+            }
             _ => self.emit(to, Op::Cast(a)),
         }
     }
@@ -636,35 +673,42 @@ impl Builder {
         TileID(self.kernel.tiles.len() as u32 - 1)
     }
 
-    /// Reserves `size` bytes of the argument block.
-    fn reserve(&mut self, size: u32, align: u32) -> u32 {
-        let offset = self.kernel.argument_size.next_multiple_of(align);
-        self.kernel.argument_size = offset + size;
-        offset
+    /// Adds a parameter behind the others, whatever its offset is, and gives
+    /// the offset it gets.
+    fn parameter(&mut self, parameter: Parameter) -> u32 {
+        let parameter = parameter.after(self.kernel.argument_size);
+        self.kernel.argument_size = parameter.offset() + parameter.size();
+        self.kernel.parameters.push(parameter);
+        parameter.offset()
     }
 
-    /// Adds a buffer parameter and gives its index.
-    pub fn buffer_parameter(&mut self, element: u32, access: Access) -> u32 {
-        let offset = self.reserve(16, 8);
-        self.kernel.parameters.push(Parameter::Buffer { offset, element, access });
-        self.kernel.parameters.len() as u32 - 1
+    /// Adds a buffer of elements of this size and alignment to the parameters
+    /// and gives its index and offset.
+    pub fn buffer_parameter(&mut self, element: u32, align: u32, access: Access) -> (u32, u32) {
+        let offset = self.parameter(Parameter::Buffer { offset: 0, element, align, access });
+        (self.kernel.parameters.len() as u32 - 1, offset)
     }
 
     /// Adds plain data to the parameters and gives its offset.
     pub fn data_parameter(&mut self, size: u32, align: u32) -> u32 {
-        let offset = self.reserve(size, align);
-        self.kernel.parameters.push(Parameter::Data { offset, size });
-        offset
+        self.parameter(Parameter::Data { offset: 0, size, align })
     }
 
     /// Adds a texture or sampler and gives its handle.
     pub fn handle_parameter(&mut self, kind: HandleKind) -> ValueID {
-        let offset = self.reserve(8, 8);
-        self.kernel.parameters.push(Parameter::Handle { offset, kind });
+        let offset = self.parameter(Parameter::Handle { offset: 0, kind });
         self.emit(Scalar::U64, Op::Argument(offset))
     }
 
+    /// Most blocks inside of each other. Whatever goes through a kernel does so
+    /// recursively, and a thread has only so much stack. Metal's own compiler
+    /// ends at 256.
+    const DEEPEST: usize = 200;
+
     pub fn open(&mut self) {
+        if self.blocks.len() > Self::DEEPEST {
+            self.error("branches and loops lie too deep inside of each other");
+        }
         self.blocks.push(Vec::new());
     }
 

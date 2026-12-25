@@ -245,6 +245,9 @@ impl Rasterizer {
         let Scratch(Some([shapes, lies, passed, marks])) = &*scratch else {
             return Err(Error::Invalid("no scratch memory".to_owned()));
         };
+        if all.div_ceil(most as u64) > Commands::MOST_PARTS {
+            return Err(Error::Invalid(format!("a draw of {all} triangles is too large")));
+        }
         let mut done = 0;
         while done < all {
             let now = (all - done).min(most as u64) as u32;
@@ -336,6 +339,14 @@ impl Rasterizer {
         let zero = 0.0f32.constant();
         let (x, y) = (edge.x(), edge.y());
         x.compare(CompareOp::Gt, zero) | (x.compare(CompareOp::Eq, zero) & y.compare(CompareOp::Lt, zero))
+    }
+
+    /// A power of two that brings a number near 1. The factors of an edge stay
+    /// the same but for their exponents.
+    #[function]
+    fn scale(size: f32) -> f32 {
+        let exponent = (size.bitcast::<u32>() >> 23).clamp(1, 253);
+        ((254 - exponent) << 23).bitcast::<f32>()
     }
 
     /// Marks a triangle in a tile's mask.
@@ -489,12 +500,16 @@ impl Program {
             corners.at(corner).set(self.shade_vertex(vertex, instance, passed, (id * 3 + corner) * self.varyings));
         });
         let [a, b, c] = [0u32, 1, 2].map(|i| corners.at(i).get());
+        // What follows multiplies up to three of them, and only ratios matter.
+        let scale = Rasterizer::scale(a.w().abs().max(b.w().abs()).max(c.w().abs()));
+        let (depths, divisors) = ([a.z(), b.z(), c.z()], float4(a.w(), b.w(), c.w(), 0.0));
+        let [a, b, c] = [a, b, c].map(|corner| corner * scale);
         let edges = [Rasterizer::edge(b, c), Rasterizer::edge(c, a), Rasterizer::edge(a, b)];
-        for (row, z) in (0u32..).zip([a.z(), b.z(), c.z()]) {
+        for (row, z) in (0u32..).zip(depths) {
             let [first, second, third] = edges.map(|edge| edge.0[row as usize]);
             shapes.at(id * Rasterizer::ROWS + row).set(float4(first, second, third, z));
         }
-        shapes.at(id * Rasterizer::ROWS + 3).set(float4(a.w(), b.w(), c.w(), 0.0));
+        shapes.at(id * Rasterizer::ROWS + 3).set(divisors);
         let [bc, ca, ab] = edges;
         let (cull, samples) = (self.state.draw.cull, self.state.samples);
         lies.at(id).set(Rasterizer::bin(cull, samples, batch, masks, id, a, b, c, bc, ca, ab));
@@ -569,8 +584,13 @@ impl Program {
             let held: Vec<Vec<_>> = (0..formats.len())
                 .map(|_| samples.iter().map(|_| Flow::variable(Float4::splat(0.0).constant())).collect())
                 .collect();
+            // Depth comes last. Without a test nobody asks for it.
+            let test = self.state.draw.depth;
+            let colors = self.state.colors.len();
+            let read = if test.is_some() { formats.len() } else { colors };
+            let written = if test.is_some_and(|test| test.write) { formats.len() } else { colors };
             Flow::if_then(inside, || {
-                for (target, held) in held.iter().enumerate() {
+                for (target, held) in held.iter().enumerate().take(read) {
                     for (sample, held) in held.iter().enumerate() {
                         held.set(Texels::decode_known(formats[target], address(target, sample)));
                     }
@@ -592,7 +612,7 @@ impl Program {
                 );
             });
             Flow::if_then(touched.get(), || {
-                for (target, held) in held.iter().enumerate() {
+                for (target, held) in held.iter().enumerate().take(written) {
                     for (sample, held) in held.iter().enumerate() {
                         Texels::encode(formats[target], address(target, sample), held.get());
                     }
@@ -740,7 +760,10 @@ impl Program {
                 for ((color, held), format) in colors.iter().zip(held).zip(&self.state.colors) {
                     let old = held[sample].get();
                     let limited = |color: Value<Float4>| if format.is_unorm() { color.clamp(0.0, 1.0) } else { color };
-                    let new = limited(Self::blend(self.state.draw.blend, limited(*color), old));
+                    let blend = self.state.draw.blend;
+                    let new = limited(Self::blend(blend, limited(*color), old));
+                    // The next triangle meets what a target can hold.
+                    let new = if blend == Blend::Replace { new } else { Texels::round(*format, new) };
                     held[sample].set(passes.select::<Float4>(new, old));
                 }
                 if let (Some(depths), true) = (depths, test.is_some_and(|test| test.write)) {

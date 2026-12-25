@@ -120,12 +120,13 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
                 )*
             }
 
-            fn from_leaves(__leaves: &[::mibri::ir::ValueID]) -> #value {
+            unsafe fn from_leaves(__leaves: &[::mibri::ir::ValueID]) -> #value {
                 let mut __rest = __leaves;
                 #(
                     let (__first, __others) =
                         __rest.split_at(<#types as ::mibri::kernel::KernelType>::leaf_count());
-                    let #converters = <#types as ::mibri::kernel::KernelType>::from_leaves(__first);
+                    // SAFETY: these are the leaves of the field.
+                    let #converters = unsafe { <#types as ::mibri::kernel::KernelType>::from_leaves(__first) };
                     __rest = __others;
                 )*
                 let _ = __rest;
@@ -182,8 +183,8 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
         impl ::mibri::kernel::Merge for #value {
             type Slot = (#(<<#types as ::mibri::kernel::KernelType>::Value as ::mibri::kernel::Merge>::Slot,)*);
 
-            fn reserve(&self) -> Self::Slot {
-                (#(::mibri::kernel::Merge::reserve(&self.#field_names),)*)
+            fn reserve() -> Self::Slot {
+                (#(<<#types as ::mibri::kernel::KernelType>::Value as ::mibri::kernel::Merge>::reserve(),)*)
             }
 
             fn store(self, slot: &Self::Slot) {
@@ -191,8 +192,9 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
                 #(::mibri::kernel::Merge::store(self.#field_names, #converters);)*
             }
 
-            fn load(slot: &Self::Slot) -> Self {
-                #value { #(#field_names: ::mibri::kernel::Merge::load(&slot.#indices)),* }
+            unsafe fn load(slot: &Self::Slot) -> Self {
+                // SAFETY: passed on to the caller.
+                unsafe { #value { #(#field_names: ::mibri::kernel::Merge::load(&slot.#indices)),* } }
             }
         }
 

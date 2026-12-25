@@ -9,8 +9,9 @@ use crate::memory::MemoryStatus;
 use crate::program::{Invocation, ProgramKey};
 use crate::render::PipelineState;
 use crate::texture::{Sampler, SamplerDescriptor, Texture, TextureDescriptor};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -105,6 +106,10 @@ pub struct DeviceOptions {
     /// Bytes of memory for the triangles of a draw on devices without
     /// rendering hardware. A draw with more of them takes several steps.
     pub raster_memory: u64,
+    /// Bytes of device memory that algorithms and draws without rendering
+    /// hardware leave for the next ones, at most. What one needs beyond that is
+    /// allocated each time.
+    pub kept_memory: u64,
     /// Bytes that are taken from the driver at once, where Mibri divides
     /// memory itself: with Vulkan, whose drivers allow only some thousands of
     /// allocations. Buffers larger than half of it get memory of their own.
@@ -131,6 +136,7 @@ impl Default for DeviceOptions {
             cpu_subgroup_size: 8,
             validation: false,
             raster_memory: 32 << 20,
+            kept_memory: 512 << 20,
             memory_block: 256 << 20,
             program_cache: None,
         }
@@ -148,17 +154,107 @@ pub enum QueueKind {
     Copy,
 }
 
+/// Values that are made once for each key and kept.
+struct Known<K, V>(Mutex<HashMap<K, V>>);
+
+impl<K, V> Default for Known<K, V> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> Known<K, V> {
+    /// Made without the lock: two threads may do the same work once, but none
+    /// waits for the work of another key.
+    fn get_or_make(&self, key: &K, make: impl FnOnce() -> Result<V>) -> Result<V> {
+        let known = Lock::get(&self.0).get(key).cloned();
+        if let Some(value) = known {
+            return Ok(value);
+        }
+        let value = make()?;
+        Lock::get(&self.0).insert(key.clone(), value.clone());
+        Ok(value)
+    }
+}
+
+/// Memory that is used again once no work uses it any more.
+struct Pool {
+    location: MemoryLocation,
+    /// Sizes are powers of two from here on.
+    least: u64,
+    /// Bytes that are kept in all. Larger memory is made for one use.
+    most: u64,
+    memory: Mutex<VecDeque<Arc<dyn Allocation>>>,
+}
+
+impl Pool {
+    /// Most allocations that are kept.
+    const COUNT: usize = 16;
+    /// How many times as large as asked for free memory may be. Something small
+    /// must not take what something large will need.
+    const WASTE: u64 = 4;
+
+    fn new(location: MemoryLocation, least: u64, most: u64) -> Self {
+        Self { location, least, most, memory: Mutex::default() }
+    }
+
+    /// The smallest free memory that is large enough.
+    fn find(&self, size: u64) -> Option<Arc<dyn Allocation>> {
+        let most = size.saturating_mul(Self::WASTE);
+        let mut pool = Lock::get(&self.memory);
+        // `get_mut` also sees what the last user wrote before letting go.
+        let free = pool
+            .iter_mut()
+            .filter_map(|m| ((size..=most).contains(&m.size()) && Arc::get_mut(m).is_some()).then_some(m));
+        free.min_by_key(|memory| memory.size()).map(|memory| memory.clone())
+    }
+
+    /// Keeps memory for later, in place of the oldest if there is too much.
+    fn keep(&self, memory: Arc<dyn Allocation>) {
+        let mut pool = Lock::get(&self.memory);
+        pool.push_back(memory);
+        while pool.len() > Self::COUNT || pool.iter().map(|m| m.size()).sum::<u64>() > self.most {
+            pool.pop_front();
+        }
+    }
+
+    fn take(&self, device: &Device, size: u64) -> Result<Arc<dyn Allocation>> {
+        if size > self.most {
+            return device.allocate(size, self.location);
+        }
+        let rounded = size.max(self.least).next_power_of_two();
+        if let Some(memory) = self.find(rounded) {
+            return Ok(memory);
+        }
+        match device.allocate(rounded, self.location) {
+            Ok(memory) => {
+                self.keep(memory.clone());
+                Ok(memory)
+            }
+            // There may still be room for what is needed.
+            Err(Error::OutOfMemory { .. }) if size < rounded => device.allocate(size, self.location),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn clear(&self) {
+        Lock::get(&self.memory).clear();
+    }
+}
+
 struct Inner {
     backend: Arc<dyn Backend>,
     activity: Arc<Activity>,
     queue: Arc<Queue>,
-    programs: Mutex<HashMap<ProgramKey, Compiled>>,
-    pipelines: Mutex<HashMap<PipelineKey, Pair<Arc<dyn Program>>>>,
-    staging: Mutex<Vec<Arc<dyn Allocation>>>,
-    scratch: Mutex<Vec<Arc<dyn Allocation>>>,
+    programs: Known<ProgramKey, Compiled>,
+    pipelines: Known<PipelineKey, Pair<Arc<dyn Program>>>,
+    /// Memory of the host that uploads go through.
+    staging: Pool,
+    /// Memory of the device between the kernels of an algorithm or a draw.
+    scratch: Pool,
     /// How many numbers the vertex shader of a pair passes on; only for
     /// devices without rendering hardware.
-    varyings: Mutex<HashMap<PipelineKey, Pair<u32>>>,
+    varyings: Known<PipelineKey, Pair<u32>>,
     raster_memory: u64,
     last_upload: Mutex<Option<Fence>>,
 }
@@ -294,11 +390,11 @@ impl Device {
             backend,
             activity,
             queue,
-            programs: Mutex::default(),
-            pipelines: Mutex::default(),
-            staging: Mutex::default(),
-            scratch: Mutex::default(),
-            varyings: Mutex::default(),
+            programs: Known::default(),
+            pipelines: Known::default(),
+            staging: Pool::new(MemoryLocation::HostWrite, 1 << 20, 16 << 20),
+            scratch: Pool::new(MemoryLocation::Device, 1 << 12, options.kept_memory),
+            varyings: Known::default(),
             raster_memory: options.raster_memory,
             last_upload: Mutex::default(),
         })))
@@ -427,22 +523,17 @@ impl Device {
 
     pub(crate) fn compiled(&self, invocation: &Invocation) -> Result<Compiled> {
         invocation.check(self, Stage::Compute)?;
-        if let Some(compiled) = Lock::get(&self.0.programs).get(&invocation.key) {
-            invocation.check_parameters(&compiled.parameters)?;
-            return Ok(compiled.clone());
-        }
-        // Compiled without the lock: two threads may do the same work once,
-        // but none waits for another kernel.
-        self.check_workgroup(invocation.name(), invocation.key.workgroup)?;
-        let kernel = invocation.build(self.0.backend.target())?;
-        self.check_kernel(&kernel)?;
-        invocation.check_parameters(&kernel.parameters)?;
-        let compiled = Compiled {
-            program: self.0.backend.compile(&kernel)?,
-            collective: kernel.collective,
-            parameters: kernel.parameters.into(),
-        };
-        Lock::get(&self.0.programs).insert(invocation.key.clone(), compiled.clone());
+        let compiled = self.0.programs.get_or_make(&invocation.key, || {
+            self.check_workgroup(invocation.name(), invocation.key.workgroup)?;
+            let kernel = invocation.build(self.0.backend.target())?;
+            self.check_kernel(&kernel)?;
+            Ok(Compiled {
+                program: self.0.backend.compile(&kernel)?,
+                collective: kernel.collective,
+                parameters: kernel.parameters.into(),
+            })
+        })?;
+        invocation.check_parameters(&compiled.parameters)?;
         Ok(compiled)
     }
 
@@ -493,37 +584,33 @@ impl Device {
         fragment: &Invocation,
         state: &PipelineState,
     ) -> Result<Arc<dyn Program>> {
-        let key = (vertex.key.clone(), fragment.key.clone(), state.clone());
-        let known = Lock::get(&self.0.pipelines).get(&key).cloned();
-        let pair = match known {
-            Some(pair) => pair,
-            None => {
-                let pair = self.pair(vertex, fragment, state, |vertex, fragment| {
-                    self.0.backend.pipeline(vertex, fragment, state)
-                })?;
-                Lock::get(&self.0.pipelines).insert(key, pair.clone());
-                pair
-            }
-        };
-        pair.check(vertex, fragment)?;
-        Ok(pair.compiled)
+        self.pair(&self.0.pipelines, vertex, fragment, state, |vertex, fragment| {
+            self.0.backend.pipeline(vertex, fragment, state)
+        })
     }
 
-    /// Builds and checks two shaders, then compiles them.
-    fn pair<T>(
+    /// Builds and checks two shaders, then compiles them, unless that is done
+    /// already.
+    fn pair<T: Clone>(
         &self,
+        known: &Known<PipelineKey, Pair<T>>,
         vertex: &Invocation,
         fragment: &Invocation,
         state: &PipelineState,
         compile: impl FnOnce(&Kernel, &Kernel) -> Result<T>,
-    ) -> Result<Pair<T>> {
-        let target = self.0.backend.target();
-        let (vertex, fragment) = (vertex.build(target)?, fragment.build(target)?);
-        self.check_kernel(&vertex)?;
-        self.check_kernel(&fragment)?;
-        state.check(&vertex, &fragment)?;
-        let compiled = compile(&vertex, &fragment)?;
-        Ok(Pair { compiled, vertex: vertex.parameters.into(), fragment: fragment.parameters.into() })
+    ) -> Result<T> {
+        let key = (vertex.key.clone(), fragment.key.clone(), state.clone());
+        let pair = known.get_or_make(&key, || {
+            let target = self.0.backend.target();
+            let (vertex, fragment) = (vertex.build(target)?, fragment.build(target)?);
+            self.check_kernel(&vertex)?;
+            self.check_kernel(&fragment)?;
+            state.check(&vertex, &fragment)?;
+            let compiled = compile(&vertex, &fragment)?;
+            Ok(Pair { compiled, vertex: vertex.parameters.into(), fragment: fragment.parameters.into() })
+        })?;
+        pair.check(vertex, fragment)?;
+        Ok(pair.compiled)
     }
 
     /// Checks a pair of shaders that is drawn with by [`Rasterizer`], and
@@ -531,59 +618,41 @@ impl Device {
     ///
     /// [`Rasterizer`]: crate::raster::Rasterizer
     pub(crate) fn varyings(&self, vertex: &Invocation, fragment: &Invocation, state: &PipelineState) -> Result<u32> {
-        let key = (vertex.key.clone(), fragment.key.clone(), state.clone());
-        let known = Lock::get(&self.0.varyings).get(&key).cloned();
-        let pair = match known {
-            Some(pair) => pair,
-            None => {
-                let count = |vertex: &Kernel, _: &Kernel| Ok(vertex.interface.varyings.len() as u32);
-                let pair = self.pair(vertex, fragment, state, count)?;
-                Lock::get(&self.0.varyings).insert(key, pair.clone());
-                pair
-            }
-        };
-        pair.check(vertex, fragment)?;
-        Ok(pair.compiled)
+        let count = |vertex: &Kernel, _: &Kernel| Ok(vertex.interface.varyings.len() as u32);
+        self.pair(&self.0.varyings, vertex, fragment, state, count)
     }
 
     pub(crate) fn raster_memory(&self) -> u64 {
         self.0.raster_memory
     }
 
+    /// Memory of the backend, see [`with_room`](Self::with_room).
+    pub(crate) fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
+        self.with_room(|| self.0.backend.allocate(size, location))
+    }
+
+    /// Makes something that takes memory. If there is no room, what finished
+    /// work and the pools still hold is given back, and `make` tries again.
+    pub(crate) fn with_room<T>(&self, make: impl Fn() -> Result<T>) -> Result<T> {
+        match make() {
+            Err(Error::OutOfMemory { .. }) => {
+                self.0.activity.release_finished();
+                self.0.staging.clear();
+                self.0.scratch.clear();
+                make()
+            }
+            result => result,
+        }
+    }
+
     /// Device memory of at least `size` bytes that no submitted work uses.
     pub(crate) fn scratch(&self, size: u64) -> Result<Arc<dyn Allocation>> {
-        const KEPT: usize = 16;
-        const LARGEST: u64 = 512 << 20;
-        if size > LARGEST {
-            return self.0.backend.allocate(size, MemoryLocation::Device);
-        }
-        let mut pool = Lock::get(&self.0.scratch);
-        let free = pool.iter().filter(|m| Arc::strong_count(m) == 1 && m.size() >= size).min_by_key(|m| m.size());
-        if let Some(free) = free {
-            return Ok(free.clone());
-        }
-        let memory = self.0.backend.allocate(size.next_power_of_two(), MemoryLocation::Device)?;
-        if pool.len() == KEPT {
-            pool.remove(0);
-        }
-        pool.push(memory.clone());
-        Ok(memory)
+        self.0.scratch.take(self, size)
     }
 
     /// Host memory of at least `size` bytes that no submitted work uses.
     pub(crate) fn staging(&self, size: u64) -> Result<Arc<dyn Allocation>> {
-        const CHUNK: u64 = 1 << 20;
-        const KEPT: usize = 16;
-        let mut pool = Lock::get(&self.0.staging);
-        if let Some(free) = pool.iter().find(|m| Arc::strong_count(m) == 1 && m.size() >= size) {
-            return Ok(free.clone());
-        }
-        let memory = self.0.backend.allocate(size.max(CHUNK), MemoryLocation::HostWrite)?;
-        // Large ones are not worth holding on to.
-        if size <= CHUNK && pool.len() < KEPT {
-            pool.push(memory.clone());
-        }
-        Ok(memory)
+        self.0.staging.take(self, size)
     }
 }
 

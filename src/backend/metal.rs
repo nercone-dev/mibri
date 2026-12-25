@@ -22,7 +22,7 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::sel;
-use objc2_foundation::{NSError, NSObjectProtocol, NSRange, NSString};
+use objc2_foundation::{NSError, NSObjectProtocol, NSPageSize, NSRange, NSString};
 use objc2_metal::*;
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -416,8 +416,10 @@ impl Backend for MetalBackend {
     }
 
     unsafe fn import(&self, pointer: NonNull<u8>, size: u64) -> Result<Arc<dyn Allocation>> {
-        // SAFETY: a plain query.
-        let page = unsafe { Libc::sysconf(Libc::PAGE_SIZE) } as u64;
+        if size > self.info.max_allocation {
+            return Err(Error::OutOfMemory { bytes: size });
+        }
+        let page = NSPageSize() as u64;
         if !(pointer.as_ptr() as u64).is_multiple_of(page) || !size.is_multiple_of(page) {
             return Err(Error::Invalid(format!("imported memory must start and end at a multiple of {page} bytes")));
         }
@@ -602,22 +604,6 @@ impl Backend for MetalBackend {
     }
 }
 
-/// The one function of the system that no binding used here has.
-struct Libc;
-
-impl Libc {
-    /// `_SC_PAGESIZE` on Apple's systems.
-    const PAGE_SIZE: i32 = 29;
-
-    unsafe fn sysconf(name: i32) -> i64 {
-        unsafe extern "C" {
-            fn sysconf(name: i32) -> std::ffi::c_long;
-        }
-        // SAFETY: `sysconf` takes any number.
-        unsafe { sysconf(name) as i64 }
-    }
-}
-
 #[derive(Default)]
 struct QueueState {
     last: u64,
@@ -721,7 +707,8 @@ impl QueueObject for MetalQueue {
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
         let Some(buffer) = self.find(submission)? else { return Ok(()) };
         if let Some(timeout) = timeout {
-            let timeout = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+            // Rounded up: less than a millisecond is not no time at all.
+            let timeout = timeout.as_nanos().div_ceil(1_000_000).try_into().unwrap_or(u64::MAX);
             if !self.event.waitUntilSignaledValue_timeoutMS(submission, timeout) {
                 return Err(Error::Timeout);
             }
@@ -820,18 +807,29 @@ impl Encoder<'_> {
         MTLSize { width: width as usize, height: height as usize, depth: depth as usize }
     }
 
-    /// Memory with a copy of arguments too long to be part of the commands.
-    fn long_arguments(&self, bytes: &[u8]) -> Result<Object<dyn MTLBuffer>> {
+    /// Gives arguments to a stage: by `inline`, which copies the bytes into the
+    /// commands, or by `buffer` if they are too many for that.
+    fn give_arguments(
+        &self,
+        bytes: &[u8],
+        inline: impl FnOnce(NonNull<c_void>, usize),
+        buffer: impl FnOnce(&ProtocolObject<dyn MTLBuffer>),
+    ) -> Result<()> {
         let pointer = NonNull::from(bytes).cast::<c_void>();
+        if bytes.len() <= Self::INLINE {
+            inline(pointer, bytes.len());
+            return Ok(());
+        }
         // SAFETY: Metal copies `bytes.len()` bytes from there.
-        let buffer = unsafe {
+        let memory = unsafe {
             self.context.device.newBufferWithBytes_length_options(
                 pointer,
                 bytes.len(),
                 MTLResourceOptions::StorageModeShared,
             )
         };
-        buffer.ok_or(Error::OutOfMemory { bytes: bytes.len() as u64 })
+        buffer(&*memory.ok_or(Error::OutOfMemory { bytes: bytes.len() as u64 })?);
+        Ok(())
     }
 
     fn encode(&mut self, command: &Command) -> Result<()> {
@@ -941,11 +939,11 @@ impl Encoder<'_> {
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(&*self.context.textures.buffer), 0, 1);
             encoder.setBuffer_offset_atIndex(Some(&*self.context.samplers.buffer), 0, 2);
-            if arguments.len() <= Self::INLINE {
-                encoder.setBytes_length_atIndex(NonNull::from(arguments).cast(), arguments.len(), 0);
-            } else {
-                encoder.setBuffer_offset_atIndex(Some(&*self.long_arguments(arguments)?), 0, 0);
-            }
+            self.give_arguments(
+                arguments,
+                |bytes, length| encoder.setBytes_length_atIndex(bytes, length, 0),
+                |buffer| encoder.setBuffer_offset_atIndex(Some(buffer), 0, 0),
+            )?;
         }
         if let Current::Compute(_, known) = &mut self.current {
             for (resource, access) in resources {
@@ -1074,20 +1072,19 @@ impl Encoder<'_> {
             });
             let [x, y, width, height] = draw.scissor.map(|v| v as usize);
             encoder.setScissorRect(MTLScissorRect { x, y, width, height });
-            let (vertex, fragment) = (&draw.vertex_arguments, &draw.fragment_arguments);
             // SAFETY: Metal copies the arguments; the index is the one
             // shaders use.
             unsafe {
-                if vertex.len() <= Self::INLINE {
-                    encoder.setVertexBytes_length_atIndex(NonNull::from(&vertex[..]).cast(), vertex.len(), 0);
-                } else {
-                    encoder.setVertexBuffer_offset_atIndex(Some(&*self.long_arguments(vertex)?), 0, 0);
-                }
-                if fragment.len() <= Self::INLINE {
-                    encoder.setFragmentBytes_length_atIndex(NonNull::from(&fragment[..]).cast(), fragment.len(), 0);
-                } else {
-                    encoder.setFragmentBuffer_offset_atIndex(Some(&*self.long_arguments(fragment)?), 0, 0);
-                }
+                self.give_arguments(
+                    &draw.vertex_arguments,
+                    |bytes, length| encoder.setVertexBytes_length_atIndex(bytes, length, 0),
+                    |buffer| encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, 0),
+                )?;
+                self.give_arguments(
+                    &draw.fragment_arguments,
+                    |bytes, length| encoder.setFragmentBytes_length_atIndex(bytes, length, 0),
+                    |buffer| encoder.setFragmentBuffer_offset_atIndex(Some(buffer), 0, 0),
+                )?;
             }
             let topology = match state.draw.topology {
                 Topology::Triangles => MTLPrimitiveType::Triangle,

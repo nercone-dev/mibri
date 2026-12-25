@@ -9,6 +9,7 @@ use ash::vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 /// An image of the swapchain.
 struct Image {
@@ -20,6 +21,8 @@ struct Image {
 /// A window's swapchain.
 pub(super) struct VulkanSurface {
     context: Arc<Context>,
+    /// Gives images their first layout.
+    beginner: Arc<VulkanQueue>,
     functions: ash::khr::surface::Instance,
     swapchains: ash::khr::swapchain::Device,
     surface: vk::SurfaceKHR,
@@ -36,7 +39,8 @@ impl VulkanSurface {
     /// # Safety
     ///
     /// Display and window must be valid.
-    pub unsafe fn new(context: &Arc<Context>, display: RawDisplayHandle, window: RawWindowHandle) -> Result<Self> {
+    pub unsafe fn new(beginner: &Arc<VulkanQueue>, display: RawDisplayHandle, window: RawWindowHandle) -> Result<Self> {
+        let context = beginner.context();
         let (entry, instance) = (&context.instance.entry, &context.instance.instance);
         if !context.abilities.can_present() {
             return Err(Error::Unavailable("the Vulkan device cannot draw to windows".to_owned()));
@@ -80,6 +84,7 @@ impl VulkanSurface {
         let surface = surface.map_err(Context::error)?;
         let mut this = Self {
             context: context.clone(),
+            beginner: beginner.clone(),
             functions: ash::khr::surface::Instance::new(entry, instance),
             swapchains: ash::khr::swapchain::Device::new(instance, &context.device),
             surface,
@@ -139,6 +144,16 @@ impl VulkanSurface {
     }
 }
 
+impl VulkanSurface {
+    /// Gives back an image that cannot be shown, which is only possible with
+    /// the whole swapchain. The next `acquire` asks for another one.
+    fn give_up(&mut self) {
+        let old = self.retire();
+        // SAFETY: the device is idle, and nothing else uses it.
+        unsafe { self.swapchains.destroy_swapchain(old, None) };
+    }
+}
+
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
         let old = self.retire();
@@ -193,6 +208,10 @@ impl SurfaceObject for VulkanSurface {
                     vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
                 ];
                 let alpha = alpha.into_iter().find(|a| limits.supported_composite_alpha.contains(*a));
+                // Queues of every kind can read and write frames.
+                let families = &self.context.sharing;
+                let shared = families.len() > 1;
+                let sharing = if shared { vk::SharingMode::CONCURRENT } else { vk::SharingMode::EXCLUSIVE };
                 let info = vk::SwapchainCreateInfoKHR::default()
                     .surface(self.surface)
                     .min_image_count((limits.min_image_count + 1).min(ceiling))
@@ -201,7 +220,8 @@ impl SurfaceObject for VulkanSurface {
                     .image_extent(extent)
                     .image_array_layers(1)
                     .image_usage(wanted)
-                    .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .image_sharing_mode(sharing)
+                    .queue_family_indices(if shared { families } else { &[] })
                     .pre_transform(if upright { identity } else { limits.current_transform })
                     .composite_alpha(alpha.unwrap_or(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED))
                     .present_mode(fast.unwrap_or(vk::PresentModeKHR::FIFO))
@@ -225,6 +245,8 @@ impl SurfaceObject for VulkanSurface {
     }
 
     fn acquire(&mut self) -> Result<Option<Arc<dyn TextureObject>>> {
+        /// Some systems have no images for windows that nobody sees.
+        const PATIENCE: Duration = Duration::from_secs(1);
         if self.swapchain == vk::SwapchainKHR::null() {
             return Ok(None);
         }
@@ -232,13 +254,15 @@ impl SurfaceObject for VulkanSurface {
             return Ok(Some(texture.clone()));
         }
         let fences = [self.free];
+        let patience = PATIENCE.as_nanos() as u64;
         // SAFETY: the fence is not in use: it was waited for.
         let index = unsafe {
             let acquired =
-                self.swapchains.acquire_next_image(self.swapchain, u64::MAX, vk::Semaphore::null(), self.free);
+                self.swapchains.acquire_next_image(self.swapchain, patience, vk::Semaphore::null(), self.free);
             let index = match acquired {
                 Ok((index, _)) => index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(None),
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Err(Error::Timeout),
                 Err(error) => return Err(Context::error(error)),
             };
             self.context.device.wait_for_fences(&fences, true, u64::MAX).map_err(Context::error)?;
@@ -247,7 +271,12 @@ impl SurfaceObject for VulkanSurface {
         };
         let image = self.images.get(index as usize).ok_or_else(|| Context::failed("an unknown swapchain image"))?;
         let home = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let texture = Arc::new(VulkanTexture::new(&self.context, image.image, false, self.format, home));
+        let mut texture = VulkanTexture::new(&self.context, image.image, false, self.format, home);
+        if let Err(error) = texture.begin(&self.beginner) {
+            self.give_up();
+            return Err(error);
+        }
+        let texture = Arc::new(texture);
         self.current = Some((index, texture.clone()));
         Ok(Some(texture))
     }
@@ -266,10 +295,7 @@ impl SurfaceObject for VulkanSurface {
             Ok(())
         });
         if let Err(error) = handed {
-            // An image can only be given back with its swapchain.
-            let old = self.retire();
-            // SAFETY: the device is idle, and nothing else uses it.
-            unsafe { self.swapchains.destroy_swapchain(old, None) };
+            self.give_up();
             return Err(error);
         }
         self.release();

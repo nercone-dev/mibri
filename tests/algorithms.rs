@@ -236,6 +236,11 @@ fn mistakes_are_errors() {
         assert!(square.record(&mut commands, &large, &large, &other).is_ok());
         assert!(Scan::inclusive(Operation::Sum).record(&mut commands, &small, &large).is_err());
         assert!(Sort::ascending().record_pairs(&mut commands, &small, &large).is_err());
+        let (first, second) = (large.slice(..8), large.slice(7..15));
+        assert!(Scan::inclusive(Operation::Sum).record(&mut commands, &first, &second).is_err());
+        assert!(Scan::inclusive(Operation::Sum).record(&mut commands, &first, &large.slice(8..)).is_ok());
+        assert!(Scan::inclusive(Operation::Sum).record(&mut commands, &first, &first).is_ok());
+        assert!(Sort::ascending().record_pairs(&mut commands, &first, &second).is_err());
     });
 }
 

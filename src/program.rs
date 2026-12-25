@@ -50,14 +50,6 @@ impl WorkgroupSize for [u32; 3] {
     }
 }
 
-/// One argument, as it goes into the argument block.
-#[derive(Clone)]
-enum Value {
-    Buffer { address: u64, length: u32, element: u32, access: Access },
-    Data { bytes: Vec<u8>, align: u32 },
-    Handle { bits: u64, kind: HandleKind },
-}
-
 /// A kernel or shader together with its arguments, ready to be dispatched or
 /// drawn with. Functions marked `#[kernel]`, `#[vertex]` and `#[fragment]`
 /// give one; it can also be put together by hand.
@@ -66,7 +58,10 @@ pub struct Invocation {
     pub(crate) stage: Stage,
     pub(crate) name: &'static str,
     pub(crate) key: ProgramKey,
-    values: Vec<Value>,
+    /// The argument block, whose header is filled in when it is used.
+    block: Vec<u8>,
+    /// What lies in the block.
+    parameters: Vec<Parameter>,
     pub(crate) resources: Vec<(Resource, Access)>,
     devices: Vec<WeakDevice>,
     body: Arc<dyn Fn() + Send + Sync>,
@@ -85,11 +80,15 @@ impl Invocation {
     /// function pointers can: compiled programs are found by it.
     pub fn new(stage: Stage, name: &'static str, location: &'static str) -> Self {
         let workgroup = if stage == Stage::Compute { [64, 1, 1] } else { [1; 3] };
+        // Room for the arguments most kernels have.
+        let mut block = Vec::with_capacity(128);
+        block.resize(Kernel::HEADER as usize, 0);
         Self {
             stage,
             name,
             key: ProgramKey { body: TypeId::of::<()>(), location, constants: String::new(), workgroup },
-            values: Vec::new(),
+            block,
+            parameters: Vec::with_capacity(4),
             resources: Vec::new(),
             devices: Vec::new(),
             body: Arc::new(|| ()),
@@ -121,25 +120,41 @@ impl Invocation {
         self.body = Arc::new(body);
     }
 
+    /// Adds a parameter behind the others, whatever its offset is.
+    fn argument(&mut self, parameter: Parameter, bytes: &[u8]) {
+        let parameter = parameter.after(self.block.len() as u32);
+        self.block.resize(parameter.offset() as usize, 0);
+        self.block.extend(bytes);
+        self.block.resize((parameter.offset() + parameter.size()) as usize, 0);
+        self.parameters.push(parameter);
+    }
+
+    fn elements<T: Element>(&mut self, address: u64, length: u32, access: Access) {
+        let (element, align) = (size_of::<T>() as u32, align_of::<T>() as u32);
+        let mut bytes = [0; 12];
+        bytes[..8].copy_from_slice(&address.to_ne_bytes());
+        bytes[8..].copy_from_slice(&length.to_ne_bytes());
+        self.argument(Parameter::Buffer { offset: 0, element, align, access }, &bytes);
+    }
+
+    fn handle(&mut self, bits: u64, kind: HandleKind) {
+        self.argument(Parameter::Handle { offset: 0, kind }, &bits.to_ne_bytes());
+    }
+
     pub fn buffer<T: Element>(&mut self, buffer: &Buffer<T>, access: Access) {
-        self.values.push(Value::Buffer {
-            address: buffer.memory.address() + buffer.offset,
-            length: buffer.length.try_into().unwrap_or(u32::MAX),
-            element: size_of::<T>() as u32,
-            access,
-        });
+        let length = buffer.length.try_into().unwrap_or(u32::MAX);
+        self.elements::<T>(buffer.pointer().address(), length, access);
         self.uses(buffer, access);
     }
 
     pub fn data<T: KernelType + bytemuck::Pod>(&mut self, value: &T) {
-        self.values.push(Value::Data { bytes: bytemuck::bytes_of(value).to_vec(), align: align_of::<T>() as u32 });
+        let (size, align) = (size_of::<T>() as u32, align_of::<T>() as u32);
+        self.argument(Parameter::Data { offset: 0, size, align }, bytemuck::bytes_of(value));
     }
 
     pub fn texture<T: TextureParameter>(&mut self, texture: &Texture) {
         match texture.handle::<T>() {
-            Ok(handle) => {
-                self.values.push(Value::Handle { bits: bytemuck::cast::<Handle<T>, u64>(handle), kind: T::KIND })
-            }
+            Ok(handle) => self.handle(bytemuck::cast::<Handle<T>, u64>(handle), T::KIND),
             Err(error) => self.fail(error.to_string()),
         }
         let access = if T::KIND == HandleKind::Storage { Access::ReadWrite } else { Access::Read };
@@ -147,7 +162,7 @@ impl Invocation {
     }
 
     pub fn sampler(&mut self, sampler: &Sampler) {
-        self.values.push(Value::Handle { bits: bytemuck::cast(sampler.handle()), kind: HandleKind::Sampler });
+        self.handle(bytemuck::cast(sampler.handle()), HandleKind::Sampler);
         self.uses_sampler(sampler);
     }
 
@@ -164,8 +179,7 @@ impl Invocation {
         length: u32,
         access: Access,
     ) {
-        let element = size_of::<T>() as u32;
-        self.values.push(Value::Buffer { address: memory.address() + offset, length, element, access });
+        self.elements::<T>(memory.address() + offset, length, access);
         let range = Some((offset, offset + length as u64 * size_of::<T>() as u64));
         self.resources.push((Resource::Memory { memory: memory.clone(), range }, access));
     }
@@ -173,7 +187,10 @@ impl Invocation {
     /// Takes the arguments of another program after the own ones, for a body
     /// that describes that program as a part of itself.
     pub(crate) fn include(&mut self, other: &Self) {
-        self.values.extend(other.values.iter().cloned());
+        for parameter in &other.parameters {
+            let start = parameter.offset() as usize;
+            self.argument(*parameter, &other.block[start..start + parameter.size() as usize]);
+        }
         self.resources.extend(other.resources.iter().cloned());
         self.devices.extend(other.devices.iter().cloned());
         self.constant(&other.key);
@@ -297,53 +314,9 @@ impl Invocation {
         }
     }
 
-    /// Appends the arguments to a block, as [`Builder`] lays out parameters.
-    pub(crate) fn encode(&self, block: &mut Vec<u8>) {
-        fn align(block: &mut Vec<u8>, to: usize) {
-            block.resize(block.len().next_multiple_of(to), 0);
-        }
-        for value in &self.values {
-            match value {
-                Value::Buffer { address, length, .. } => {
-                    align(block, 8);
-                    block.extend(address.to_ne_bytes());
-                    block.extend(length.to_ne_bytes());
-                    block.extend([0; 4]);
-                }
-                Value::Data { bytes, align: to } => {
-                    align(block, *to as usize);
-                    block.extend(bytes);
-                }
-                Value::Handle { bits, .. } => {
-                    align(block, 8);
-                    block.extend(bits.to_ne_bytes());
-                }
-            }
-        }
-    }
-
     /// Checks that the arguments are the ones a compiled kernel takes.
     pub(crate) fn check_parameters(&self, parameters: &[Parameter]) -> Result<()> {
-        let mut end = Kernel::HEADER;
-        let mut given = Vec::with_capacity(self.values.len());
-        for value in &self.values {
-            let mut reserve = |size: u32, align: u32| {
-                let offset = end.next_multiple_of(align);
-                end = offset + size;
-                offset
-            };
-            given.push(match value {
-                Value::Buffer { element, access, .. } => {
-                    Parameter::Buffer { offset: reserve(16, 8), element: *element, access: *access }
-                }
-                Value::Data { bytes, align } => {
-                    let size = bytes.len() as u32;
-                    Parameter::Data { offset: reserve(size, *align), size }
-                }
-                Value::Handle { kind, .. } => Parameter::Handle { offset: reserve(8, 8), kind: *kind },
-            });
-        }
-        if given != parameters {
+        if self.parameters != parameters {
             return Err(Error::Invalid(format!(
                 "{}: its body takes other parameters than it was given arguments",
                 self.name
@@ -355,14 +328,11 @@ impl Invocation {
     /// The whole argument block for a dispatch of this many invocations.
     /// `size` is `None` if the device reads it from memory, and `first` the
     /// workgroup it starts with.
-    pub(crate) fn arguments(&self, size: Option<[u32; 3]>, first: [u32; 3]) -> Vec<u8> {
-        let mut block = Vec::with_capacity(128);
+    pub(crate) fn arguments(&mut self, size: Option<[u32; 3]>, first: [u32; 3]) -> &mut Vec<u8> {
         let [x, y, z] = size.unwrap_or([u32::MAX; 3]);
-        for value in [x, y, z, size.is_none() as u32, first[0], first[1], first[2], 0] {
-            block.extend(value.to_ne_bytes());
-        }
-        self.encode(&mut block);
-        block.resize(block.len().next_multiple_of(16), 0);
-        block
+        let header = [x, y, z, size.is_none() as u32, first[0], first[1], first[2], 0];
+        self.block[..Kernel::HEADER as usize].copy_from_slice(bytemuck::cast_slice(&header));
+        self.block.resize(self.block.len().next_multiple_of(16), 0);
+        &mut self.block
     }
 }

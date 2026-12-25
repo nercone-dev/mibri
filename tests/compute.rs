@@ -5,6 +5,7 @@ mod common;
 use common::Devices;
 use mibri::prelude::*;
 use mibri::{Access, MemoryLocation};
+use std::time::Duration;
 
 #[kernel]
 fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
@@ -435,5 +436,23 @@ fn mistakes_are_errors() {
         assert!(device.commands().copy(&large, &small).is_err());
         assert!(device.commands().write(&small, &[0.0; 5]).is_err());
         assert!(device.commands().copy(&large.slice(..4), &large.slice(2..6)).is_err());
+    });
+}
+
+/// Times below a millisecond are waited for, and the longest is no overflow.
+#[test]
+fn waiting_has_a_limit() {
+    Devices::each(|device| {
+        let numbers = device.buffer_from(&[27u32; 64]).unwrap();
+        // The first run compiles the kernel.
+        device.run(collatz(&numbers), 64).unwrap().wait_for(Duration::MAX).unwrap();
+        let in_time = (0..100).any(|_| {
+            numbers.write(&[27u32; 64]).unwrap();
+            let fence = device.run(collatz(&numbers), 64).unwrap();
+            let result = fence.wait_for(Duration::from_micros(900));
+            fence.wait().unwrap();
+            result.is_ok()
+        });
+        assert!(in_time, "no wait of 0.9 ms saw the end of a small kernel");
     });
 }

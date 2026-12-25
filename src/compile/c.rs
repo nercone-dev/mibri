@@ -2,7 +2,6 @@
 //! names more than in structure.
 
 use crate::ir::*;
-use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
@@ -82,16 +81,6 @@ impl<'a> CWriter<'a> {
             Scalar::F16 => "mibri_half",
             Scalar::F32 => "float",
             Scalar::F64 => "double",
-        }
-    }
-
-    fn unsigned(scalar: Scalar) -> Scalar {
-        match scalar {
-            Scalar::I8 => Scalar::U8,
-            Scalar::I16 => Scalar::U16,
-            Scalar::I32 => Scalar::U32,
-            Scalar::I64 => Scalar::U64,
-            other => other,
         }
     }
 
@@ -200,7 +189,9 @@ impl<'a> CWriter<'a> {
         for (index, shared) in self.kernel.shared.iter().enumerate() {
             let space = if self.metal() { "threadgroup" } else { "__shared__" };
             let align = if self.metal() { "" } else { " __attribute__((aligned(16)))" };
-            let (name, length) = (self.type_name(shared.scalar), shared.length);
+            // Memory that nobody wrote to may hold what is no `bool`.
+            let held = if shared.scalar == Scalar::Bool { Scalar::U8 } else { shared.scalar };
+            let (name, length) = (self.type_name(held), shared.length);
             self.line(format!("{space} {name} s{index}[{length}]{align};"));
         }
         for (index, tile) in self.kernel.tiles.iter().enumerate() {
@@ -501,6 +492,9 @@ impl<'a> CWriter<'a> {
             }
             Op::LoadLocal { id, index: None } => format!("l{}", id.0),
             Op::LoadLocal { id, index: Some(index) } => format!("l{}[{}]", id.0, self.value(*index)),
+            Op::LoadShared { id, index } if scalar == Scalar::Bool => {
+                format!("s{}[{}] != 0", id.0, self.value(*index))
+            }
             Op::LoadShared { id, index } => format!("s{}[{}]", id.0, self.value(*index)),
             Op::Subgroup(op, a) => {
                 let function = match op {
@@ -514,7 +508,9 @@ impl<'a> CWriter<'a> {
                     SubgroupOp::ExclusiveAdd => "simd_prefix_exclusive_sum",
                     SubgroupOp::InclusiveAdd => "simd_prefix_inclusive_sum",
                 };
-                format!("{function}({})", self.value(*a))
+                // The empty sum of the first lane is zero, not its negative.
+                let zero = if *op == SubgroupOp::ExclusiveAdd && scalar.is_float() { " + 0" } else { "" };
+                format!("{function}({}){zero}", self.value(*a))
             }
             Op::Shuffle(a, lane) if self.metal() => {
                 format!("simd_shuffle({}, (ushort){})", self.value(*a), self.value(*lane))
@@ -576,7 +572,7 @@ impl<'a> CWriter<'a> {
         let call = |function: &str| self.function(scalar, function, &[a.to_owned()]);
         match op {
             UnaryOp::Neg if scalar.is_integer() => {
-                format!("({name})(({})0 - ({0}){a})", self.type_name(Self::unsigned(scalar)))
+                format!("({name})(({})0 - ({0}){a})", self.type_name(scalar.unsigned()))
             }
             UnaryOp::Neg => format!("-({a})"),
             UnaryOp::Not if scalar == Scalar::Bool => format!("!{a}"),
@@ -613,7 +609,7 @@ impl<'a> CWriter<'a> {
         let name = self.type_name(scalar);
         // Signed overflow is undefined in C; ours wraps, as unsigned does.
         let wrapping = |symbol: &str| {
-            let unsigned = self.type_name(Self::unsigned(scalar));
+            let unsigned = self.type_name(scalar.unsigned());
             format!("({name})(({unsigned}){a} {symbol} ({unsigned}){b})")
         };
         let plain = |symbol: &str| match scalar.size() {
@@ -851,7 +847,6 @@ impl<'a> CWriter<'a> {
             self.line("return out;");
         }
         self.close("}");
-        // Writing to a string cannot fail.
-        let _ = writeln!(self.out);
+        self.out.push('\n');
     }
 }

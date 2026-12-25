@@ -37,6 +37,11 @@ on:
 The shared CI runners have no such GPUs. They test the CPU backend, and what software
 drivers offer.
 
+Do not run the tests of HIP and of CUDA through ZLUDA at the same time. With some 18 processes on
+one AMD GPU, about one run in ten stood still: ROCm 7.2 waited inside of `hipModuleLoadData` for
+its own packet that clears the cache of code (`AqlQueue::ExecutePM4`), in every process at once.
+Why is not known. One backend after the other was not seen to do it.
+
 ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through NVIDIA's
 `ptxas` (`ptxas --gpu-name sm_70`) for `sm_70` and a current architecture.
 
@@ -47,6 +52,8 @@ ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through N
 
 - A test that computes its expected value with the library's own code finds nothing.
   References are written on the host, as simply as possible.
+- Long chains of selections, each made of the one before, can keep Metal's compiler busy for ever.
+  The sum over a subgroup with missing lanes was one of 32.
 - Kernels that write a constant pass with broken indices. Results depend on the index.
 - Rounding differs most in places nobody looks at: halves of `f16`, `f32` to `u64`, `-0.0`.
   `tests/scalars.rs` goes through such values for every pair of types.

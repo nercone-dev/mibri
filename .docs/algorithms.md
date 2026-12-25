@@ -32,5 +32,8 @@ Two kernels cover a product:
   several rows and columns held in registers. On the CPU it goes through the inner
   dimension in blocks of 256, so that the rows of `b` stay in the cache.
 
+Comparisons with the end of a matrix subtract instead of adding (`rows - first >= ROWS`): these
+kernels run without checks, and the sum may not fit into 32 bits.
+
 Tiles cannot be shared between invocations of different subgroups, so a subgroup is the
 unit of work.

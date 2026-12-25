@@ -51,7 +51,7 @@ impl<T: Element> Buffer<T> {
             return Err(Error::Invalid("a buffer has at least one element, which takes memory".to_owned()));
         }
         let bytes = length.checked_mul(size_of::<T>()).ok_or(Error::OutOfMemory { bytes: u64::MAX })? as u64;
-        let memory = device.backend().allocate(bytes, location)?;
+        let memory = device.allocate(bytes, location)?;
         Ok(Self { device: device.clone(), memory, offset: 0, length, of: PhantomData })
     }
 
@@ -86,11 +86,11 @@ impl<T: Element> Buffer<T> {
     pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
         let start = match range.start_bound() {
             Bound::Included(start) => *start,
-            Bound::Excluded(start) => start + 1,
+            Bound::Excluded(start) => start.saturating_add(1),
             Bound::Unbounded => 0,
         };
         let end = match range.end_bound() {
-            Bound::Included(end) => end + 1,
+            Bound::Included(end) => end.saturating_add(1),
             Bound::Excluded(end) => *end,
             Bound::Unbounded => self.length,
         };
@@ -121,6 +121,12 @@ impl<T: Element> Buffer<T> {
     /// The address of the first element on the device.
     pub fn pointer(&self) -> Pointer<T> {
         Pointer::from_address(self.memory.address() + self.offset)
+    }
+
+    /// Whether the two have memory in common.
+    pub(crate) fn overlaps<U: Element>(&self, other: &Buffer<U>) -> bool {
+        let (own, others) = (self.pointer().address(), other.pointer().address());
+        own < others + other.size() && others < own + self.size()
     }
 
     /// Where the host sees the first element, if it does. Synchronizing with

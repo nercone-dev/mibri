@@ -38,9 +38,23 @@ pub struct Frame {
     pub subgroup: u32,
 }
 
+/// Memory with code, which is given back when it is dropped: Cranelift itself
+/// does not know whether the code still runs.
+struct Code(Option<JITModule>);
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // SAFETY: whoever runs the code holds a reference to the program
+            // that this is a part of.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
 /// Compiled code of a kernel.
 pub struct NativeProgram {
-    module: Option<JITModule>,
+    _code: Code,
     entry: extern "C" fn(*const Frame, u32) -> u32,
     context_size: usize,
     shared_size: usize,
@@ -96,7 +110,9 @@ impl NativeProgram {
         let failed =
             |message: String| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message };
         let isa = Self::isa().map_err(failed)?;
-        let mut module = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
+        let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let mut code = Code(Some(JITModule::new(builder)));
+        let Some(module) = &mut code.0 else { unreachable!("the module was just made") };
         let pointer = module.target_config().pointer_type();
         if pointer != types::I64 {
             return Err(failed("only processors with 64-bit addresses are supported".to_owned()));
@@ -114,12 +130,12 @@ impl NativeProgram {
         let context_size = Emitter::emit(kernel, &analysis, lanes, builder, module.target_config());
         module.define_function(id, &mut context).map_err(|e| failed(format!("{e:?}")))?;
         module.finalize_definitions().map_err(|e| failed(format!("{e:?}")))?;
-        let code = module.get_finalized_function(id);
+        let start = module.get_finalized_function(id);
         // SAFETY: the function was defined with this signature, and the module
         // that holds its code is kept as long as the pointer.
-        let entry = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const Frame, u32) -> u32>(code) };
+        let entry = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const Frame, u32) -> u32>(start) };
         Ok(Self {
-            module: Some(module),
+            _code: code,
             entry,
             context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
             shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
@@ -167,15 +183,6 @@ impl NativeProgram {
                 Some(stop) if stop != 0 => state = stop,
                 _ => return true,
             }
-        }
-    }
-}
-
-impl Drop for NativeProgram {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // SAFETY: whoever runs the code holds a reference to `self`.
-            unsafe { module.free_memory() };
         }
     }
 }

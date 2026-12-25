@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 /// Improvements that hold for every target: equal computations are done once,
 /// computations that do not change in a loop leave it, variables whose value is
-/// known are not read, and what nobody uses is dropped. Everything a target's own compiler does better is left to it.
+/// known are not read, and what nobody uses is dropped. Everything a target's
+/// own compiler does better is left to it.
 pub struct Optimizer {
     /// What each value of the input became.
     names: Vec<ValueID>,
@@ -148,8 +149,9 @@ impl Optimizer {
         op.operands(&mut |v| lowest = lowest.max(self.levels[v.0 as usize]));
         let current = self.scopes.len() - 1;
         let free = matches!(op, Op::Constant(_) | Op::Builtin(_) | Op::Argument(_) | Op::AddressOf(_));
-        // The outermost block whose inner neighbour is a loop: leaving an `if`
-        // alone gains nothing and would compute what may not be needed.
+        // The outermost block whose inner neighbour is a loop. Leaving only an
+        // `if` gains nothing and would compute what may not be needed; if there
+        // is a loop around it, too, once is better than in many rounds.
         let level = if free { 0 } else { (lowest..current).find(|l| self.scopes[l + 1].is_loop).unwrap_or(current) };
         self.levels[id.0 as usize] = level;
         let scope = &mut self.scopes[level];

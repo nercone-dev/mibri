@@ -1,5 +1,5 @@
-use proc_macro2::{Ident, Span, TokenStream};
-use quote::{quote, quote_spanned};
+use proc_macro2::{Ident, Span, TokenStream, TokenTree};
+use quote::{ToTokens, quote, quote_spanned};
 use std::collections::HashMap;
 use syn::spanned::Spanned;
 use syn::{Attribute, BinOp, Block, Error, Expr, Lit, Local, Member, Pat, Result, Stmt, Type, UnOp};
@@ -11,6 +11,8 @@ enum Name {
     Value,
     /// A variable: reading it is an operation of its own.
     Variable,
+    /// An array, whose name stands for the one array wherever it goes.
+    Array,
 }
 
 /// What `return` means where it stands.
@@ -63,7 +65,7 @@ impl Translator {
             let path = attribute.path();
             if path.is_ident("cfg") {
                 out.extend(quote!(#attribute));
-            } else if !["allow", "expect", "warn", "deny", "doc", "unroll"].iter().any(|name| path.is_ident(name)) {
+            } else if !["allow", "expect", "warn", "deny", "doc"].iter().any(|name| path.is_ident(name)) {
                 return Err(Error::new(attribute.span(), "this attribute has no meaning in a kernel"));
             }
         }
@@ -115,14 +117,33 @@ impl Translator {
         self.scopes.iter().rev().find_map(|scope| scope.get(&name)).copied()
     }
 
-    fn is_variable(&self, expr: &Expr) -> bool {
-        let Expr::Path(path) = expr else { return false };
-        path.path.get_ident().is_some_and(|name| self.kind(name) == Some(Name::Variable))
+    fn names(&self, expr: &Expr, kind: Name) -> bool {
+        match expr {
+            Expr::Path(path) => path.path.get_ident().is_some_and(|name| self.kind(name) == Some(kind)),
+            Expr::Paren(paren) => self.names(&paren.expr, kind),
+            Expr::Group(group) => self.names(&group.expr, kind),
+            Expr::Block(block) => matches!(block.block.stmts.last(), Some(Stmt::Expr(e, None)) if self.names(e, kind)),
+            _ => false,
+        }
+    }
+
+    /// Whether `test` holds for a word anywhere in the tokens.
+    fn mentions(tokens: TokenStream, test: &dyn Fn(&Ident) -> bool) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Ident(ident) => test(&ident),
+            TokenTree::Group(group) => Self::mentions(group.stream(), test),
+            _ => false,
+        })
     }
 
     fn declare_pattern(&mut self, pattern: &Pat) {
         match pattern {
-            Pat::Ident(p) => self.declare(p.ident.to_string(), Name::Value),
+            Pat::Ident(p) => {
+                self.declare(p.ident.to_string(), Name::Value);
+                p.subpat.iter().for_each(|(_, p)| self.declare_pattern(p));
+            }
+            Pat::Or(p) => p.cases.iter().for_each(|p| self.declare_pattern(p)),
+            Pat::Paren(p) => self.declare_pattern(&p.pat),
             Pat::Tuple(p) => p.elems.iter().for_each(|p| self.declare_pattern(p)),
             Pat::TupleStruct(p) => p.elems.iter().for_each(|p| self.declare_pattern(p)),
             Pat::Slice(p) => p.elems.iter().for_each(|p| self.declare_pattern(p)),
@@ -151,7 +172,11 @@ impl Translator {
             Stmt::Local(local) => self.local(local),
             Stmt::Item(item) => Ok(quote!(#item)),
             Stmt::Expr(expr, end) => {
-                let conditions = Self::conditions(Self::attributes(expr))?;
+                let attributes = Self::attributes(expr).iter();
+                // Loops see to `unroll` themselves.
+                let is_unroll = |a: &&Attribute| matches!(expr, Expr::ForLoop(_)) && a.path().is_ident("unroll");
+                let attributes: Vec<_> = attributes.filter(|a| !is_unroll(a)).cloned().collect();
+                let conditions = Self::conditions(&attributes)?;
                 if !conditions.is_empty() {
                     // It may be gone, so it gives nothing.
                     let expr = self.value(expr)?;
@@ -197,7 +222,7 @@ impl Translator {
             }
         }
         let (pattern, annotation) = match &local.pat {
-            Pat::Type(typed) => (&*typed.pat, Some(&*typed.ty)),
+            Pat::Type(typed) => (&*typed.pat, Some(Types::plain(&typed.ty))),
             pattern => (pattern, None),
         };
         // `[T; N]` of a variable is the type of its initial value.
@@ -218,6 +243,10 @@ impl Translator {
         if init.diverge.is_some() {
             return Err(Error::new(local.span(), "`let ... else` cannot be used in a kernel"));
         }
+        if self.names(&init.expr, Name::Array) {
+            let message = "an array cannot be copied in a kernel; borrow it with `&mut`, or copy its elements";
+            return Err(Error::new(init.expr.span(), message));
+        }
         if host_type {
             let value = self.value(&init.expr)?;
             if mutable {
@@ -232,7 +261,7 @@ impl Translator {
                 value = quote!(::mibri::kernel::IntoValue::<#ty>::into_value(#value));
             }
             let ident = &name.ident;
-            self.declare(ident.to_string(), Name::Value);
+            self.declare(ident.to_string(), Name::Array);
             return Ok(quote!(#conditions let #ident = ::mibri::kernel::Flow::array(#value, (#length) as u32);));
         }
         let mut value = self.staged(&init.expr)?;
@@ -316,7 +345,7 @@ impl Translator {
     /// The place an expression names, if it names one.
     fn place(&mut self, expr: &Expr) -> Result<Option<TokenStream>> {
         Ok(match expr {
-            Expr::Path(_) if self.is_variable(expr) => Some(quote!(#expr)),
+            Expr::Path(_) if self.names(expr, Name::Variable) => Some(quote!(#expr)),
             Expr::Index(index) => {
                 let base = match self.place(&index.expr)? {
                     Some(place) => place,
@@ -340,8 +369,42 @@ impl Translator {
         })
     }
 
-    fn condition(&mut self, expr: &Expr) -> Result<TokenStream> {
-        self.value(expr)
+    /// Whether control always leaves an expression by `return`, `break` or
+    /// `continue`, so that it has no value.
+    fn leaves(expr: &Expr) -> bool {
+        match expr {
+            Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
+            Expr::Paren(paren) => Self::leaves(&paren.expr),
+            Expr::Group(group) => Self::leaves(&group.expr),
+            Expr::Block(block) => Self::block_leaves(&block.block),
+            Expr::Unsafe(block) => Self::block_leaves(&block.block),
+            Expr::If(conditional) => {
+                let otherwise = conditional.else_branch.as_ref().is_some_and(|(_, e)| Self::leaves(e));
+                otherwise && Self::block_leaves(&conditional.then_branch)
+            }
+            // Not even an inner loop has a `break`, so nothing comes after it.
+            Expr::Loop(endless) => !Self::mentions(endless.body.to_token_stream(), &|word| word == "break"),
+            Expr::Match(matched) => !matched.arms.is_empty() && matched.arms.iter().all(|arm| Self::leaves(&arm.body)),
+            _ => false,
+        }
+    }
+
+    /// The same of a block, by its last statement.
+    pub fn block_leaves(block: &Block) -> bool {
+        matches!(block.stmts.last(), Some(Stmt::Expr(expr, _)) if Self::leaves(expr))
+    }
+
+    /// An `if` with both branches. One that leaves takes no part in the type
+    /// of the result.
+    fn branches(span: Span, test: TokenStream, then: (TokenStream, bool), other: (TokenStream, bool)) -> TokenStream {
+        let ((then, then_leaves), (otherwise, other_leaves)) = (then, other);
+        if then_leaves == other_leaves {
+            return quote_spanned!(span=> ::mibri::kernel::Flow::if_else(#test, || { #then }, || { #otherwise }));
+        }
+        let (leave, value) = if then_leaves { (then, otherwise) } else { (otherwise, then) };
+        quote_spanned!(span=>
+            ::mibri::kernel::Flow::if_else_leaving(#test, #then_leaves, || { #leave }, || { #value })
+        )
     }
 
     /// An expression as an operand: literals stay as they are.
@@ -411,7 +474,7 @@ impl Translator {
             Expr::ForLoop(for_loop) => self.for_loop(for_loop)?,
             Expr::While(while_loop) => {
                 Self::no_label(&while_loop.label)?;
-                let condition = self.inside(Loop::Closure, |this| this.condition(&while_loop.cond))?;
+                let condition = self.inside(Loop::Closure, |this| this.value(&while_loop.cond))?;
                 let body = self.inside(Loop::Kernel, |this| this.block(&while_loop.body))?;
                 quote_spanned!(span=> ::mibri::kernel::Flow::while_loop(|| #condition, || { #body }))
             }
@@ -453,6 +516,13 @@ impl Translator {
             }
             Expr::Struct(structure) => self.structure(structure)?,
             Expr::Closure(closure) => {
+                let copies = |word: &Ident| self.kind(word) == Some(Name::Variable);
+                if let Some(movement) = &closure.capture
+                    && Self::mentions(closure.body.to_token_stream(), &copies)
+                {
+                    let message = "a closure in a kernel uses the variables themselves, not copies; leave out `move`";
+                    return Err(Error::new(movement.span(), message));
+                }
                 self.scopes.push(HashMap::new());
                 closure.inputs.iter().for_each(|input| self.declare_pattern(input));
                 let returns = std::mem::replace(&mut self.returns, Return::Closure);
@@ -548,22 +618,21 @@ impl Translator {
             // A pattern can only match something of the host.
             let cond = &conditional.cond;
             self.scopes.push(HashMap::new());
-            if let Expr::Let(matched) = &**cond {
-                self.declare_pattern(&matched.pat);
-            }
+            self.declare_lets(cond);
             let then = self.block(&conditional.then_branch)?;
             self.scopes.pop();
             let otherwise = conditional.else_branch.as_ref().map(|(_, e)| self.value(e)).transpose()?;
             let otherwise = otherwise.map(|e| quote!(else { #e }));
             return Ok(quote_spanned!(span=> if #cond { #then } #otherwise));
         }
-        let condition = self.condition(&conditional.cond)?;
+        let condition = self.value(&conditional.cond)?;
         let then = self.block(&conditional.then_branch)?;
         Ok(match &conditional.else_branch {
             None => quote_spanned!(span=> ::mibri::kernel::Flow::if_then(#condition, || { #then })),
             Some((_, otherwise)) => {
+                let leaves = (Self::block_leaves(&conditional.then_branch), Self::leaves(otherwise));
                 let otherwise = self.value(otherwise)?;
-                quote_spanned!(span=> ::mibri::kernel::Flow::if_else(#condition, || { #then }, || #otherwise))
+                Self::branches(span, condition, (then, leaves.0), (otherwise, leaves.1))
             }
         })
     }
@@ -573,6 +642,18 @@ impl Translator {
             Expr::Let(_) => true,
             Expr::Binary(binary) => Self::has_let(&binary.left) || Self::has_let(&binary.right),
             _ => false,
+        }
+    }
+
+    /// Declares what the `let`s of a condition bind.
+    fn declare_lets(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Let(matched) => self.declare_pattern(&matched.pat),
+            Expr::Binary(binary) => {
+                self.declare_lets(&binary.left);
+                self.declare_lets(&binary.right);
+            }
+            _ => {}
         }
     }
 
@@ -624,14 +705,16 @@ impl Translator {
         let Some(fallback) = fallback else {
             return Err(Error::new(span, "a `match` in a kernel needs a `_` arm at the end"));
         };
-        let mut chain = self.staged(fallback)?;
+        let mut chain = (self.staged(fallback)?, Self::leaves(fallback));
         for (values, body) in cases.into_iter().rev() {
-            let body = self.staged(body)?;
+            let body = (self.staged(body)?, Self::leaves(body));
+            let leaves = body.1 && chain.1;
             let mut tests = values.iter().map(|v| quote!(::mibri::kernel::Language::eq(#tested, #v)));
             let first = tests.next();
             let test = tests.fold(quote!(#first), |all, test| quote!(::mibri::kernel::Condition::or(#all, || #test)));
-            chain = quote_spanned!(span=> ::mibri::kernel::Flow::if_else(#test, || { #body }, || { #chain }));
+            chain = (Self::branches(span, test, body, chain), leaves);
         }
+        let chain = chain.0;
         Ok(quote_spanned!(span=> { let #tested = #scrutinee; #chain }))
     }
 
@@ -657,6 +740,7 @@ impl Translator {
         let span = expr.span();
         match expr {
             Expr::Paren(paren) => self.range(&paren.expr),
+            Expr::Group(group) => self.range(&group.expr),
             Expr::MethodCall(call) if call.method == "step_by" || call.method == "rev" => {
                 let range = self.range(&call.receiver)?;
                 let method = &call.method;
@@ -711,6 +795,9 @@ impl Translator {
         let span = structure.span();
         let path = &structure.path;
         let mut value_path = path.clone();
+        if path.is_ident("Self") {
+            return Err(Error::new(span, "a kernel needs the name of the structure here, not `Self`"));
+        }
         if let Some(last) = value_path.segments.last_mut() {
             last.ident = quote::format_ident!("{}Value", last.ident);
         }
@@ -761,9 +848,19 @@ impl Swizzle {
 pub struct Types;
 
 impl Types {
+    /// A type without what does not change it: parentheses, and the marks that
+    /// `macro_rules!` leaves around a `$type:ty`.
+    pub fn plain(ty: &Type) -> &Type {
+        match ty {
+            Type::Paren(paren) => Self::plain(&paren.elem),
+            Type::Group(group) => Self::plain(&group.elem),
+            ty => ty,
+        }
+    }
+
     /// Whether an annotation is about a value of the kernel.
     fn is_kernel(ty: &Type) -> bool {
-        match ty {
+        match Self::plain(ty) {
             Type::Path(path) => !path
                 .path
                 .segments
@@ -775,12 +872,11 @@ impl Types {
 
     /// What a value of the type is inside a kernel.
     pub fn value(ty: &Type) -> TokenStream {
-        match ty {
+        match Self::plain(ty) {
             Type::Tuple(tuple) => {
                 let elements = tuple.elems.iter().map(Self::value);
                 quote!((#(#elements,)*))
             }
-            Type::Paren(paren) => Self::value(&paren.elem),
             ty => quote!(<#ty as ::mibri::kernel::KernelType>::Value),
         }
     }

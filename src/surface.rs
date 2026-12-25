@@ -115,13 +115,18 @@ impl Surface {
         if width == 0 || height == 0 {
             return Ok(None);
         }
-        let image = match self.object.acquire()? {
-            Some(image) => image,
-            None => {
+        let image = match self.object.acquire() {
+            Ok(None) => {
                 self.resize(width, height)?;
-                let Some(image) = self.object.acquire()? else { return Ok(None) };
-                image
+                self.object.acquire()
             }
+            acquired => acquired,
+        };
+        let image = match image {
+            Ok(Some(image)) => image,
+            // Nobody sees the window now.
+            Ok(None) | Err(Error::Timeout) => return Ok(None),
+            Err(error) => return Err(error),
         };
         let descriptor = TextureDescriptor::new(self.object.format(), width, height).target();
         let memory = TextureMemory { descriptor, storage: TextureStorage::Object(image) };

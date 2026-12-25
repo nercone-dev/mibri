@@ -395,6 +395,9 @@ fn mistakes_are_errors() {
         assert!(device.texture(descriptor.levels(4)).is_err());
         assert!(device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, 4, 5).cube()).is_err());
         assert!(device.texture(TextureDescriptor::new(TextureFormat::R8Unorm, 4, 4).storage()).is_err());
+        for levels in [(3.0, 1.0), (f32::NAN, 1.0), (0.0, f32::NAN)] {
+            assert!(device.sampler(SamplerDescriptor { levels, ..SamplerDescriptor::LINEAR }).is_err());
+        }
     });
 }
 
@@ -493,5 +496,32 @@ fn no_device_takes_impossible_textures() {
         assert!(device.texture(volume(TextureFormat::Depth32Float, 4, 4, 4)).is_err());
         let samples = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 4, 4).samples(4).target();
         assert!(device.texture(samples).unwrap().handle::<Texture2D>().is_err());
+    });
+}
+
+/// Queues can fill different levels of a new texture in any order.
+#[test]
+fn queues_share_a_new_texture() {
+    Devices::each(|device| {
+        for round in 0..20u8 {
+            let descriptor = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 64, 64).levels(2);
+            let texture = device.texture(descriptor).unwrap();
+            let queues = [(); 2].map(|()| device.queue(mibri::QueueKind::Compute).unwrap());
+            let contents = [vec![round; 64 * 64 * 4], vec![round + 100; 32 * 32 * 4]];
+            let fences: Vec<_> = (0u32..)
+                .zip(queues.iter().zip(&contents))
+                .map(|(level, (queue, texels))| {
+                    let mut commands = queue.commands();
+                    commands.write_texture(&texture, level, texels).unwrap();
+                    commands.submit().unwrap()
+                })
+                .collect();
+            fences.iter().for_each(|fence| fence.wait().unwrap());
+            for (level, texels) in (0u32..).zip(&contents) {
+                assert!(texture.read(level).unwrap() == *texels, "level {level}");
+            }
+            // One that nobody uses can go at once.
+            drop(device.texture(descriptor).unwrap());
+        }
     });
 }

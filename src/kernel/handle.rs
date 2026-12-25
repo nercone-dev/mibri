@@ -73,7 +73,7 @@ unsafe impl<T: Resource> KernelType for Handle<T> {
         out.push(Leaf { scalar: Scalar::U64, offset });
     }
 
-    fn from_leaves(leaves: &[ValueID]) -> HandleValue<T> {
+    unsafe fn from_leaves(leaves: &[ValueID]) -> HandleValue<T> {
         HandleValue { bits: Expr::new(leaves[0]), of: PhantomData }
     }
 
@@ -143,15 +143,15 @@ impl<T: Resource> Staged for HandleValue<T> {
 impl<T: 'static> Merge for HandleValue<T> {
     type Slot = Place<u64>;
 
-    fn reserve(&self) -> Place<u64> {
-        self.bits.reserve()
+    fn reserve() -> Place<u64> {
+        Expr::<u64>::reserve()
     }
 
     fn store(self, slot: &Place<u64>) {
         self.bits.store(slot);
     }
 
-    fn load(slot: &Place<u64>) -> Self {
+    unsafe fn load(slot: &Place<u64>) -> Self {
         Self { bits: slot.get(), of: PhantomData }
     }
 }
@@ -168,20 +168,35 @@ macro_rules! resource {
         /// The same inside a kernel.
         #[derive(Clone, Copy)]
         pub struct $value {
-            handle: Expr<u64>,
+            bits: Expr<u64>,
+            /// The kernel it belongs to, see [`Builder::serial`].
+            kernel: u64,
+        }
+
+        impl $value {
+            fn new(bits: Expr<u64>) -> Self {
+                Self { bits, kernel: Builder::with(|b| b.serial()) }
+            }
+
+            fn handle(self) -> Expr<u64> {
+                Builder::with(|b| b.expect_own(self.kernel));
+                self.bits
+            }
         }
 
         impl Resource for $name {
             const KIND: HandleKind = $kind;
 
             unsafe fn open(bits: Expr<u64>) -> $value {
-                $value { handle: bits }
+                $value::new(bits)
             }
         }
 
         // SAFETY: there are no values of the type in memory. Variables hold
         // their handles as `u64`.
         unsafe impl KernelType for $name {
+            const PLAIN: bool = false;
+
             type Value = $value;
             type Place = Place<Self>;
 
@@ -189,12 +204,12 @@ macro_rules! resource {
                 out.push(Leaf { scalar: Scalar::U64, offset });
             }
 
-            fn from_leaves(leaves: &[ValueID]) -> $value {
-                $value { handle: Expr::new(leaves[0]) }
+            unsafe fn from_leaves(leaves: &[ValueID]) -> $value {
+                $value::new(Expr::new(leaves[0]))
             }
 
             fn to_leaves(value: &$value, out: &mut Vec<ValueID>) {
-                out.push(value.handle.id());
+                out.push(value.handle().id());
             }
 
             unsafe fn place(base: PlaceBase) -> Place<Self> {
@@ -223,16 +238,18 @@ macro_rules! resource {
         impl Merge for $value {
             type Slot = Place<u64>;
 
-            fn reserve(&self) -> Place<u64> {
-                self.handle.reserve()
+            const PLAIN: bool = false;
+
+            fn reserve() -> Place<u64> {
+                Expr::<u64>::reserve()
             }
 
             fn store(self, slot: &Place<u64>) {
-                self.handle.store(slot);
+                self.handle().store(slot);
             }
 
-            fn load(slot: &Place<u64>) -> Self {
-                Self { handle: slot.get() }
+            unsafe fn load(slot: &Place<u64>) -> Self {
+                Self::new(slot.get())
             }
         }
 
@@ -244,7 +261,7 @@ macro_rules! resource {
             }
 
             fn parameter() -> $value {
-                $value { handle: Expr::new(Builder::with(|b| b.handle_parameter($kind))) }
+                $value::new(Expr::new(Builder::with(|b| b.handle_parameter($kind))))
             }
         }
     };
@@ -332,11 +349,11 @@ impl Emit {
             Shader::need_neighbours();
         }
         if Self::in_memory() {
-            return Texels::sample(handle, sampler.handle, shape, Vector(at), layer, level);
+            return Texels::sample(handle, sampler.handle(), shape, Vector(at), layer, level);
         }
         let op = TextureOp::Sample {
             texture: handle.id(),
-            sampler: sampler.handle.id(),
+            sampler: sampler.handle().id(),
             shape,
             at: at.map(Expr::id),
             layer: layer.id(),
@@ -384,27 +401,27 @@ impl Texture2DValue {
     /// texture and (1, 1) the bottom right one. The mip level follows from the
     /// size of a pixel on the texture. Fragment shaders only.
     pub fn sample(self, sampler: SamplerValue, at: Value<Float2>) -> Value<Float4> {
-        Emit::sample(self.handle, sampler, TextureShape::D2, [at.x(), at.y(), zero()], zero(), None)
+        Emit::sample(self.handle(), sampler, TextureShape::D2, [at.x(), at.y(), zero()], zero(), None)
     }
 
     /// Like `sample`, from the mip level `level`.
     pub fn sample_level(self, sampler: SamplerValue, at: Value<Float2>, level: impl IntoValue<f32>) -> Value<Float4> {
         let level = Some(level.into_value());
-        Emit::sample(self.handle, sampler, TextureShape::D2, [at.x(), at.y(), zero()], zero(), level)
+        Emit::sample(self.handle(), sampler, TextureShape::D2, [at.x(), at.y(), zero()], zero(), level)
     }
 
     /// One texel; zero outside of the texture.
     pub fn load(self, at: Value<UInt2>, level: impl IntoValue<u32>) -> Value<Float4> {
-        Emit::load(self.handle, TextureShape::D2, [at.x(), at.y(), zero()], level.into_value())
+        Emit::load(self.handle(), TextureShape::D2, [at.x(), at.y(), zero()], level.into_value())
     }
 
     pub fn size(self) -> Value<UInt2> {
-        let [width, height, ..] = Emit::size(self.handle, TextureShape::D2);
+        let [width, height, ..] = Emit::size(self.handle(), TextureShape::D2);
         Vector([width, height])
     }
 
     pub fn levels(self) -> Expr<u32> {
-        Emit::size(self.handle, TextureShape::D2)[3]
+        Emit::size(self.handle(), TextureShape::D2)[3]
     }
 }
 
@@ -413,7 +430,7 @@ impl Texture2DArrayValue {
     /// one.
     pub fn sample(self, sampler: SamplerValue, at: Value<Float2>, layer: impl IntoValue<u32>) -> Value<Float4> {
         let layer = self.layer(layer.into_value());
-        Emit::sample(self.handle, sampler, TextureShape::D2Array, [at.x(), at.y(), zero()], layer, None)
+        Emit::sample(self.handle(), sampler, TextureShape::D2Array, [at.x(), at.y(), zero()], layer, None)
     }
 
     pub fn sample_level(
@@ -424,7 +441,7 @@ impl Texture2DArrayValue {
         level: impl IntoValue<f32>,
     ) -> Value<Float4> {
         let (layer, level) = (self.layer(layer.into_value()), Some(level.into_value()));
-        Emit::sample(self.handle, sampler, TextureShape::D2Array, [at.x(), at.y(), zero()], layer, level)
+        Emit::sample(self.handle(), sampler, TextureShape::D2Array, [at.x(), at.y(), zero()], layer, level)
     }
 
     fn layer(self, layer: Expr<u32>) -> Expr<u32> {
@@ -432,34 +449,34 @@ impl Texture2DArrayValue {
     }
 
     pub fn load(self, at: Value<UInt2>, layer: impl IntoValue<u32>, level: impl IntoValue<u32>) -> Value<Float4> {
-        Emit::load(self.handle, TextureShape::D2Array, [at.x(), at.y(), layer.into_value()], level.into_value())
+        Emit::load(self.handle(), TextureShape::D2Array, [at.x(), at.y(), layer.into_value()], level.into_value())
     }
 
     pub fn size(self) -> Value<UInt2> {
-        let [width, height, ..] = Emit::size(self.handle, TextureShape::D2Array);
+        let [width, height, ..] = Emit::size(self.handle(), TextureShape::D2Array);
         Vector([width, height])
     }
 
     pub fn layers(self) -> Expr<u32> {
-        Emit::size(self.handle, TextureShape::D2Array)[2]
+        Emit::size(self.handle(), TextureShape::D2Array)[2]
     }
 }
 
 impl Texture3DValue {
     pub fn sample(self, sampler: SamplerValue, at: Value<Float3>) -> Value<Float4> {
-        Emit::sample(self.handle, sampler, TextureShape::D3, at.0, zero(), None)
+        Emit::sample(self.handle(), sampler, TextureShape::D3, at.0, zero(), None)
     }
 
     pub fn sample_level(self, sampler: SamplerValue, at: Value<Float3>, level: impl IntoValue<f32>) -> Value<Float4> {
-        Emit::sample(self.handle, sampler, TextureShape::D3, at.0, zero(), Some(level.into_value()))
+        Emit::sample(self.handle(), sampler, TextureShape::D3, at.0, zero(), Some(level.into_value()))
     }
 
     pub fn load(self, at: Value<UInt3>, level: impl IntoValue<u32>) -> Value<Float4> {
-        Emit::load(self.handle, TextureShape::D3, at.0, level.into_value())
+        Emit::load(self.handle(), TextureShape::D3, at.0, level.into_value())
     }
 
     pub fn size(self) -> Value<UInt3> {
-        let [width, height, depth, _] = Emit::size(self.handle, TextureShape::D3);
+        let [width, height, depth, _] = Emit::size(self.handle(), TextureShape::D3);
         Vector([width, height, depth])
     }
 }
@@ -467,7 +484,7 @@ impl Texture3DValue {
 impl TextureCubeValue {
     /// The colour in the direction `toward`, which need not be normalized.
     pub fn sample(self, sampler: SamplerValue, toward: Value<Float3>) -> Value<Float4> {
-        Emit::sample(self.handle, sampler, TextureShape::Cube, toward.0, zero(), None)
+        Emit::sample(self.handle(), sampler, TextureShape::Cube, toward.0, zero(), None)
     }
 
     pub fn sample_level(
@@ -476,17 +493,17 @@ impl TextureCubeValue {
         toward: Value<Float3>,
         level: impl IntoValue<f32>,
     ) -> Value<Float4> {
-        Emit::sample(self.handle, sampler, TextureShape::Cube, toward.0, zero(), Some(level.into_value()))
+        Emit::sample(self.handle(), sampler, TextureShape::Cube, toward.0, zero(), Some(level.into_value()))
     }
 }
 
 impl StorageTexture2DValue {
     pub fn size(self) -> Value<UInt2> {
         if Emit::in_memory() {
-            let [width, height, ..] = Texels::size(self.handle);
+            let [width, height, ..] = Texels::size(self.handle());
             return Vector([width, height]);
         }
-        let op = TextureOp::StorageSize { texture: self.handle.id() };
+        let op = TextureOp::StorageSize { texture: self.handle().id() };
         let [width, height, ..] = Emit::texture(op, Scalar::U32).map(Expr::new);
         Vector([width, height])
     }
@@ -500,11 +517,11 @@ impl StorageTexture2DValue {
     /// it can only be read by the next one: until then it is undefined.
     pub fn load(self, at: Value<UInt2>) -> Value<Float4> {
         if Emit::in_memory() {
-            return Texels::load(self.handle, false, at.x(), at.y(), zero(), zero());
+            return Texels::load(self.handle(), false, at.x(), at.y(), zero(), zero());
         }
         let inside = self.inside(at);
         let safe = |v: Expr<u32>| inside.select::<u32>(v, 0).id();
-        let op = TextureOp::LoadStorage { texture: self.handle.id(), at: [safe(at.x()), safe(at.y())] };
+        let op = TextureOp::LoadStorage { texture: self.handle().id(), at: [safe(at.x()), safe(at.y())] };
         let texel = Vector(Emit::texture(op, Scalar::F32).map(Expr::<f32>::new));
         inside.select::<Float4>(texel, Float4::splat(0.0))
     }
@@ -513,16 +530,12 @@ impl StorageTexture2DValue {
     pub fn store(self, at: Value<UInt2>, color: impl IntoValue<Float4>) {
         let color = color.into_value();
         super::Flow::if_then(self.inside(at), || {
+            let texture = self.handle();
             if Emit::in_memory() {
-                Texels::store(self.handle, at.x(), at.y(), color);
+                Texels::store(texture, at.x(), at.y(), color);
             } else {
-                Builder::with(|b| {
-                    b.push(Statement::StoreTexture {
-                        texture: self.handle.id(),
-                        at: [at.x().id(), at.y().id()],
-                        value: color.0.map(Expr::id),
-                    });
-                });
+                let (texture, at, value) = (texture.id(), [at.x().id(), at.y().id()], color.0.map(Expr::id));
+                Builder::with(|b| b.push(Statement::StoreTexture { texture, at, value }));
             }
         });
     }

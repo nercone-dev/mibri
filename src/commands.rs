@@ -3,11 +3,12 @@ use crate::buffer::Buffer;
 use crate::device::{Device, Lock};
 use crate::error::{Error, Result};
 use crate::ir::Access;
-use crate::kernel::Element;
+use crate::kernel::{Element, UInt3, Vector};
 use crate::program::Invocation;
 use crate::render::{Pass, Targets};
 use crate::texels::Texels;
 use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureStorage};
+use mibri_macros::kernel;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
@@ -22,7 +23,8 @@ pub enum Dispatch {
     /// So many workgroups, per axis.
     Groups([u32; 3]),
     /// As many workgroups as the first three elements say when the kernel
-    /// starts.
+    /// starts. Unlike other dispatches they are not divided: more along an axis
+    /// than the device starts at once, 65535 with some, are left out.
     Indirect(Buffer<u32>),
 }
 
@@ -60,13 +62,21 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
+    fn queues(&self) -> Vec<Arc<Queue>> {
+        let mut queues = Lock::get(&self.queues);
+        queues.retain(|queue| queue.strong_count() > 0);
+        queues.iter().filter_map(Weak::upgrade).collect()
+    }
+
     /// Runs `copy` while no work runs or starts, or gives `None` if some does.
     pub fn while_idle<R>(&self, copy: impl FnOnce() -> R) -> Option<R> {
         let _alone = self.memory.write().unwrap_or_else(PoisonError::into_inner);
-        let mut queues = Lock::get(&self.queues);
-        queues.retain(|queue| queue.strong_count() > 0);
-        let queues: Vec<_> = queues.iter().filter_map(Weak::upgrade).collect();
-        queues.iter().all(|queue| queue.is_idle()).then(copy)
+        self.queues().iter().all(|queue| queue.is_idle()).then(copy)
+    }
+
+    /// Lets go of what finished work used.
+    pub fn release_finished(&self) {
+        self.queues().iter().for_each(|queue| queue.release_finished());
     }
 }
 
@@ -122,6 +132,13 @@ impl Queue {
         out
     }
 
+    /// Lets go of what finished work used.
+    pub fn release_finished(&self) {
+        let finished = self.finished(&mut Lock::get(&self.running));
+        // Resources are freed here, without the lock.
+        drop(finished);
+    }
+
     pub fn is_idle(&self) -> bool {
         let last = Lock::get(&self.running).back().map(|(submission, _)| *submission);
         last.is_none_or(|submission| self.object.is_done(submission).unwrap_or(false))
@@ -132,9 +149,7 @@ impl Queue {
     pub fn wait_all(&self) -> Result<()> {
         let last = Lock::get(&self.running).back().map(|(submission, _)| *submission);
         let waited = last.map_or(Ok(()), |last| self.object.wait(last, None));
-        let finished = self.finished(&mut Lock::get(&self.running));
-        // Resources are freed here, without the lock.
-        drop(finished);
+        self.release_finished();
         match Lock::get(&self.failure).take() {
             Some(failure) => Err(failure),
             None => waited,
@@ -226,6 +241,28 @@ impl Hazards {
     }
 }
 
+/// Memory that small pieces are taken from, one after the other.
+#[derive(Default)]
+struct Room(Option<(Arc<dyn Allocation>, u64)>);
+
+impl Room {
+    /// `size` bytes and their offset, a multiple of 256. `make` gives new memory
+    /// when there is too little left.
+    fn take(
+        &mut self,
+        size: u64,
+        make: impl FnOnce() -> Result<Arc<dyn Allocation>>,
+    ) -> Result<(Arc<dyn Allocation>, u64)> {
+        let (memory, offset) = match self.0.take() {
+            Some((memory, used)) if memory.size() - used >= size => (memory, used),
+            _ => (make()?, 0),
+        };
+        let used = (offset + size).next_multiple_of(256).min(memory.size());
+        self.0 = Some((memory.clone(), used));
+        Ok((memory, offset))
+    }
+}
+
 /// A list of work for a queue. Commands take effect as if they ran one after
 /// the other; those that do not touch the same memory may run at the same
 /// time.
@@ -235,10 +272,16 @@ pub struct Commands {
     list: Vec<Command>,
     hazards: Hazards,
     waits: Vec<Fence>,
-    staging: Option<(Arc<dyn Allocation>, u64)>,
+    staging: Room,
+    /// For the sizes of indirect dispatches.
+    counts: Room,
 }
 
 impl Commands {
+    /// Most parts a dispatch is divided into. All invocations that an axis can
+    /// have need half as many, on devices that start 2^16 workgroups at once.
+    pub(crate) const MOST_PARTS: u64 = 1 << 17;
+
     pub(crate) fn new(device: &Device, queue: Arc<Queue>) -> Self {
         Self {
             device: device.clone(),
@@ -246,7 +289,8 @@ impl Commands {
             list: Vec::new(),
             hazards: Hazards::default(),
             waits: Vec::new(),
-            staging: None,
+            staging: Room::default(),
+            counts: Room::default(),
         }
     }
 
@@ -261,6 +305,22 @@ impl Commands {
         self.list.push(command);
     }
 
+    /// Records several commands that belong together. If one fails, none of
+    /// them stays in the list.
+    pub(crate) fn together<R>(&mut self, record: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let length = self.list.len();
+        let result = record(self);
+        if result.is_err() {
+            self.list.truncate(length);
+            // Barriers may be gone, too, that later commands rely on.
+            self.hazards.touched.clear();
+            if length > 0 {
+                self.list.push(Command::Barrier);
+            }
+        }
+        result
+    }
+
     /// Starts this list only after the work of another queue is done.
     pub fn wait_for(&mut self, fence: &Fence) -> &mut Self {
         if !Arc::ptr_eq(&fence.queue, self.queue.object()) {
@@ -270,10 +330,10 @@ impl Commands {
     }
 
     /// Runs a kernel.
-    pub fn dispatch(&mut self, invocation: Invocation, size: impl Into<Dispatch>) -> Result<&mut Self> {
+    pub fn dispatch(&mut self, mut invocation: Invocation, size: impl Into<Dispatch>) -> Result<&mut Self> {
         let compiled = self.device.compiled(&invocation)?;
         let workgroup = invocation.key.workgroup;
-        let mut resources = invocation.resources.clone();
+        let mut resources = std::mem::take(&mut invocation.resources);
         let too_many = || Error::Invalid(format!("{}: more than 2^32 invocations along an axis", invocation.name));
         let (groups, invocations) = match size.into() {
             Dispatch::Invocations(size) => {
@@ -308,38 +368,77 @@ impl Commands {
                 if buffer.len() < 3 {
                     return Err(Error::Invalid("an indirect dispatch reads three numbers".to_owned()));
                 }
+                let buffer = self.limited(buffer)?;
                 let range = Some((buffer.offset, buffer.offset + 12));
                 resources.push((Resource::Memory { memory: buffer.memory.clone(), range }, Access::Read));
                 (GroupCount::Indirect(buffer.memory, buffer.offset), None)
             }
         };
-        let part = |first: [u32; 3], groups: GroupCount| Command::Dispatch {
-            program: compiled.program.clone(),
-            arguments: invocation.arguments(invocations, first),
+        let program = compiled.program;
+        let part = |arguments: Vec<u8>, groups: GroupCount, resources: Vec<(Resource, Access)>| Command::Dispatch {
+            program: program.clone(),
+            arguments,
             workgroup,
             groups,
-            resources: resources.clone(),
+            resources,
         };
+        let most = self.device.backend().target().max_groups.map(|most| most.max(1));
+        let parts = match &groups {
+            GroupCount::Direct(groups) => {
+                (0..3).fold(1u64, |parts, axis| parts.saturating_mul(groups[axis].div_ceil(most[axis]) as u64))
+            }
+            GroupCount::Indirect(..) => 1,
+        };
+        if parts > Self::MOST_PARTS {
+            return Err(Error::Invalid(format!("{}: a dispatch of {parts} parts is too large", invocation.name)));
+        }
         if self.hazards.add(&resources) {
             self.list.push(Command::Barrier);
         }
-        let GroupCount::Direct(groups) = groups else {
-            self.list.push(part([0; 3], groups));
-            return Ok(self);
+        let groups = match groups {
+            GroupCount::Direct(groups) if parts > 1 => groups,
+            whole => {
+                let arguments = std::mem::take(invocation.arguments(invocations, [0; 3]));
+                self.list.push(part(arguments, whole, resources));
+                return Ok(self);
+            }
         };
         // The parts belong to one dispatch, so nothing is between them.
-        let most = self.device.backend().target().max_groups;
-        let starts = |axis: usize| (0..groups[axis]).step_by(most[axis].max(1) as usize);
+        let starts = |axis: usize| (0..groups[axis]).step_by(most[axis] as usize);
         for z in starts(2) {
             for y in starts(1) {
                 for x in starts(0) {
                     let first = [x, y, z];
                     let count = std::array::from_fn(|axis| (groups[axis] - first[axis]).min(most[axis]));
-                    self.list.push(part(first, GroupCount::Direct(count)));
+                    let arguments = invocation.arguments(invocations, first).clone();
+                    self.list.push(part(arguments, GroupCount::Direct(count), resources.clone()));
                 }
             }
         }
         Ok(self)
+    }
+
+    /// The three numbers of an indirect dispatch, held to what the device
+    /// starts at once. Nobody else would check them.
+    fn limited(&mut self, counts: Buffer<u32>) -> Result<Buffer<u32>> {
+        let target = self.device.backend().target();
+        let most = target.max_groups;
+        if !target.checked || most == [u32::MAX; 3] {
+            return Ok(counts);
+        }
+        const MANY: u64 = 1 << 14;
+        let (memory, offset) = self.counts.take(12, || self.device.scratch(MANY))?;
+        let start = offset as usize / size_of::<u32>();
+        let limited = Buffer::from_memory(&self.device, memory, start + 3).slice(start..);
+        self.dispatch(Self::limit(Vector(most), &counts, &limited), 1)?;
+        Ok(limited)
+    }
+
+    #[kernel(workgroup = 1)]
+    fn limit(most: UInt3, counts: &[u32], limited: &mut [u32]) {
+        limited[0] = counts[0].min(most.x);
+        limited[1] = counts[1].min(most.y);
+        limited[2] = counts[2].min(most.z);
     }
 
     fn check_device(&self, device: &Device) -> Result<()> {
@@ -353,8 +452,7 @@ impl Commands {
         if from.length > to.length {
             return Err(Error::Invalid(format!("copying {} elements to a buffer of {}", from.length, to.length)));
         }
-        let same = Arc::ptr_eq(&from.memory, &to.memory);
-        if same && from.offset < to.offset + from.size() && to.offset < from.offset + from.size() {
+        if from.overlaps(&to.slice(..from.length)) {
             return Err(Error::Invalid("the source and destination of a copy overlap".to_owned()));
         }
         self.copy_bytes((from.memory.clone(), from.offset), (to.memory.clone(), to.offset), from.size());
@@ -382,22 +480,16 @@ impl Commands {
     /// Puts bytes into memory the device can copy from.
     fn stage(&mut self, bytes: &[u8]) -> Result<(Arc<dyn Allocation>, u64)> {
         let size = bytes.len() as u64;
-        let room = |(memory, used): &(Arc<dyn Allocation>, u64)| memory.size() - used >= size;
-        if !self.staging.as_ref().is_some_and(room) {
-            self.staging = Some((self.device.staging(size)?, 0));
-        }
-        let Some((memory, used)) = &mut self.staging else { unreachable!("staging memory was just taken") };
+        let (memory, offset) = self.staging.take(size, || self.device.staging(size))?;
         let Some(mapped) = memory.mapped() else {
             return Err(Error::Invalid("host memory is not mapped".to_owned()));
         };
-        let offset = *used;
-        *used = (offset + size).next_multiple_of(256).min(memory.size());
         // SAFETY: `size` bytes from `offset` on lie in the allocation, and no
         // one else uses them: the pool gives memory to one list at a time.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.add(offset as usize).as_ptr(), bytes.len());
         }
-        Ok((memory.clone(), offset))
+        Ok((memory, offset))
     }
 
     pub(crate) fn upload_bytes(&mut self, to: Arc<dyn Allocation>, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -515,7 +607,7 @@ impl Commands {
         let device = self.device.clone();
         let mut pass = Pass::new(&device, targets)?;
         draw(&mut pass)?;
-        pass.finish(self)?;
+        self.together(|commands| pass.finish(commands))?;
         Ok(self)
     }
 
@@ -529,11 +621,15 @@ impl Commands {
     /// It sees everything that was written with [`Buffer::write`],
     /// [`Texture::write`] or while creating a resource, on any queue.
     pub fn submit(mut self) -> Result<Fence> {
-        if !Arc::ptr_eq(&self.queue, self.device.own_queue())
-            && let Some(upload) = Lock::get(self.device.last_upload()).as_ref()
-            && !upload.is_done()?
-        {
-            self.waits.push(upload.clone());
+        if !Arc::ptr_eq(&self.queue, self.device.own_queue()) {
+            let mut last = Lock::get(self.device.last_upload());
+            // Once it is over, also if it failed, nobody has to ask again.
+            if let Some(upload) = last.take()
+                && !upload.is_done()?
+            {
+                self.waits.push(upload.clone());
+                *last = Some(upload);
+            }
         }
         self.queue.submit(self.list, &self.waits)
     }

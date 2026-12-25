@@ -156,16 +156,18 @@ impl Reduce {
     pub fn record<T: Number>(&self, commands: &mut Commands, input: &Buffer<T>, output: &Buffer<T>) -> Result<()> {
         let device = commands.device().clone();
         let mut input = input.clone();
-        loop {
-            let blocks = Length::of(&input)?.div_ceil(Self::WORKGROUP * Self::ITEMS);
-            let last = blocks == 1;
-            let results = if last { output.slice(..1) } else { Length::scratch(&device, blocks)? };
-            Self::blocks(commands, self.operation, Self::ITEMS, &input, &results)?;
-            if last {
-                return Ok(());
+        commands.together(|commands| {
+            loop {
+                let blocks = Length::of(&input)?.div_ceil(Self::WORKGROUP * Self::ITEMS);
+                let last = blocks == 1;
+                let results = if last { output.slice(..1) } else { Length::scratch(&device, blocks)? };
+                Self::blocks(commands, self.operation, Self::ITEMS, &input, &results)?;
+                if last {
+                    return Ok(());
+                }
+                input = results;
             }
-            input = results;
-        }
+        })
     }
 
     /// Writes one element for each `items * WORKGROUP` elements.
@@ -236,21 +238,32 @@ impl Scan {
         Self { operation, inclusive: false }
     }
 
-    /// `output` must be as long as `input`, and may be the same buffer.
+    /// `output` must be as long as `input`, and may be the same buffer, but not
+    /// another part of it that has elements in common.
     pub fn record<T: Number>(&self, commands: &mut Commands, input: &Buffer<T>, output: &Buffer<T>) -> Result<()> {
         let length = Length::of(input)?;
         if output.len() != input.len() {
             return Err(Error::Invalid("the output of a scan is as long as its input".to_owned()));
         }
-        let blocks = length.div_ceil(Reduce::WORKGROUP * Self::ITEMS);
-        let before = Length::scratch::<T>(&commands.device().clone(), blocks)?;
-        if blocks > 1 {
-            Reduce::blocks(commands, self.operation, Self::ITEMS, input, &before)?;
-            Self::exclusive(self.operation).record(commands, &before, &before)?;
+        if input.overlaps(output) && input.pointer().address() != output.pointer().address() {
+            return Err(Error::Invalid("a scan cannot be written over another part of its input".to_owned()));
         }
-        let kernel = Self::block(self.operation, self.inclusive, blocks == 1, input, &before, output);
-        commands.dispatch(kernel, Dispatch::Groups([blocks, 1, 1]))?;
-        Ok(())
+        let blocks = length.div_ceil(Reduce::WORKGROUP * Self::ITEMS);
+        let single = blocks == 1;
+        commands.together(|commands| {
+            let before = if single {
+                // Not read: nothing is before the only block.
+                input.clone()
+            } else {
+                let before = Length::scratch::<T>(input.device(), blocks)?;
+                Reduce::blocks(commands, self.operation, Self::ITEMS, input, &before)?;
+                Self::exclusive(self.operation).record(commands, &before, &before)?;
+                before
+            };
+            let kernel = Self::block(self.operation, self.inclusive, single, input, &before, output);
+            commands.dispatch(kernel, Dispatch::Groups([blocks, 1, 1]))?;
+            Ok(())
+        })
     }
 
     #[kernel(workgroup = Reduce::WORKGROUP)]
@@ -379,7 +392,7 @@ impl Sort {
     }
 
     pub fn record<K: SortKey>(&self, commands: &mut Commands, keys: &Buffer<K>) -> Result<()> {
-        self.passes::<K, u32>(commands, keys, None)
+        commands.together(|commands| self.passes::<K, u32>(commands, keys, None))
     }
 
     /// Moves each value along with its key.
@@ -392,7 +405,10 @@ impl Sort {
         if keys.len() != values.len() {
             return Err(Error::Invalid("a sort needs as many values as keys".to_owned()));
         }
-        self.passes(commands, keys, Some(values))
+        if keys.overlaps(values) {
+            return Err(Error::Invalid("the keys and values of a sort are in different memory".to_owned()));
+        }
+        commands.together(|commands| self.passes(commands, keys, Some(values)))
     }
 
     fn passes<K: SortKey, V: Element>(
@@ -407,6 +423,7 @@ impl Sort {
         let groups = Dispatch::Groups([blocks, 1, 1]);
         let counts = Length::scratch::<u32>(&device, blocks * Self::DIGITS)?;
         let mut keys = [keys.clone(), Length::scratch::<K>(&device, length)?];
+        let has_values = values.is_some();
         let mut values = match values {
             Some(values) => [values.clone(), Length::scratch::<V>(&device, length)?],
             None => {
@@ -414,7 +431,6 @@ impl Sort {
                 [nothing.clone(), nothing]
             }
         };
-        let has_values = values[0].len() == keys[0].len();
         // There is an even number of passes, so the last one ends where the
         // keys came from.
         for shift in (0..K::BITS).step_by(4) {
@@ -597,13 +613,20 @@ impl MatMul {
                 return Err(Error::Invalid(format!("the matrix {name} does not fit into its buffer or 2^32 elements")));
             }
         }
-        let overlaps = |start: u64, size: u64| {
-            let own = c.pointer().address();
-            start < own + c.size() && own < start + size
-        };
-        if overlaps(a.pointer().address(), a.size()) || overlaps(b.pointer().address(), b.size()) {
+        if c.overlaps(a) || c.overlaps(b) {
             return Err(Error::Invalid("a product cannot be written over its factors".to_owned()));
         }
+        commands.together(|commands| self.parts(commands, a, b, c))
+    }
+
+    /// Divides the product between the two kernels.
+    fn parts<T: Float, O: Float>(
+        &self,
+        commands: &mut Commands,
+        a: &Buffer<T>,
+        b: &Buffer<T>,
+        c: &Buffer<O>,
+    ) -> Result<()> {
         let device = commands.device().clone();
         let tiles = &device.backend().target().tiles;
         let [a_stride, b_stride, c_stride] = self.strides;
@@ -730,8 +753,9 @@ impl MatMul {
                 }
             }
         };
-        let all = (first_row + Self::ROWS).compare(CompareOp::Le, part.rows)
-            & (first_column + lanes * Self::COLUMNS).compare(CompareOp::Le, part.columns);
+        // (The end of the block may not fit into 32 bits.)
+        let all = (part.rows - first_row).compare(CompareOp::Ge, Self::ROWS)
+            & (part.columns - first_column).compare(CompareOp::Ge, lanes * Self::COLUMNS);
         Flow::if_else(all, || block(true), || block(false));
     }
 

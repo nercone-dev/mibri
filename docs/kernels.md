@@ -80,6 +80,9 @@ assert_eq!(large.read()?, [1, -32, 243]);
 # }
 ```
 
+Two constants are the same if their `Debug` text is. A type of your own whose `Debug` leaves
+something out would get the kernel of another value.
+
 `#[unroll]` runs a loop while the kernel is recorded, so its body appears once for
 each round. Its range must be known by then.
 
@@ -93,12 +96,14 @@ each round. Its range must be known by then.
 | `bool` | In kernels, not in buffers |
 | `Float2..4`, `Int2..4`, `UInt2..4`, `Vector<T, N>` | Vectors without padding: a `Float3` takes 12 bytes |
 | `Float4x4` | Four columns of `Float4` |
-| `[T; N]` | |
 | `Pointer<T>` | An address in the memory of the device |
 | Your structures | With `#[derive(KernelType)]` |
 
 On the host a vector is made with `Float3::new(x, y, z)`, in a kernel with
 `float3(x, y, z)`.
+
+Arrays are variables only: `let mut a = [0.0f32; 16];` makes one, and functions take it as
+`&mut a`. They are neither parameters of kernels nor fields of structures.
 
 A literal such as `0` or `1.5` takes the type its use asks for. Where nothing tells,
 as in `let mut count = 0u32;`, it needs a suffix.
@@ -108,17 +113,25 @@ Arithmetic means the same everywhere, and nothing is undefined:
 - Integers wrap. Division and remainder by zero give zero.
 - Shifts use the distance modulo the width of the type.
 - `as` converts as Rust does: floats to integers saturate, and NaN becomes zero.
-- `min` and `max` of a NaN and a number give the number.
+- `min` and `max` of a NaN and a number give the number, and `clamp` of a NaN the lower limit.
 - A product and a sum may be computed with one rounding (fused). Where all devices
   must agree to the last bit, put the computation into `Language::precise(|| ...)`.
 
+Arithmetic on constants happens in Rust while the kernel is recorded, by Rust's rules: with
+`#[constant] n: u32`, `n - 1` panics for zero in a debug build.
+
 Accuracy of `sin`, `exp` and the like differs between devices, as does whether very
-small (subnormal) `f32` count as zero.
+small (subnormal) `f32` count as zero. Beyond some millions, `sin` and `cos` may be wrong
+altogether: bring angles into a few turns first.
 
 ## Variables and control flow
 
 `let` names a value. `let mut` makes a variable. `if`, `match`, `for` over ranges,
-`while`, `loop`, `break`, `continue` and `return` work as in Rust:
+`while`, `loop`, `break`, `continue` and `return` work as in Rust, with one difference: in
+`for i in 0..4`, where nothing gives a type, `i` is a `u32`, because it mostly is an index.
+Write `0..4i32` to go below zero with it. A branch of an `if`, or of a `match` on literals,
+can leave where the others give a value of the kernel; with `if let`, or a `match` on a type of
+the host, all of them have to give one.
 
 ```rust
 use mibri::prelude::*;
@@ -145,9 +158,9 @@ assert_eq!(numbers.read()?, [0, 8, 111]);
 ```
 
 Not available, and refused by the compiler with a message: labels on loops,
-`let ... else`, `if let`, and a `match` that does not end with a `_` arm. Kernels
-cannot allocate, and cannot index a `Vec` or an array of the host: pass a buffer or
-an array as an argument.
+`let ... else`, `if let` on values of the kernel, `move` closures, copies of whole arrays, and a
+`match` that does not end with a `_` arm or tests more than literals. Kernels cannot allocate,
+and cannot index a `Vec` or an array of the host: pass a buffer.
 
 Kernels call functions marked `#[function]`, which are written like kernels and can
 take and give values:
@@ -167,6 +180,10 @@ fn lengths(vectors: &[Float2], out: &mut [f32]) {
 }
 # fn main() {}
 ```
+
+Such a function can call itself only as far as `#[constant]` parameters decide when to stop.
+A recursion that the device would have to end panics while the kernel is recorded, as does
+one of more than 256 levels. Branches and loops can lie some 200 deep in each other.
 
 ## Indices
 
@@ -239,7 +256,8 @@ safe on desktop devices.
 A subgroup is the set of invocations the hardware runs in step: 4 to 128, depending
 on the device. `Subgroup::add`, `min`, `max`, `and`, `or`, `xor`, `any`, `all`,
 `shuffle`, `inclusive_add` and `exclusive_add` combine the values of its lanes much
-faster than shared memory does. All lanes of the subgroup have to reach them, so keep
+faster than shared memory does. If the workgroup is no multiple of the subgroup, its last
+subgroup has fewer lanes, and only those count. All lanes of the subgroup have to reach them, so keep
 them out of branches that lanes take differently.
 
 ## Atomic operations

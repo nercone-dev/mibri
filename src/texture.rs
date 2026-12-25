@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 use crate::ir::{HandleKind, TextureShape};
 use crate::kernel::{Handle, TextureParameter};
 use crate::texels::Texels;
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
@@ -258,7 +259,7 @@ pub struct SamplerDescriptor {
     /// Between mip levels.
     pub mipmap: Filter,
     pub address: [AddressMode; 3],
-    /// The lowest and highest mip level used.
+    /// The lowest and highest mip level used, in this order.
     pub levels: (f32, f32),
 }
 
@@ -300,7 +301,6 @@ pub struct TextureMemory {
 }
 
 impl TextureMemory {
-    /// Whether both are the same texture.
     /// Whether a resource is this texture, or its texels.
     pub(crate) fn is_in(&self, resource: &Resource) -> bool {
         match (resource, &self.storage) {
@@ -310,6 +310,7 @@ impl TextureMemory {
         }
     }
 
+    /// Whether both are the same texture.
     pub fn is(&self, other: &Self) -> bool {
         match (&self.storage, &other.storage) {
             (TextureStorage::Object(a), TextureStorage::Object(b)) => Arc::ptr_eq(a, b),
@@ -337,16 +338,16 @@ impl Texture {
         descriptor.check()?;
         let backend = device.backend();
         let storage = if backend.target().textures == crate::ir::TextureModel::Hardware {
-            TextureStorage::Object(backend.texture(&descriptor)?)
+            TextureStorage::Object(device.with_room(|| backend.texture(&descriptor))?)
         } else {
             let (size, _) = Texels::layout(&descriptor);
             if size > u32::MAX as u64 {
                 return Err(Error::Invalid("texture: more than 4 GiB".to_owned()));
             }
-            let texels = backend.allocate(size, crate::MemoryLocation::Device)?;
+            let texels = device.allocate(size, crate::MemoryLocation::Device)?;
             let words = Texels::descriptor(&descriptor, texels.address());
             let bytes: &[u8] = bytemuck::cast_slice(&words);
-            let memory = backend.allocate(bytes.len() as u64, crate::MemoryLocation::Device)?;
+            let memory = device.allocate(bytes.len() as u64, crate::MemoryLocation::Device)?;
             let mut commands = device.commands();
             commands.upload_bytes(memory.clone(), 0, bytes)?;
             commands.fill_bytes(texels.clone(), 0, size, 0);
@@ -439,13 +440,18 @@ impl fmt::Debug for Sampler {
 
 impl Sampler {
     pub(crate) fn new(device: &Device, descriptor: SamplerDescriptor) -> Result<Self> {
+        let (lowest, highest) = descriptor.levels;
+        // Also false for numbers that are none.
+        if !matches!(lowest.partial_cmp(&highest), Some(Ordering::Less | Ordering::Equal)) {
+            return Err(Error::Invalid(format!("sampler: no mip levels lie from {lowest} to {highest}")));
+        }
         let backend = device.backend();
         let storage = if backend.target().textures == crate::ir::TextureModel::Hardware {
-            SamplerStorage::Object(backend.sampler(&descriptor)?)
+            SamplerStorage::Object(device.with_room(|| backend.sampler(&descriptor))?)
         } else {
             let words = Texels::sampler_descriptor(&descriptor);
             let bytes: &[u8] = bytemuck::cast_slice(&words);
-            let memory = backend.allocate(bytes.len() as u64, crate::MemoryLocation::Device)?;
+            let memory = device.allocate(bytes.len() as u64, crate::MemoryLocation::Device)?;
             let mut commands = device.commands();
             commands.upload_bytes(memory.clone(), 0, bytes)?;
             commands.submit_upload()?;
