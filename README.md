@@ -44,11 +44,11 @@ fn main() -> mibri::Result<()> {
 
 | Backend | Runs on | Needs at run time |
 |---|---|---|
+| CPU | x86_64 and AArch64 | Nothing |
 | Metal | macOS, iOS | Nothing |
 | Vulkan | Linux, Windows, Android, FreeBSD | A driver for Vulkan 1.3 |
 | CUDA | Linux, Windows | NVIDIA's driver |
 | HIP | Linux, Windows | ROCm's HIP runtime with HIPRTC |
-| CPU | AArch64 and x86-64 | Nothing |
 
 [docs/platforms.md](docs/platforms.md) says what was tested on which hardware, and
 where backends differ.
