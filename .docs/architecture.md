@@ -148,7 +148,11 @@ new one, instead of remembering what the hazards were before.
 
 ### Memory that is kept is given back when it is needed
 
-Pools of staging and scratch memory (`Pool`) keep a limited number of bytes. When an allocation
+Pools of staging and scratch memory (`Pool`) keep a limited number of bytes. Sizes are rounded up
+to one of eight steps between two powers of two; powers of two alone wasted up to half of the
+memory. By default 64 MiB of scratch memory are kept: 512 MiB were kept once, but making memory
+costs a tenth of a millisecond on GPUs, which is nothing beside work that needs that much.
+When an allocation
 fails, `Device::with_room` lets go of the pools and of what finished work held, and tries once
 more. It does not wait for running work: a program may prefer the error to a pause of any length.
 
@@ -158,8 +162,22 @@ more. It does not wait for running work: a program may prefer the error to a pau
 what Mibri allocates was not enough for programs that fill a card: drivers do not fail
 when memory runs out, but move buffers to the host.
 
+### Copies go in pieces
+
+Where the host cannot reach a buffer, its contents go through memory of the host. That was once as
+large as the buffer: a gigabyte needed another one, and most of the time went into the system
+making new pages. Now `Buffer::write` and `read` use pieces of 4 MiB again and again, which also
+takes a third of the time. The device copies one piece while the host copies another.
+
+A copy still has to look like one step. A `Turn` keeps everyone else from submitting to the
+device's own queue, and the host from copying directly, until all pieces are submitted. A write
+never waits for the device: if no piece is free yet, it makes another.
+
+### Blocks
+
 Large buffers get their own allocation from Vulkan drivers, because a freed one would
-otherwise leave a hole in a block that nobody else can use.
+otherwise leave a hole in a block that nobody else can use. Blocks start small and double, because
+a program with a few small buffers took 320 MiB when the first block had the full size.
 
 ## Conventions
 

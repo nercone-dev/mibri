@@ -35,8 +35,19 @@ function, and each value is a vector with a part for each lane.
 Cranelift was chosen over LLVM because it is a crate: nothing has to be installed, and it
 compiles a kernel in about a millisecond. LLVM would make better loops.
 
-Workgroups are handed out to rayon threads in parts. Each thread keeps its shared memory
-and contexts.
+Workgroups are taken by threads in parts (`Work`), which get smaller towards the end. Each thread
+keeps its shared memory and contexts. The queue's own thread starts alone and measures: only if what
+is left would take it much longer, it calls rayon's threads. Waking all of them for each dispatch
+took 190 microseconds of processor time for 16 small workgroups, instead of 8. How long a kernel
+takes cannot be told from its code, as it depends on loops and data; the measurement is repeated
+until all threads are there, because later workgroups may have more to do than the first.
+
+Memory comes from the allocator with the alignment that every allocator gives by itself, and Mibri
+aligns inside of it. Asked for more, Rust's allocator writes the zeros itself, which takes all pages
+of a buffer from the system before anyone uses them.
+
+An address whose start is the same in all lanes is computed once, and only the index taken out of
+its vector (`lane_addresses`).
 
 ## Metal
 
@@ -111,6 +122,11 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
 - Matrix units: WMMA on `gfx1200` and `gfx1201`, `mma.sync` from `sm_80` on. Both spread a
   tile over the lanes in a fixed way (see `prelude.hip`, and `PTXWriter::parts`).
 - There is no indirect dispatch: the submitting thread waits and reads the size.
+- Waiting asks for the event and sleeps in between (`Event::wait`). `hipEventSynchronize` keeps a
+  processor busy to the end, also for events made with `hipEventBlockingSync` (ROCm 7.2 waits with
+  `BusyWaitSignal`), and a second thread of the runtime with it. The first 500 microseconds are
+  spent awake, so that short work is noticed at once; later the sleeps are a sixteenth of the time
+  that has passed, and a millisecond at most.
 - Textures live in plain memory in packed rows, and sampling is code (`texels.rs`). CUDA's
   texture units have no half-pixel exactness, and arrays could not be written by the
   rasterizer in the same way on both.

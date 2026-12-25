@@ -1,6 +1,6 @@
 use crate::backend::{Allocation, Resource};
 use crate::commands::{Commands, Dispatch};
-use crate::device::Device;
+use crate::device::{BackendKind, Device};
 use crate::error::{Error, Result};
 use crate::ir::{Access, Builder, CompareOp, Interface, LocalID, Op, Scalar, Stage, Statement};
 use crate::kernel::{
@@ -42,7 +42,7 @@ struct Batch {
     /// Triangles of an instance.
     triangles: u32,
     vertex: u32,
-    /// Words of a tile's mask, and of the summary before it.
+    /// Words of a mask, and of the summary before it.
     words: u32,
     summaries: u32,
 }
@@ -50,10 +50,11 @@ struct Batch {
 /// Draws triangles with compute kernels, for devices without render pipelines.
 ///
 /// A draw is done in batches of two kernels. The first runs the vertex shader
-/// for the corners of each triangle and marks the triangle in the mask of
-/// every tile of 8x8 pixels it may touch, or in one mask for all tiles if
-/// those are many. The second has a workgroup per tile. It goes through the
-/// marked triangles in order, all invocations together, so that four lanes
+/// for the corners of each triangle and marks the triangle in the masks of the
+/// columns and rows of tiles of 8x8 pixels it may touch. The second has a
+/// workgroup per tile. One subgroup looks for the triangles that both the
+/// tile's column and its row have, and that no edge keeps out of the tile. All
+/// invocations then go through them in order, together, so that four lanes
 /// always hold a square of pixels for the derivatives. Colours stay in
 /// registers until the tile is done.
 ///
@@ -82,8 +83,10 @@ type Sample = (f32, f32);
 impl Rasterizer {
     /// Pixels along a side of a tile.
     const TILE: u32 = 8;
-    /// Triangles that may touch more tiles are looked at by all.
-    const MANY_TILES: u32 = 64;
+    /// Triangles that a tile finds before it draws them, at most.
+    const FOUND: u32 = 2 * Self::SUMMARY;
+    /// Triangles in a word of a summary.
+    const SUMMARY: u32 = 1024;
     /// Triangles are taken in multiples of this.
     const STEP: u32 = 1024;
     /// Bits in the word that says how a triangle lies: which of its edges
@@ -148,28 +151,28 @@ impl Rasterizer {
         invocation.resources.push((resource, Access::ReadWrite));
     }
 
-    /// The address of a sample.
+    /// The number of a sample among those of the target.
     #[function]
-    fn texel(target: Target, #[constant] bytes: u32, #[constant] samples: u32, x: u32, y: u32, sample: u32) -> u64 {
-        target.address
-            + ((y as u64 * target.width as u64 + x as u64) * (samples as u64) + sample as u64) * (bytes as u64)
+    fn number(width: u32, #[constant] samples: u32, x: u32, y: u32, sample: u32) -> u32 {
+        (y * width + x) * samples + sample
     }
 
     fn clear(commands: &mut Commands, texture: &TextureMemory, level: u32, layer: u32, value: [f32; 4]) -> Result<()> {
         let TextureDescriptor { format, samples, .. } = texture.descriptor;
         let [width, height, _] = texture.descriptor.extent(level);
         let mut kernel = Invocation::new(Stage::Compute, "clear", concat!(module_path!(), "::clear"));
-        kernel.workgroup([8, 8]);
+        // Rows, which processors write as whole vectors.
+        kernel.workgroup(64);
         kernel.constant(&(format, samples));
         Self::bind_target(&mut kernel, &Self::target(texture, level, layer)?);
         kernel.data(&Vector(value));
         kernel.body(move || {
             let (target, color) = (Shader::argument::<Target>(), Shader::argument::<Float4>());
             let id = Global::id();
-            let address = Self::texel(target, format.size(), samples, id.x(), id.y(), id.z());
-            Texels::encode(format, address, color);
+            // All samples are the same, so they count as pixels of a wider row.
+            Texels::encode_at(format, target.address, id.y() * (target.width * samples) + id.x(), color);
         });
-        commands.dispatch(kernel, [width, height, samples])?;
+        commands.dispatch(kernel, [width * samples, height])?;
         Ok(())
     }
 
@@ -186,11 +189,11 @@ impl Rasterizer {
             let id = Global::id();
             let mut sum = Float4::splat(0.0).constant();
             for sample in 0..samples {
-                let address = Self::texel(from, format.size(), samples, id.x(), id.y(), sample);
-                sum = sum + Texels::decode_known(format, address);
+                let index = Self::number(from.width, samples, id.x(), id.y(), sample);
+                sum = sum + Texels::decode_at(format, from.address, index);
             }
-            let address = Self::texel(to, format.size(), 1, id.x(), id.y(), 0);
-            Texels::encode(format, address, sum * (1.0 / samples as f32));
+            let index = Self::number(to.width, 1, id.x(), id.y(), 0);
+            Texels::encode_at(format, to.address, index, sum * (1.0 / samples as f32));
         });
         commands.dispatch(kernel, [width, height])?;
         Ok(())
@@ -225,13 +228,13 @@ impl Rasterizer {
         let [x, y, w, h] = draw.scissor;
         let start = [x / Self::TILE, y / Self::TILE];
         let count = [(x + w).div_ceil(Self::TILE) - start[0], (y + h).div_ceil(Self::TILE) - start[1]];
-        // One mask more, for triangles that are looked at by all tiles.
-        let masks = count[0] as u64 * count[1] as u64 + 1;
+        // One for each column and each row of tiles.
+        let masks = count[0] as u64 + count[1] as u64;
         let budget = device.raster_memory().min(1 << 31);
-        let record = Self::ROWS as u64 * size_of::<Float4>() as u64 + 4 + 12 * varyings as u64;
-        let by_masks = budget / (masks * 4) * 32 / 33 * 32;
-        let most = (budget / record).min(by_masks) as u32 / Self::STEP * Self::STEP;
-        let most = most.max(Self::STEP);
+        let record = Self::ROWS as u64 * size_of::<Float4>() as u64 + 4 + 12 * varyings.max(1) as u64;
+        // Of each mask a step takes a bit for a triangle, and a word before.
+        let step = Self::STEP as u64 * record + masks * (Self::STEP as u64 / 8 + 4);
+        let most = (budget / step).max(1) as u32 * Self::STEP;
 
         let all = triangles as u64 * draw.instances.len() as u64;
         let program =
@@ -349,10 +352,10 @@ impl Rasterizer {
         ((254 - exponent) << 23).bitcast::<f32>()
     }
 
-    /// Marks a triangle in a tile's mask.
+    /// Marks a triangle in the mask of a column or row of tiles.
     #[function]
-    fn mark(masks: &mut [u32], batch: Batch, tile: u32, triangle: u32) {
-        let base = tile * (batch.words + batch.summaries);
+    fn mark(masks: &mut [u32], batch: Batch, line: u32, triangle: u32) {
+        let base = line * (batch.words + batch.summaries);
         masks[base + batch.summaries + (triangle >> 5)].atomic_or(1u32 << (triangle & 31));
         masks[base + (triangle >> 10)].atomic_or(1u32 << ((triangle >> 5) & 31));
     }
@@ -412,14 +415,11 @@ impl Rasterizer {
         if visible {
             let from = (low.cast::<u32>() / Rasterizer::TILE) - batch.tiles.xy;
             let to = (high.cast::<u32>() / Rasterizer::TILE) - batch.tiles.xy + 1;
-            if (to.x - from.x) * (to.y - from.y) > Rasterizer::MANY_TILES {
-                Rasterizer::mark(masks, batch, batch.tiles.z * batch.tiles.w, triangle);
-            } else {
-                for y in from.y..to.y {
-                    for x in from.x..to.x {
-                        Rasterizer::mark(masks, batch, y * batch.tiles.z + x, triangle);
-                    }
-                }
+            for x in from.x..to.x {
+                Rasterizer::mark(masks, batch, x, triangle);
+            }
+            for y in from.y..to.y {
+                Rasterizer::mark(masks, batch, batch.tiles.z + y, triangle);
             }
         }
         let sides = Rasterizer::owns(bc).select::<u32>(1, 0)
@@ -437,11 +437,15 @@ struct Scratch(Option<[Arc<dyn Allocation>; 4]>);
 
 impl Scratch {
     fn prepare(&mut self, device: &Device, sizes: [u64; 4]) -> Result<()> {
-        if self.0.as_ref().is_some_and(|memory| memory.iter().zip(sizes).all(|(m, size)| m.size() >= size)) {
-            return Ok(());
-        }
-        let [a, b, c, d] = sizes.map(|size| device.scratch(size));
-        self.0 = Some([a?, b?, c?, d?]);
+        // Only what is too small is replaced: work holds the old one until it
+        // is done.
+        let old = self.0.take().map(|memory| memory.map(Some)).unwrap_or_default();
+        let mut memory = old.into_iter().zip(sizes).map(|(memory, size)| match memory {
+            Some(memory) if memory.size() >= size => Ok(memory),
+            _ => device.scratch(size),
+        });
+        let mut next = || memory.next().unwrap_or(Err(Error::OutOfMemory { bytes: 0 }));
+        self.0 = Some([next()?, next()?, next()?, next()?]);
         Ok(())
     }
 }
@@ -569,76 +573,213 @@ impl Program {
         let pixel = uint2(x, y);
 
         let size = batch.words + batch.summaries;
-        let own = (tile.y() * batch.tiles.z() + tile.x()) * size;
-        let common = batch.tiles.z() * batch.tiles.w() * size;
-        let mask = |word: Expr<u32>| masks.at(own + word).get() | masks.at(common + word).get();
-
-        let busy = Flow::variable(0u32.constant());
-        Flow::for_each(Flow::range::<u32>(0, batch.summaries), |word: Expr<u32>| busy.set(busy.get() | mask(word)));
-        Flow::if_then(busy.get().compare(CompareOp::Ne, 0), || {
-            let address = |target: usize, sample: usize| {
-                let (bytes, count) = (formats[target].size(), samples.len() as u32);
-                Rasterizer::texel(targets[target], bytes, count, x, y, sample as u32)
+        let (column, row) = (tile.x() * size, (batch.tiles.z() + tile.y()) * size);
+        let mask = |word: Expr<u32>| masks.at(column + word).get() & masks.at(row + word).get();
+        // What the first subgroup found, how much it is, and the word of the
+        // summary to go on with.
+        let found = Group::shared::<u32>(Rasterizer::FOUND);
+        let progress = Group::shared::<u32>(2);
+        // Calls `body` for the triangles in a word of the summary, in order.
+        let candidates = |summary: Expr<u32>, body: &dyn Fn(Expr<u32>)| {
+            Self::each_bit(summary, mask(summary), |word| {
+                Self::each_bit(word, mask(batch.summaries + word), |triangle| {
+                    let edges = [0, 1, 2].map(|row| shapes.at(triangle * Rasterizer::ROWS + row).get());
+                    let touches = Self::may_touch(batch, tile, edges, lies.at(triangle).get(), &samples);
+                    Flow::if_then(touches, || body(triangle));
+                });
+            });
+        };
+        let find = |start: Expr<u32>| {
+            let (count, next) = if Builder::with(|b| b.target().backend) == BackendKind::CPU {
+                Self::find_alone(start, batch.summaries, found, &candidates)
+            } else {
+                Self::find_together(start, batch.summaries, found, &candidates)
             };
-            // What each target holds, sample by sample.
-            let held: Vec<Vec<_>> = (0..formats.len())
-                .map(|_| samples.iter().map(|_| Flow::variable(Float4::splat(0.0).constant())).collect())
-                .collect();
-            // Depth comes last. Without a test nobody asks for it.
-            let test = self.state.draw.depth;
-            let colors = self.state.colors.len();
-            let read = if test.is_some() { formats.len() } else { colors };
-            let written = if test.is_some_and(|test| test.write) { formats.len() } else { colors };
-            Flow::if_then(inside, || {
-                for (target, held) in held.iter().enumerate().take(read) {
-                    for (sample, held) in held.iter().enumerate() {
-                        held.set(Texels::decode_known(formats[target], address(target, sample)));
-                    }
+            progress.at(0).set(count);
+            progress.at(1).set(next);
+        };
+
+        let index = |sample: usize| {
+            let width =
+                |target: &Value<Target>| Rasterizer::number(target.width, samples.len() as u32, x, y, sample as u32);
+            targets.iter().map(width).collect::<Vec<_>>()
+        };
+        let places: Vec<_> = (0..samples.len()).map(index).collect();
+        // What each target holds, sample by sample.
+        let held: Vec<Vec<_>> = (0..formats.len())
+            .map(|_| samples.iter().map(|_| Flow::variable(Float4::splat(0.0).constant())).collect())
+            .collect();
+        // Depth comes last. Without a test nobody asks for it.
+        let test = self.state.draw.depth;
+        let colors = self.state.colors.len();
+        let read = if test.is_some() { formats.len() } else { colors };
+        let written = if test.is_some_and(|test| test.write) { formats.len() } else { colors };
+        let (next, is_held) = (Flow::variable(0u32.constant()), Flow::variable(false.constant()));
+        let touched = Flow::variable(false.constant());
+        Flow::while_loop(
+            || less(next.get(), batch.summaries),
+            || {
+                Flow::if_then(Subgroup::id().compare(CompareOp::Eq, 0), || find(next.get()));
+                Group::barrier();
+                let count = progress.at(0).get();
+                next.set(progress.at(1).get());
+                Flow::if_then(count.compare(CompareOp::Ne, 0) & !is_held.get(), || {
+                    is_held.set(true.constant());
+                    Flow::if_then(inside, || {
+                        for (target, held) in held.iter().enumerate().take(read) {
+                            for (sample, held) in held.iter().enumerate() {
+                                let place = places[sample][target];
+                                held.set(Texels::decode_at(formats[target], targets[target].address, place));
+                            }
+                        }
+                    });
+                });
+                Flow::for_each(Flow::range::<u32>(0, count), |i: Expr<u32>| {
+                    let triangle = found.at(i).get();
+                    let shape = [0, 1, 2, 3].map(|row| shapes.at(triangle * Rasterizer::ROWS + row).get());
+                    let lie = lies.at(triangle).get();
+                    let first = triangle * 3 * self.varyings;
+                    let passes = self.shade_pixel(batch, pixel, inside, shape, lie, passed, first, &samples, &held);
+                    touched.set(touched.get() | passes);
+                });
+                // The others may still read what the first subgroup found.
+                Flow::if_then(less(next.get(), batch.summaries), Group::barrier);
+            },
+        );
+        Flow::if_then(touched.get(), || {
+            for (target, held) in held.iter().enumerate().take(written) {
+                for (sample, held) in held.iter().enumerate() {
+                    let place = places[sample][target];
+                    Texels::encode_at(formats[target], targets[target].address, place, held.get());
                 }
-            });
-            let touched = Flow::variable(false.constant());
-            Self::each_bit(Flow::range::<u32>(0, batch.summaries), mask, |word| {
-                let range = Flow::range::<u32>(word, word + 1);
-                Self::each_bit(
-                    range,
-                    |word| mask(batch.summaries + word),
-                    |triangle| {
-                        let shape = [0, 1, 2, 3].map(|row| shapes.at(triangle * Rasterizer::ROWS + row).get());
-                        let lie = lies.at(triangle).get();
-                        let first = triangle * 3 * self.varyings;
-                        let passes = self.shade_pixel(batch, pixel, inside, shape, lie, passed, first, &samples, &held);
-                        touched.set(touched.get() | passes);
-                    },
-                );
-            });
-            Flow::if_then(touched.get(), || {
-                for (target, held) in held.iter().enumerate().take(written) {
-                    for (sample, held) in held.iter().enumerate() {
-                        Texels::encode(formats[target], address(target, sample), held.get());
-                    }
-                }
-            });
+            }
         });
     }
 
-    /// Calls `body` with the number of every bit that is set in the words of a
-    /// range, in order. Every invocation has to find the same words.
-    fn each_bit(
-        words: crate::kernel::KernelRange<u32>,
-        word: impl Fn(Expr<u32>) -> Expr<u32>,
-        body: impl FnOnce(Expr<u32>),
-    ) {
-        Flow::for_each(words, |index: Expr<u32>| {
-            let left = Flow::variable(word(index));
-            Flow::while_loop(
-                || left.get().compare(CompareOp::Ne, 0),
-                || {
-                    let bits = left.get();
-                    left.set(bits & (bits - 1));
-                    body(index * 32 + bits.trailing_zeros());
-                },
-            );
+    /// Writes the triangles from a word of the summary on to `found`, until all
+    /// words are done or there is no room for those of another word. Gives how
+    /// many there are, and the word to go on with.
+    ///
+    /// All lanes do the same, which a processor does as fast as a single one.
+    fn find_alone(
+        start: Expr<u32>,
+        summaries: Expr<u32>,
+        found: View<u32>,
+        candidates: &dyn Fn(Expr<u32>, &dyn Fn(Expr<u32>)),
+    ) -> (Expr<u32>, Expr<u32>) {
+        let (count, next) = (Flow::variable(0u32.constant()), Flow::variable(start));
+        let has_room = || {
+            let room = count.get().compare(CompareOp::Le, Rasterizer::FOUND - Rasterizer::SUMMARY);
+            next.get().compare(CompareOp::Lt, summaries) & room
+        };
+        Flow::while_loop(has_room, || {
+            let summary = next.get();
+            candidates(summary, &|triangle| {
+                found.at(count.get()).set(triangle);
+                count.set(count.get() + 1);
+            });
+            next.set(summary + 1);
         });
+        (count.get(), next.get())
+    }
+
+    /// The same as [`find_alone`](Self::find_alone), with a word of the summary
+    /// for each lane: a GPU waits long for each, but gets many at a time. The
+    /// lanes count first, to know where each has to write. Most find a few at
+    /// most, which they remember; the others look again.
+    fn find_together(
+        start: Expr<u32>,
+        summaries: Expr<u32>,
+        found: View<u32>,
+        candidates: &dyn Fn(Expr<u32>, &dyn Fn(Expr<u32>)),
+    ) -> (Expr<u32>, Expr<u32>) {
+        let summary = start + Subgroup::lane();
+        let exists = summary.compare(CompareOp::Lt, summaries);
+        let own = Flow::variable(0u32.constant());
+        let remembered = [0u32, 1, 2, 3].map(|_| Flow::variable(0u32.constant()));
+        Flow::if_then(exists, || {
+            candidates(summary, &|triangle| {
+                for (number, place) in (0u32..).zip(&remembered) {
+                    let is_here = own.get().compare(CompareOp::Eq, number);
+                    place.set(is_here.select::<u32>(triangle, place.get()));
+                }
+                own.set(own.get() + 1);
+            });
+        });
+        let own = own.get();
+        let first = Subgroup::exclusive_add(own);
+        // The lanes with room are the first ones. That of the first has.
+        let has_room = exists & (first + own).compare(CompareOp::Le, Rasterizer::FOUND);
+        for (number, triangle) in (0u32..).zip(&remembered) {
+            Flow::if_then(has_room & own.compare(CompareOp::Gt, number), || {
+                found.at(first + number).set(triangle.get());
+            });
+        }
+        let place = Flow::variable(first);
+        Flow::if_then(has_room & own.compare(CompareOp::Gt, remembered.len() as u32), || {
+            candidates(summary, &|triangle| {
+                found.at(place.get()).set(triangle);
+                place.set(place.get() + 1);
+            });
+        });
+        let one = has_room.select::<u32>(1, 0);
+        (Subgroup::add(own * one), start + Subgroup::add(one))
+    }
+
+    /// Clip space, without a division by w, at a place in pixels.
+    fn clip(batch: Value<Batch>, x: Expr<f32>, y: Expr<f32>) -> Value<Float2> {
+        float2(x * 2.0 / batch.size.x() - 1.0, Expr::from(1.0) - y * 2.0 / batch.size.y())
+    }
+
+    /// Whether a triangle may cover a sample of a tile: `false` only if all of
+    /// them are on the other side of an edge.
+    ///
+    /// This takes the side of the sample place that is farthest on the
+    /// triangle's own side, in the way [`shade_pixel`](Self::shade_pixel) does
+    /// for each sample. Rounding never changes the order of two numbers, so no
+    /// sample can have more than what comes out here, and nothing is lost.
+    fn may_touch(
+        batch: Value<Batch>,
+        tile: Value<crate::kernel::UInt3>,
+        edges: [Value<Float4>; 3],
+        lie: Expr<u32>,
+        samples: &[Sample],
+    ) -> Expr<bool> {
+        let range = |of: fn(&Sample) -> f32| {
+            let least = samples.iter().map(of).fold(f32::INFINITY, f32::min);
+            let most = samples.iter().map(of).fold(f32::NEG_INFINITY, f32::max);
+            (least, most + (Rasterizer::TILE - 1) as f32)
+        };
+        let ((left, right), (top, bottom)) = (range(|s| s.0), range(|s| s.1));
+        let x = ((batch.tiles.x() + tile.x()) * Rasterizer::TILE).cast::<f32>();
+        let y = ((batch.tiles.y() + tile.y()) * Rasterizer::TILE).cast::<f32>();
+        let least = Self::clip(batch, x + left, y + bottom);
+        let most = Self::clip(batch, x + right, y + top);
+        let turned = (lie & Rasterizer::COUNTER_CLOCKWISE).compare(CompareOp::Ne, 0);
+        let zero = 0.0f32.constant();
+        (0..3).fold(true.constant(), |touches, edge| {
+            let factors = Vector([0, 1, 2].map(|row| edges[row].0[edge]));
+            let far = |axis: usize| {
+                let grows = factors.0[axis].compare(CompareOp::Gt, zero);
+                grows.compare(CompareOp::Ne, turned).select::<f32>(most.0[axis], least.0[axis])
+            };
+            let side = Rasterizer::side(float2(far(0), far(1)), factors);
+            touches & !turned.select::<f32>(-side, side).compare(CompareOp::Lt, zero)
+        })
+    }
+
+    /// Calls `body` with the number of every bit that is set in the word with
+    /// this index, in order.
+    fn each_bit(index: Expr<u32>, word: Expr<u32>, body: impl FnOnce(Expr<u32>)) {
+        let left = Flow::variable(word);
+        Flow::while_loop(
+            || left.get().compare(CompareOp::Ne, 0),
+            || {
+                let bits = left.get();
+                left.set(bits & (bits - 1));
+                body(index * 32 + bits.trailing_zeros());
+            },
+        );
     }
 
     /// Draws a triangle to a pixel, and tells whether that changed it.
@@ -661,10 +802,7 @@ impl Program {
         let corner = float2(pixel.x().cast::<f32>(), pixel.y().cast::<f32>());
         // The weights of the corners at a place in the pixel, times w.
         let weigh = |(x, y): Sample| {
-            let at = float2(
-                (corner.x() + x) * 2.0 / batch.size.x() - 1.0,
-                Expr::from(1.0) - (corner.y() + y) * 2.0 / batch.size.y(),
-            );
+            let at = Self::clip(batch, corner.x() + x, corner.y() + y);
             [0, 1, 2].map(|edge| {
                 let factors = Vector([0, 1, 2].map(|row| shape[row].0[edge]));
                 let side = Rasterizer::side(at, factors);
@@ -697,82 +835,91 @@ impl Program {
             new.compare(op, old)
         };
 
-        let mut center = None;
-        let mut covered = Vec::new();
-        for (index, sample) in samples.iter().enumerate() {
-            let weights = weigh(*sample);
-            let mut hit = inside;
-            for (weight, bit) in weights.into_iter().zip([1, 2, 4]) {
-                hit = hit & (weight.compare(CompareOp::Gt, zero) | (weight.compare(CompareOp::Eq, zero) & has(bit)));
-            }
-            let depth = depth_at(weights);
-            hit = hit & depth.compare(CompareOp::Ge, zero) & depth.compare(CompareOp::Le, 1.0f32.constant());
-            if interface.depth.is_none() {
-                hit = hit & test_depth(depth, index);
-            }
-            if samples.len() == 1 {
-                center = Some(weights);
-            }
-            covered.push((hit, depth));
-        }
-        let any = covered.iter().fold(false.constant(), |any, (hit, _)| any | *hit);
+        let covers = |weights: [Expr<f32>; 3]| {
+            weights.into_iter().zip([1, 2, 4]).fold(inside, |hit, (weight, bit)| {
+                hit & (weight.compare(CompareOp::Gt, zero) | (weight.compare(CompareOp::Eq, zero) & has(bit)))
+            })
+        };
+        let weights: Vec<_> = samples.iter().map(|sample| weigh(*sample)).collect();
+        let hits: Vec<_> = weights.iter().map(|weights| covers(*weights)).collect();
         let changed = Flow::variable(false.constant());
+        let any = hits.iter().fold(false.constant(), |any, hit| any | *hit);
+        // Most triangles of a tile miss most of its pixels, and those behind
+        // others need no colour.
         Flow::if_then(Subgroup::any(any), || {
-            let weights = center.unwrap_or_else(|| weigh((0.5, 0.5)));
-            let whole = weights[0] + weights[1] + weights[2];
-            for (n, (id, varying)) in (0u32..).zip(&interface.varyings) {
-                let value = |corner: u32| passed.at(first + corner * self.varyings + n).get();
-                if varying.scalar.is_float() {
-                    let values = [0, 1, 2].map(|corner| value(corner).bitcast::<f32>());
-                    Self::store(*id, (sum(weights, values) / whole).id());
-                } else {
-                    let value = value(0).id();
-                    Self::store(*id, Builder::with(|b| b.bitcast(value, varying.scalar)));
+            let mut center = None;
+            let mut covered = Vec::new();
+            for (index, (weights, hit)) in weights.into_iter().zip(hits).enumerate() {
+                let mut hit = hit;
+                let depth = depth_at(weights);
+                hit = hit & depth.compare(CompareOp::Ge, zero) & depth.compare(CompareOp::Le, 1.0f32.constant());
+                if interface.depth.is_none() {
+                    hit = hit & test_depth(depth, index);
                 }
+                if samples.len() == 1 {
+                    center = Some(weights);
+                }
+                covered.push((hit, depth));
             }
-            if let Some(place) = interface.fragment_position {
-                let divisor = whole / sum(weights, w);
-                let position = [corner.x() + 0.5, corner.y() + 0.5, depth_at(weights), divisor];
-                place.into_iter().zip(position).for_each(|(id, value)| Self::store(id, value.id()));
-            }
-            if let Some(id) = interface.front_facing {
-                Self::store(id, turned.id());
-            }
-            if let Some(id) = interface.depth {
-                Self::store(id, depth_at(weights).id());
-            }
-            let gone = Flow::variable(false.constant());
-            Self::push(Self::without_discard(block, gone));
-            let colors: Vec<Value<Float4>> = interface
-                .colors
-                .iter()
-                .map(|color| Vector(color.map(|id| Expr::new(Self::load(id, Scalar::F32)))))
-                .collect();
-            let given = interface.depth.map(|id| {
-                let depth = Expr::<f32>::new(Self::load(id, Scalar::F32));
-                depth.max(0.0).min(1.0)
+            let any = covered.iter().fold(false.constant(), |any, (hit, _)| any | *hit);
+            Flow::if_then(Subgroup::any(any), || {
+                let weights = center.unwrap_or_else(|| weigh((0.5, 0.5)));
+                let whole = weights[0] + weights[1] + weights[2];
+                for (n, (id, varying)) in (0u32..).zip(&interface.varyings) {
+                    let value = |corner: u32| passed.at(first + corner * self.varyings + n).get();
+                    if varying.scalar.is_float() {
+                        let values = [0, 1, 2].map(|corner| value(corner).bitcast::<f32>());
+                        Self::store(*id, (sum(weights, values) / whole).id());
+                    } else {
+                        let value = value(0).id();
+                        Self::store(*id, Builder::with(|b| b.bitcast(value, varying.scalar)));
+                    }
+                }
+                if let Some(place) = interface.fragment_position {
+                    let divisor = whole / sum(weights, w);
+                    let position = [corner.x() + 0.5, corner.y() + 0.5, depth_at(weights), divisor];
+                    place.into_iter().zip(position).for_each(|(id, value)| Self::store(id, value.id()));
+                }
+                if let Some(id) = interface.front_facing {
+                    Self::store(id, turned.id());
+                }
+                if let Some(id) = interface.depth {
+                    Self::store(id, depth_at(weights).id());
+                }
+                let gone = Flow::variable(false.constant());
+                Self::push(Self::without_discard(block, gone));
+                let colors: Vec<Value<Float4>> = interface
+                    .colors
+                    .iter()
+                    .map(|color| Vector(color.map(|id| Expr::new(Self::load(id, Scalar::F32)))))
+                    .collect();
+                let given = interface.depth.map(|id| {
+                    let depth = Expr::<f32>::new(Self::load(id, Scalar::F32));
+                    depth.max(0.0).min(1.0)
+                });
+                for (sample, (hit, depth)) in covered.into_iter().enumerate() {
+                    let mut passes = hit & !gone.get();
+                    if let Some(given) = given {
+                        passes = passes & test_depth(given, sample);
+                    }
+                    for ((color, held), format) in colors.iter().zip(held).zip(&self.state.colors) {
+                        let old = held[sample].get();
+                        let limited =
+                            |color: Value<Float4>| if format.is_unorm() { color.clamp(0.0, 1.0) } else { color };
+                        let blend = self.state.draw.blend;
+                        let new = limited(Self::blend(blend, limited(*color), old));
+                        // The next triangle meets what a target can hold.
+                        let new = if blend == Blend::Replace { new } else { Texels::round(*format, new) };
+                        held[sample].set(passes.select::<Float4>(new, old));
+                    }
+                    if let (Some(depths), true) = (depths, test.is_some_and(|test| test.write)) {
+                        let old = depths[sample].get();
+                        let new = given.unwrap_or(depth);
+                        depths[sample].set(passes.select::<Float4>(float4(new, 0.0, 0.0, 1.0), old));
+                    }
+                    changed.set(changed.get() | passes);
+                }
             });
-            for (sample, (hit, depth)) in covered.into_iter().enumerate() {
-                let mut passes = hit & !gone.get();
-                if let Some(given) = given {
-                    passes = passes & test_depth(given, sample);
-                }
-                for ((color, held), format) in colors.iter().zip(held).zip(&self.state.colors) {
-                    let old = held[sample].get();
-                    let limited = |color: Value<Float4>| if format.is_unorm() { color.clamp(0.0, 1.0) } else { color };
-                    let blend = self.state.draw.blend;
-                    let new = limited(Self::blend(blend, limited(*color), old));
-                    // The next triangle meets what a target can hold.
-                    let new = if blend == Blend::Replace { new } else { Texels::round(*format, new) };
-                    held[sample].set(passes.select::<Float4>(new, old));
-                }
-                if let (Some(depths), true) = (depths, test.is_some_and(|test| test.write)) {
-                    let old = depths[sample].get();
-                    let new = given.unwrap_or(depth);
-                    depths[sample].set(passes.select::<Float4>(float4(new, 0.0, 0.0, 1.0), old));
-                }
-                changed.set(changed.get() | passes);
-            }
         });
         changed.get()
     }

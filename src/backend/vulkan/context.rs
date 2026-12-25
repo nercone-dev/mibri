@@ -481,6 +481,11 @@ impl Context {
             | vk::ShaderStageFlags::FRAGMENT.as_raw(),
     );
 
+    /// Bytes of the first block of memory. What is larger than the next block
+    /// gets an allocation of its own, of which drivers allow some thousands: of
+    /// this size, they are enough for any card.
+    const FIRST_BLOCK: u64 = 16 << 20;
+
     pub fn error(result: vk::Result) -> Error {
         Self::failed(format!("{result}"))
     }
@@ -731,17 +736,18 @@ impl Context {
             let info = vk::PipelineCacheCreateInfo::default();
             self.cache = device.create_pipeline_cache(&info, None).map_err(Self::error)?;
         }
+        let first = Self::FIRST_BLOCK.min(self.memory_block);
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: self.instance.instance.clone(),
             device: self.device.clone(),
             physical_device: self.physical,
             debug_settings: Default::default(),
             buffer_device_address: true,
-            // Memory of the host is used for less, so its blocks are smaller.
-            allocation_sizes: gpu_allocator::AllocationSizes::new(
-                self.memory_block,
-                (self.memory_block / 4).next_multiple_of(4 << 20),
-            ),
+            // Each block is twice as large as the one before. Memory of the
+            // host is used for less, so its blocks stay smaller.
+            allocation_sizes: gpu_allocator::AllocationSizes::new(first, first)
+                .with_max_device_memblock_size(self.memory_block)
+                .with_max_host_memblock_size((self.memory_block / 4).next_multiple_of(4 << 20)),
         });
         self.allocator = Mutex::new(Some(allocator.map_err(|e| Self::failed(e.to_string()))?));
         Ok(())

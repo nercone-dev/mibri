@@ -687,6 +687,96 @@ fn passes_and_kernels_take_turns() {
     });
 }
 
+/// Whatever the size of triangles is, those that share their edges cover every
+/// sample once.
+#[test]
+fn meshes_cover_each_sample_once() {
+    /// A number from 0 to 1 that looks random (the finalizer of MurmurHash3).
+    fn random(seed: u32) -> f32 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+        x = (x ^ x >> 16).wrapping_mul(0x85eb_ca6b);
+        x = (x ^ x >> 13).wrapping_mul(0xc2b2_ae35);
+        (x ^ x >> 16) as f32 / u32::MAX as f32
+    }
+    Devices::each(|device| {
+        let size = [200u32, 120];
+        for (seed, cell, samples) in [(1u32, 2.5f32, 1), (2, 7.0, 1), (3, 24.0, 1), (4, 60.0, 1), (5, 9.0, 4)] {
+            let [columns, rows] = size.map(|length| (length as f32 / cell).ceil() as u32);
+            // The corners at the border stay there; the others move, but not
+            // so far that a triangle turns around.
+            let corner = |x: u32, y: u32| {
+                let moved = |at: u32, end: u32, length: u32, salt: u32| {
+                    let step = length as f32 / end as f32;
+                    let shift = random(seed * 7919 + (y * 1009 + x) * 2 + salt) - 0.5;
+                    if at == 0 || at == end { at as f32 * step } else { (at as f32 + shift * 0.45) * step }
+                };
+                [moved(x, columns, size[0], 0), moved(y, rows, size[1], 1)]
+            };
+            let mut places = Vec::new();
+            for y in 0..rows {
+                for x in 0..columns {
+                    let [a, b, c, d] = [corner(x, y), corner(x + 1, y), corner(x, y + 1), corner(x + 1, y + 1)];
+                    // Some seen from behind.
+                    if (x + y) % 3 == 0 {
+                        places.extend([a, c, b, b, c, d]);
+                    } else {
+                        places.extend([a, b, c, b, d, c]);
+                    }
+                }
+            }
+            let clip = device.buffer_from(&corners(size, &places, 0.5, 1.0)).unwrap();
+            let format = TextureFormat::RGBA16Float;
+            let one = TextureDescriptor::new(format, size[0], size[1]).target();
+            let target = device.texture(one).unwrap();
+            let mut commands = device.commands();
+            let draw = |pass: &mut mibri::render::Pass<'_>| {
+                let add = DrawState::default().blend(Blend::Add);
+                pass.draw(plain(&clip), fill(Float4::splat(1.0)), add, 0..places.len() as u32, 0..1)
+            };
+            if samples == 4 {
+                let many = device.texture(one.samples(4)).unwrap();
+                commands.render(&Targets::new(&many, BLACK).resolve(&target), draw).unwrap();
+            } else {
+                commands.render(&Targets::new(&target, BLACK), draw).unwrap();
+            }
+            commands.submit().unwrap();
+            let found = Picture::numbers::<mibri::half::f16>(&target.read(0).unwrap());
+            for (i, found) in found.iter().enumerate() {
+                let (x, y) = (i / 4 % size[0] as usize, i / 4 / size[0] as usize);
+                assert_eq!(found.to_f32(), 1.0, "mesh {seed}: pixel {x}, {y}");
+            }
+        }
+    });
+}
+
+/// More triangles over each other than are looked at together.
+#[test]
+fn thousands_of_layers_keep_their_order() {
+    Devices::each(|device| {
+        const LAYERS: u32 = 5000;
+        let size = [24u32, 16];
+        let places = [[0.0f32, 0.0], [48.0, 0.0], [0.0, 32.0]];
+        let places: Vec<_> = (0..LAYERS).flat_map(|_| places).collect();
+        let clip = device.buffer_from(&corners(size, &places, 0.5, 1.0)).unwrap();
+        for (state, expected) in [
+            (DrawState::default(), (LAYERS - 1) as f32),
+            (DrawState::default().blend(Blend::Add), (LAYERS * (LAYERS - 1) / 2) as f32),
+        ] {
+            let target = Picture::target(device, size[0], size[1]);
+            let mut commands = device.commands();
+            commands
+                .render(&Targets::new(&target, BLACK), |pass| {
+                    pass.draw(numbered(&clip), show_number(), state, 0..places.len() as u32, 0..1)
+                })
+                .unwrap();
+            commands.submit().unwrap();
+            // Each layer is opaque, and adding adds that, too.
+            let alpha = if state.blend == Blend::Add { LAYERS as f32 } else { 1.0 };
+            Picture::read(&target).expect(|_, _| [expected, 0.0, 0.0, alpha], 0.0);
+        }
+    });
+}
+
 #[test]
 fn many_small_triangles() {
     Devices::each(|device| {

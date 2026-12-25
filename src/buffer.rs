@@ -1,5 +1,6 @@
 use crate::backend::Allocation;
-use crate::device::Device;
+use crate::commands::Fence;
+use crate::device::{Device, Lock};
 use crate::error::{Error, Result};
 use crate::kernel::{Element, Pointer};
 use std::fmt;
@@ -46,6 +47,17 @@ impl<T> fmt::Debug for Buffer<T> {
 }
 
 impl<T: Element> Buffer<T> {
+    /// Bytes that are copied at a time where the host cannot reach the memory.
+    /// Much data needs only some pieces of the host's memory on its way then,
+    /// instead of as much again.
+    pub(crate) const PIECE: u64 = 4 << 20;
+
+    /// Elements in a piece.
+    const PIECE_LENGTH: usize = match Self::PIECE as usize / size_of::<T>() {
+        0 => 1,
+        length => length,
+    };
+
     pub(crate) fn new(device: &Device, length: usize, location: MemoryLocation) -> Result<Self> {
         if length == 0 || size_of::<T>() == 0 {
             return Err(Error::Invalid("a buffer has at least one element, which takes memory".to_owned()));
@@ -140,6 +152,9 @@ impl<T: Element> Buffer<T> {
 
     /// Copies `data` to the start of the buffer, in order with everything
     /// submitted to the device's own queue.
+    ///
+    /// If the device runs out of memory on the way, a part of a large buffer
+    /// may have been written.
     pub fn write(&self, data: &[T]) -> Result<()> {
         if let Some(mapped) = self.mapped()
             && data.len() <= self.length
@@ -151,17 +166,33 @@ impl<T: Element> Buffer<T> {
                 return Ok(());
             }
         }
-        let mut commands = self.device.commands();
-        commands.write(self, data)?;
-        commands.submit_upload()
+        if data.len() <= Self::PIECE_LENGTH || data.len() > self.length {
+            let mut commands = self.device.commands();
+            commands.write(self, data)?;
+            return commands.submit_upload();
+        }
+        // In one turn: nothing else is done between the pieces.
+        let mut last = Lock::get(self.device.last_upload());
+        let turn = self.device.own_queue().turn();
+        for (number, piece) in data.chunks(Self::PIECE_LENGTH).enumerate() {
+            let mut commands = self.device.commands();
+            commands.write(&self.slice(number * Self::PIECE_LENGTH..), piece)?;
+            *last = Some(commands.submit_in(&turn)?);
+        }
+        Ok(())
     }
 
     /// Waits for everything submitted to the device's own queue, then copies
     /// the elements. A buffer that another queue works on needs that queue's
     /// fence to be waited for first.
     pub fn read(&self) -> Result<Vec<T>> {
-        let mut out = vec![T::zeroed(); self.length];
-        self.read_into(&mut out)?;
+        let mut out = Vec::with_capacity(self.length);
+        // SAFETY: the vector has room for all elements, and all are there once
+        // this succeeds.
+        unsafe {
+            self.copy_out(out.as_mut_ptr(), self.length)?;
+            out.set_len(self.length);
+        }
         Ok(out)
     }
 
@@ -174,26 +205,63 @@ impl<T: Element> Buffer<T> {
         if out.is_empty() {
             return Ok(());
         }
-        let length = out.len();
-        // SAFETY: both hold as many elements, and nothing writes to them
-        // meanwhile.
-        let mut copy = |from: NonNull<T>| unsafe {
-            std::ptr::copy_nonoverlapping(from.as_ptr(), out.as_mut_ptr(), length);
+        // SAFETY: the slice has room for as many elements as it has.
+        unsafe { self.copy_out(out.as_mut_ptr(), out.len()) }
+    }
+
+    /// Copies the first elements, of which there are `length`.
+    ///
+    /// # Safety
+    ///
+    /// `out` must have room for them, which nothing else uses meanwhile.
+    unsafe fn copy_out(&self, out: *mut T, length: usize) -> Result<()> {
+        // SAFETY: both hold as many elements from there on, and nothing writes
+        // to them meanwhile.
+        let copy = |from: NonNull<T>, start: usize, length: usize| unsafe {
+            std::ptr::copy_nonoverlapping(from.as_ptr(), out.add(start), length);
         };
         self.device.wait()?;
         if let Some(mapped) = self.mapped()
             && self.memory.location() != MemoryLocation::HostWrite
-            && self.device.activity().while_idle(|| copy(mapped)).is_some()
+            && self.device.activity().while_idle(|| copy(mapped, 0, length)).is_some()
         {
             return Ok(());
         }
-        // Slow for the host to read, or another queue is busy.
-        let staging = Self::new(&self.device, length, MemoryLocation::HostRead)?;
-        let mut commands = self.device.commands();
-        commands.copy(&self.slice(..length), &staging)?;
-        commands.submit()?.wait()?;
-        let mapped = staging.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))?;
-        copy(mapped);
-        Ok(())
+        // Slow for the host to read, or another queue is busy. The device
+        // copies a piece while the host copies the one before.
+        let queue = self.device.own_queue();
+        let finish = |(fence, piece, start): (Fence, Buffer<T>, usize)| {
+            fence.wait()?;
+            let mapped = piece.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))?;
+            copy(mapped, start, piece.length);
+            // The next piece takes this memory again.
+            queue.release_finished();
+            Ok(())
+        };
+        // Others cannot submit during the turn. So that they need not wait for
+        // more than the copies, it should begin when nothing runs. If they
+        // never stop, this cannot wait for ever, either.
+        const TRIES: usize = 16;
+        let mut turn = queue.turn();
+        for _ in 0..TRIES {
+            if length <= Self::PIECE_LENGTH || queue.is_idle() {
+                break;
+            }
+            drop(turn);
+            self.device.wait()?;
+            turn = queue.turn();
+        }
+        let mut before = None;
+        for start in (0..length).step_by(Self::PIECE_LENGTH) {
+            let size = Self::PIECE_LENGTH.min(length - start);
+            let memory = self.device.results((size * size_of::<T>()) as u64)?;
+            let piece = Self::from_memory(&self.device, memory, size);
+            let mut commands = self.device.commands();
+            commands.copy(&self.slice(start..start + size), &piece)?;
+            let fence = commands.submit_in(&turn)?;
+            before.replace((fence, piece, start)).map_or(Ok(()), finish)?;
+        }
+        drop(turn);
+        before.map_or(Ok(()), finish)
     }
 }

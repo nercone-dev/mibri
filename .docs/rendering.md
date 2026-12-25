@@ -20,11 +20,13 @@ A draw is split into batches that fit into `DeviceOptions::raster_memory`. Each 
 two kernels:
 
 1. **Setup** has an invocation for each triangle. It runs the vertex shader three times,
-   stores the corners and varyings, and marks the triangle in a bit mask of every 8x8 tile
-   it may touch. Triangles that touch more than 64 tiles go to one common mask.
-2. **Fill** has a workgroup for each tile. It goes through the marked triangles in order,
-   tests coverage and depth, runs the fragment shader and blends. Colours stay in
-   registers until the tile is done.
+   stores the corners and varyings, and marks the triangle in the bit masks of the columns and
+   of the rows of 8x8 tiles it may touch.
+2. **Fill** has a workgroup for each tile. One subgroup looks for the triangles that are in the masks
+   of both the tile's column and its row, and that have no edge which keeps them out of the tile
+   (`may_touch`). It writes them to shared memory, up to 2048 at a time. The workgroup goes
+   through them in order, tests coverage and depth, runs the fragment shader and blends. Colours
+   stay in registers until the tile is done.
 
 Because each tile belongs to one workgroup and takes its triangles in order, blending
 needs no atomics and has the order the API promises. Invocations are arranged so that four
@@ -47,9 +49,20 @@ Decisions:
 - **Both triangles at an edge get exactly opposite factors**, because exchanging the products
   only changes the sign, and a tie rule gives the pixel to one of them. No pixel at a shared
   edge is drawn twice or left out.
-- **Bit masks instead of lists** for tiles: their size is known before, so a batch never
-  overflows. Lists would need less memory for many small triangles, and a second try
-  when they do not fit.
+- **Bit masks instead of lists**: their size is known before, so a batch never overflows. Lists
+  would need a second try when they do not fit.
+- **Masks of columns and rows instead of tiles.** What a triangle may touch is a rectangle of tiles,
+  which is just where its columns and rows meet. For 1920 x 1080 that takes 375 masks, not 32,400.
+  With one for each tile, a batch of 32 MiB had room for 7,000 triangles, so that large draws went
+  over all pixels again and again. And triangles of more than 64 tiles had to be looked at by every
+  tile: 10,000 of middle size took a hundred times as long as now.
+- **`may_touch` needs no margin.** It computes the side of the farthest sample place in the same way
+  as `shade_pixel` does for each sample. Rounding keeps the order of numbers, so no sample gets
+  more. Change both together.
+- **Processors and GPUs look for triangles in different ways** (`find_alone`, `find_together`). One
+  after the other is best for a processor, but took a GPU nearly three times as long as one word of
+  the summary for each lane. Choosing between them in the kernel, by the number of triangles, was
+  slower on a GPU than always taking the second.
 
 It aims at right pictures. On a large GPU it draws tens of millions of small triangles each
 second, one order of magnitude below the hardware.

@@ -46,8 +46,14 @@ because some drivers crash when a process exits with work still running.
 A buffer's memory is freed when no handle is left and no submitted work uses it. Mibri
 notices that work is done when more is submitted or waited for, and when memory runs out.
 Algorithms, and draws on devices without rendering hardware, keep memory for the next time, up
-to `DeviceOptions::kept_memory` (512 MiB by default), and uploads up to 16 MiB. All that is given
-back before a buffer or texture is refused for want of memory.
+to `DeviceOptions::kept_memory` (64 MiB by default); raise it if your program runs larger ones all
+the time. Uploads keep up to 16 MiB of the host's memory, and `Buffer::read` up to 8 MiB. All that
+is given back before a buffer or texture is refused for want of memory.
+
+Where the host cannot reach a buffer itself, `Buffer::write` and `Buffer::read` copy large ones in
+pieces of 4 MiB, so that they need little memory of the host on the way. (A write does not wait:
+while the device is busy with other work, its pieces add up.) Nothing that is submitted
+to the device's own queue comes between the pieces; other threads wait that long to submit.
 
 `MemoryLocation::Device` is the default and right for nearly everything. `HostWrite`
 is memory of the host that the device reads: for data that changes for each piece of
@@ -90,9 +96,10 @@ answer holds for the moment only, because other programs take and give memory, t
 
 Vulkan allows only some thousands of allocations, so there Mibri takes memory in
 blocks and divides them. A block is the driver's again when nothing in it is used any
-more, except for the last one, which is kept for what comes. `DeviceOptions::memory_block` sets its size, 256 MiB by default. Make it smaller
-if other programs should have freed memory back sooner. Buffers of more than half a
-block get memory of their own.
+more, except for the last one, which is kept for what comes. The first block has 16 MiB, and each
+is twice as large as the one before, up to `DeviceOptions::memory_block`, 256 MiB by default. Make
+it smaller if other programs should have freed memory back sooner. Buffers that are larger than the
+next block, or than half of the largest, get memory of their own.
 
 ## Keeping compiled kernels
 

@@ -110,9 +110,11 @@ pub struct DeviceOptions {
     /// hardware leave for the next ones, at most. What one needs beyond that is
     /// allocated each time.
     pub kept_memory: u64,
-    /// Bytes that are taken from the driver at once, where Mibri divides
-    /// memory itself: with Vulkan, whose drivers allow only some thousands of
-    /// allocations. Buffers larger than half of it get memory of their own.
+    /// Bytes that are taken from the driver at once, at most, where Mibri
+    /// divides memory itself: with Vulkan, whose drivers allow only some
+    /// thousands of allocations. The first blocks are smaller, so that little
+    /// use takes little memory. Buffers larger than the next block, or than
+    /// half of this size, get memory of their own.
     ///
     /// A block goes back to the driver when nothing in it is used any more,
     /// except for the last one of each kind of memory, which is kept for what
@@ -136,7 +138,7 @@ impl Default for DeviceOptions {
             cpu_subgroup_size: 8,
             validation: false,
             raster_memory: 32 << 20,
-            kept_memory: 512 << 20,
+            kept_memory: 64 << 20,
             memory_block: 256 << 20,
             program_cache: None,
         }
@@ -180,7 +182,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Known<K, V> {
 /// Memory that is used again once no work uses it any more.
 struct Pool {
     location: MemoryLocation,
-    /// Sizes are powers of two from here on.
+    /// The smallest size, a power of two.
     least: u64,
     /// Bytes that are kept in all. Larger memory is made for one use.
     most: u64,
@@ -196,6 +198,13 @@ impl Pool {
 
     fn new(location: MemoryLocation, least: u64, most: u64) -> Self {
         Self { location, least, most, memory: Mutex::default() }
+    }
+
+    /// The next larger of a few sizes, so that memory fits more than one use:
+    /// eight between a power of two and the next, which wastes a ninth at most.
+    fn rounded(&self, size: u64) -> u64 {
+        let size = size.max(self.least);
+        size.next_multiple_of(((1 << size.ilog2()) / 8).max(1))
     }
 
     /// The smallest free memory that is large enough.
@@ -222,7 +231,7 @@ impl Pool {
         if size > self.most {
             return device.allocate(size, self.location);
         }
-        let rounded = size.max(self.least).next_power_of_two();
+        let rounded = self.rounded(size);
         if let Some(memory) = self.find(rounded) {
             return Ok(memory);
         }
@@ -250,6 +259,8 @@ struct Inner {
     pipelines: Known<PipelineKey, Pair<Arc<dyn Program>>>,
     /// Memory of the host that uploads go through.
     staging: Pool,
+    /// Memory of the host that results go through.
+    results: Pool,
     /// Memory of the device between the kernels of an algorithm or a draw.
     scratch: Pool,
     /// How many numbers the vertex shader of a pair passes on; only for
@@ -392,7 +403,8 @@ impl Device {
             queue,
             programs: Known::default(),
             pipelines: Known::default(),
-            staging: Pool::new(MemoryLocation::HostWrite, 1 << 20, 16 << 20),
+            staging: Pool::new(MemoryLocation::HostWrite, 1 << 20, Buffer::<u8>::PIECE * 4),
+            results: Pool::new(MemoryLocation::HostRead, 1 << 16, Buffer::<u8>::PIECE * 2),
             scratch: Pool::new(MemoryLocation::Device, 1 << 12, options.kept_memory),
             varyings: Known::default(),
             raster_memory: options.raster_memory,
@@ -638,6 +650,7 @@ impl Device {
             Err(Error::OutOfMemory { .. }) => {
                 self.0.activity.release_finished();
                 self.0.staging.clear();
+                self.0.results.clear();
                 self.0.scratch.clear();
                 make()
             }
@@ -653,6 +666,11 @@ impl Device {
     /// Host memory of at least `size` bytes that no submitted work uses.
     pub(crate) fn staging(&self, size: u64) -> Result<Arc<dyn Allocation>> {
         self.0.staging.take(self, size)
+    }
+
+    /// The same, but fast for the host to read.
+    pub(crate) fn results(&self, size: u64) -> Result<Arc<dyn Allocation>> {
+        self.0.results.take(self, size)
     }
 }
 

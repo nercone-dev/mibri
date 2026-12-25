@@ -186,6 +186,63 @@ fn the_host_waits_for_all_queues() {
     });
 }
 
+/// The same for more than goes to a device or comes from it at a time.
+#[test]
+fn large_copies_are_whole() {
+    Devices::each(|device| {
+        const LENGTH: usize = (13 << 20) / size_of::<UInt3>() + 5;
+        let shared = device.buffer::<UInt3>(LENGTH + 3).unwrap().slice(3..);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0..6 {
+                    shared.write(&vec![UInt3::splat(round * 2 + 1); LENGTH]).unwrap();
+                }
+            });
+            for round in 0..6 {
+                shared.write(&vec![UInt3::splat(round * 2); LENGTH]).unwrap();
+                let found = shared.read().unwrap();
+                assert!(found.iter().all(|value| *value == found[0]), "a read saw two writes");
+            }
+        });
+        let numbers: Vec<UInt3> = (0..LENGTH as u32).map(|i| UInt3::new(i, i ^ 0x5555, !i)).collect();
+        shared.write(&numbers).unwrap();
+        assert!(shared.read().unwrap() == numbers);
+        // Only a part, and into memory that is there.
+        let mut part = vec![UInt3::splat(0); LENGTH / 2];
+        shared.slice(7..).read_into(&mut part).unwrap();
+        assert!(part[..] == numbers[7..7 + LENGTH / 2]);
+        assert!(shared.write(&vec![UInt3::splat(0); LENGTH + 1]).is_err());
+    });
+}
+
+#[kernel(workgroup = 4)]
+fn counted(counts: &mut [u32], numbers: &mut [u32], late: u32) {
+    let i = Global::id().x;
+    let mut x = i;
+    if i >= late {
+        for _ in 0..3000 {
+            x = x * 1664525u32 + 1013904223u32;
+        }
+    }
+    numbers[i] = x;
+    counts[i].atomic_add(1);
+}
+
+/// Also if the work is spread unevenly, or little.
+#[test]
+fn every_invocation_runs_once() {
+    Devices::each(|device| {
+        for (length, late) in [(1u32, 0u32), (5, 9), (64, 0), (1000, 990), (100_000, 99_000), (300_001, 400_000)] {
+            let counts = device.buffer_from(&vec![0u32; length as usize]).unwrap();
+            let numbers = device.buffer::<u32>(length as usize).unwrap();
+            for _ in 0..3 {
+                device.run(counted(&counts, &numbers, late), length).unwrap();
+            }
+            assert!(counts.read().unwrap().iter().all(|count| *count == 3), "{length}, {late}");
+        }
+    });
+}
+
 #[kernel]
 fn negative_zero(out: &mut [f32], x: f32) {
     out[0] = x.signum();

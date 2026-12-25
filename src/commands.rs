@@ -10,7 +10,7 @@ use crate::texels::Texels;
 use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureStorage};
 use mibri_macros::kernel;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Weak};
 use std::time::Duration;
 
 /// How many invocations of a kernel run.
@@ -57,7 +57,7 @@ impl From<[u32; 3]> for Dispatch {
 #[derive(Default)]
 pub(crate) struct Activity {
     queues: Mutex<Vec<Weak<Queue>>>,
-    /// Held shared by whoever submits, and alone by the host while it copies.
+    /// Held shared by whoever submits (see [`Turn`]), and alone by the host while it copies.
     memory: RwLock<()>,
 }
 
@@ -83,6 +83,9 @@ impl Activity {
 /// A queue and what its unfinished work uses.
 pub(crate) struct Queue {
     activity: Arc<Activity>,
+    /// Held while something is submitted, or several things that nothing may
+    /// come between.
+    turn: Mutex<()>,
     object: Arc<dyn QueueObject>,
     running: Mutex<VecDeque<(u64, Arc<Vec<Command>>)>>,
     /// The first failure of submitted work that `wait_all` has not reported.
@@ -92,7 +95,13 @@ pub(crate) struct Queue {
 impl Queue {
     pub fn new(object: Arc<dyn QueueObject>, activity: &Arc<Activity>) -> Arc<Self> {
         let activity = activity.clone();
-        let queue = Arc::new(Self { activity, object, running: Mutex::default(), failure: Mutex::default() });
+        let queue = Arc::new(Self {
+            activity,
+            turn: Mutex::default(),
+            object,
+            running: Mutex::default(),
+            failure: Mutex::default(),
+        });
         Lock::get(&queue.activity.queues).push(Arc::downgrade(&queue));
         queue
     }
@@ -102,8 +111,19 @@ impl Queue {
     }
 
     fn submit(&self, commands: Vec<Command>, waits: &[Fence]) -> Result<Fence> {
+        self.turn().submit(commands, waits)
+    }
+
+    /// Keeps everyone else from submitting until it is dropped.
+    pub fn turn(&self) -> Turn<'_> {
+        let alone = Lock::get(&self.turn);
+        let shared = self.activity.memory.read().unwrap_or_else(PoisonError::into_inner);
+        Turn { queue: self, _shared: shared, _alone: alone }
+    }
+
+    /// Submits; for whoever has the [`Turn`].
+    fn start(&self, commands: Vec<Command>, waits: &[Fence]) -> Result<Fence> {
         let commands = Arc::new(commands);
-        let _shared = self.activity.memory.read().unwrap_or_else(PoisonError::into_inner);
         let mut running = Lock::get(&self.running);
         // SAFETY: `Commands` only makes commands that were checked, and they
         // are kept until they are done.
@@ -154,6 +174,21 @@ impl Queue {
             Some(failure) => Err(failure),
             None => waited,
         }
+    }
+}
+
+/// The right to submit to a queue. What is submitted with one of them is done
+/// without anything in between.
+pub(crate) struct Turn<'a> {
+    queue: &'a Queue,
+    /// Also keeps the host from copying in between.
+    _shared: RwLockReadGuard<'a, ()>,
+    _alone: MutexGuard<'a, ()>,
+}
+
+impl Turn<'_> {
+    fn submit(&self, commands: Vec<Command>, waits: &[Fence]) -> Result<Fence> {
+        self.queue.start(commands, waits)
     }
 }
 
@@ -640,5 +675,11 @@ impl Commands {
         let mut last = Lock::get(device.last_upload());
         *last = Some(self.queue.submit(self.list, &self.waits)?);
         Ok(())
+    }
+
+    /// Submits to the queue that the turn is for, which has to be the list's.
+    pub(crate) fn submit_in(self, turn: &Turn<'_>) -> Result<Fence> {
+        debug_assert!(std::ptr::eq(&*self.queue, turn.queue), "a turn of another queue");
+        turn.submit(self.list, &self.waits)
     }
 }

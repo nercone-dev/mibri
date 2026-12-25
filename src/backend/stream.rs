@@ -67,7 +67,6 @@ stream_functions! {
     destroy_event: "cuEventDestroy_v2", "hipEventDestroy", (*mut c_void);
     record_event: "cuEventRecord", "hipEventRecord", (*mut c_void, *mut c_void);
     query_event: "cuEventQuery", "hipEventQuery", (*mut c_void);
-    wait_for_event: "cuEventSynchronize", "hipEventSynchronize", (*mut c_void);
     fill: "cuMemsetD32Async", "hipMemsetD32Async", (u64, c_uint, usize, *mut c_void);
     launch: "cuLaunchKernel", "hipModuleLaunchKernel", (*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
         c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void);
@@ -488,7 +487,7 @@ impl Backend for StreamBackend {
         // SAFETY: writes one pointer.
         self.device.check(unsafe { (functions.create_stream)(&mut stream, 0) })?;
         let state = Mutex::new(StreamState { last: 0, done: 0, running: VecDeque::new() });
-        Ok(Arc::new(StreamQueue { device: self.device.clone(), stream, state }))
+        Ok(Arc::new(StreamQueue { device: self.device.clone(), stream, state, groups: Mutex::default() }))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -524,9 +523,30 @@ impl Event {
         }
     }
 
-    fn wait(&self) -> Result<()> {
-        // SAFETY: the event was recorded.
-        self.device.check(unsafe { (self.device.functions()?.wait_for_event)(self.event) })
+    /// Waits until it is done, or gives [`Error::Timeout`] at the deadline.
+    ///
+    /// The drivers' own functions keep a processor busy all the time, HIP's
+    /// even for events that are made to block. This one does so only as long
+    /// as falling asleep would take much of the time that short work takes.
+    /// Then it sleeps for a part of the time that has passed, so that long work
+    /// is noticed late by that part at most.
+    fn wait(&self, deadline: Option<Instant>) -> Result<()> {
+        const AWAKE: Duration = Duration::from_micros(500);
+        const LONGEST: Duration = Duration::from_millis(1);
+        let start = Instant::now();
+        while !self.is_done()? {
+            let now = Instant::now();
+            if deadline.is_some_and(|deadline| now >= deadline) {
+                return Err(Error::Timeout);
+            }
+            let passed = now - start;
+            if passed < AWAKE {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep((passed / 16).min(LONGEST));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -536,6 +556,30 @@ impl Drop for Event {
             // SAFETY: nothing else has the event; the driver keeps what is
             // still in a stream.
             unsafe { (functions.destroy_event)(self.event) };
+        }
+    }
+}
+
+/// Memory of the host that the driver copies to directly.
+struct HostMemory {
+    device: Arc<StreamDevice>,
+    pointer: *mut c_void,
+}
+
+impl HostMemory {
+    fn new(device: &Arc<StreamDevice>, size: usize) -> Result<Self> {
+        let mut pointer = null_mut();
+        // SAFETY: writes one pointer.
+        device.check(unsafe { (device.functions()?.allocate_host)(&mut pointer, size, 0) })?;
+        Ok(Self { device: device.clone(), pointer })
+    }
+}
+
+impl Drop for HostMemory {
+    fn drop(&mut self) {
+        if let Ok(functions) = self.device.functions() {
+            // SAFETY: the owner has waited for the copies to it.
+            unsafe { (functions.free_host)(self.pointer) };
         }
     }
 }
@@ -551,6 +595,8 @@ struct StreamQueue {
     device: Arc<StreamDevice>,
     stream: *mut c_void,
     state: Mutex<StreamState>,
+    /// Where the sizes of indirect dispatches are read, once there is one.
+    groups: Mutex<Option<HostMemory>>,
 }
 
 // SAFETY: streams can be used from any thread.
@@ -584,18 +630,19 @@ impl StreamQueue {
     /// The numbers of an indirect dispatch, once everything before is done:
     /// these drivers take them from the host only.
     fn read_groups(&self, memory: &Arc<dyn Allocation>, offset: u64) -> Result<[u32; 3]> {
-        let functions = self.device.functions()?;
-        let mut host = null_mut();
-        // SAFETY: writes one pointer.
-        self.device.check(unsafe { (functions.allocate_host)(&mut host, 12, 0) })?;
-        // SAFETY: the memory has room for the three numbers, the frontend
-        // checked that they exist, and they are read when the copy is done.
-        let groups = unsafe { self.device.copy(host as u64, memory.address() + offset, 12, self.stream) }
-            .and_then(|()| self.mark()?.wait())
-            .map(|()| unsafe { std::ptr::read(host.cast::<[u32; 3]>()) });
-        // SAFETY: nothing uses the memory any more.
-        unsafe { (functions.free_host)(host) };
-        groups
+        let mut groups = Lock::get(&self.groups);
+        let host = match &mut *groups {
+            Some(host) => host,
+            none => none.insert(HostMemory::new(&self.device, 12)?),
+        };
+        // SAFETY: the memory has room for the three numbers, and the frontend
+        // checked that they exist. One thread submits at a time, and when this
+        // returns the copy is done, or the driver has given up.
+        unsafe {
+            self.device.copy(host.pointer as u64, memory.address() + offset, 12, self.stream)?;
+            self.mark()?.wait(None)?;
+            Ok(std::ptr::read(host.pointer.cast()))
+        }
     }
 
     fn run(&self, command: &Command) -> Result<()> {
@@ -702,19 +749,7 @@ impl QueueObject for StreamQueue {
 
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
         let Some(event) = self.event(submission) else { return Ok(()) };
-        match timeout.and_then(|timeout| Instant::now().checked_add(timeout)) {
-            None => event.wait()?,
-            Some(deadline) => {
-                let mut pause = Duration::from_micros(20);
-                while !event.is_done()? {
-                    if Instant::now() >= deadline {
-                        return Err(Error::Timeout);
-                    }
-                    std::thread::sleep(pause);
-                    pause = (pause * 2).min(Duration::from_millis(1));
-                }
-            }
-        }
+        event.wait(timeout.and_then(|timeout| Instant::now().checked_add(timeout)))?;
         self.finish(submission);
         Ok(())
     }

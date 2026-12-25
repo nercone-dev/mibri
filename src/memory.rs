@@ -22,7 +22,7 @@ impl MemoryStatus {
 }
 
 /// The system's own ways to tell.
-struct System;
+pub(crate) struct System;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl System {
@@ -85,8 +85,8 @@ impl System {
 
 #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 impl System {
-    /// A number of the kernel's, of four or eight bytes.
-    fn number(name: &std::ffi::CStr) -> Option<u64> {
+    /// Puts something the kernel knows into `out`, and gives its size.
+    fn ask(name: &std::ffi::CStr, out: &mut [u8]) -> Option<usize> {
         use std::ffi::{c_char, c_int, c_void};
         unsafe extern "C" {
             fn sysctlbyname(
@@ -97,16 +97,30 @@ impl System {
                 new_size: usize,
             ) -> c_int;
         }
-        let (mut bytes, mut size) = ([0u8; 8], 8usize);
-        let null = std::ptr::null();
+        let mut size = out.len();
         // SAFETY: the declaration follows `sys/sysctl.h`, and no more is
         // written than the size says.
-        let code = unsafe { sysctlbyname(name.as_ptr(), bytes.as_mut_ptr().cast(), &mut size, null, 0) };
-        match (code, size) {
-            (0, 4) => Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64),
-            (0, 8) => Some(u64::from_ne_bytes(bytes)),
+        let code = unsafe { sysctlbyname(name.as_ptr(), out.as_mut_ptr().cast(), &mut size, std::ptr::null(), 0) };
+        (code == 0 && size <= out.len()).then_some(size)
+    }
+
+    /// A number of the kernel's, of four or eight bytes.
+    fn number(name: &std::ffi::CStr) -> Option<u64> {
+        let mut bytes = [0u8; 8];
+        match Self::ask(name, &mut bytes)? {
+            4 => Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64),
+            8 => Some(u64::from_ne_bytes(bytes)),
             _ => None,
         }
+    }
+
+    /// A text of the kernel's, of less than 256 bytes.
+    #[cfg(all(feature = "cpu", target_vendor = "apple"))]
+    pub fn text(name: &std::ffi::CStr) -> Option<String> {
+        let mut bytes = [0u8; 256];
+        let size = Self::ask(name, &mut bytes)?;
+        let text = std::ffi::CStr::from_bytes_until_nul(&bytes[..size]).ok()?;
+        Some(text.to_string_lossy().into_owned())
     }
 }
 

@@ -1129,15 +1129,20 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
     }
 
+    /// The address that the index counts from, given its parts in one lane.
+    fn displaced(&mut self, address: &Address, root: Value, base: Option<Value>) -> Value {
+        let mut start = root;
+        if let Some(base) = base {
+            let bytes = self.b.ins().imul_imm_s(base, address.stride as i64);
+            start = self.b.ins().iadd(start, bytes);
+        }
+        if address.offset == 0 { start } else { self.b.ins().iadd_imm_s(start, address.offset as i64) }
+    }
+
     /// The address of an element, given its parts in one lane.
     fn element(&mut self, address: &Address, root: Value, base: Option<Value>, index: Value) -> Value {
-        let mut index = self.b.ins().uextend(types::I64, index);
-        if let Some(base) = base {
-            index = self.b.ins().iadd(base, index);
-        }
-        let bytes = self.b.ins().imul_imm_s(index, address.stride as i64);
-        let element = self.b.ins().iadd(root, bytes);
-        if address.offset == 0 { element } else { self.b.ins().iadd_imm_s(element, address.offset as i64) }
+        let start = self.displaced(address, root, base);
+        self.array_element(start, index, address.stride)
     }
 
     fn root(&mut self, address: &Address) -> Data {
@@ -1185,14 +1190,23 @@ impl<'a, 'b> Emitter<'a, 'b> {
     /// The address for each lane, or `instead` for lanes that are not active
     /// or outside.
     fn lane_addresses(&mut self, address: &Address, instead: Value) -> Vec<Value> {
-        let root = match address.root {
-            Root::Pointer(pointer) => self.varying(pointer),
-            Root::Parameter(_) => match self.root(address) {
-                Data::Uniform(value) => self.splat(Scalar::U64, value),
-                _ => unreachable!("a parameter is the same in all lanes"),
-            },
+        // What is the same in all lanes is computed once.
+        let start = match (self.root(address), address.base.map(|base| self.data(base))) {
+            (Data::Uniform(root), None) => Ok(self.displaced(address, root, None)),
+            (Data::Uniform(root), Some(Data::Uniform(base))) => Ok(self.displaced(address, root, Some(base))),
+            _ => Err(match address.root {
+                Root::Pointer(pointer) => self.varying(pointer),
+                Root::Parameter(_) => match self.root(address) {
+                    Data::Uniform(value) => self.splat(Scalar::U64, value),
+                    _ => unreachable!("a parameter is the same in all lanes"),
+                },
+            }),
         };
-        let base = address.base.map(|base| self.varying(base));
+        let base = match (&start, address.base) {
+            (Err(_), Some(base)) => Some(self.varying(base)),
+            _ => None,
+        };
+        let same = self.uniform(address.index);
         let index = self.varying(address.index);
         let mut mask = match &self.active {
             Some(_) => Some(self.active_mask()),
@@ -1208,10 +1222,19 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         (0..self.lanes)
             .map(|lane| {
-                let root = self.lane(Scalar::U64, &root, lane);
-                let base = base.as_ref().map(|base| self.lane(Scalar::U64, base, lane));
-                let index = self.lane(Scalar::U32, &index, lane);
-                let element = self.element(address, root, base, index);
+                let start = match &start {
+                    Ok(start) => *start,
+                    Err(root) => {
+                        let root = self.lane(Scalar::U64, root, lane);
+                        let base = base.as_ref().map(|base| self.lane(Scalar::U64, base, lane));
+                        self.displaced(address, root, base)
+                    }
+                };
+                let index = match same {
+                    Some(index) => index,
+                    None => self.lane(Scalar::U32, &index, lane),
+                };
+                let element = self.array_element(start, index, address.stride);
                 self.choose(mask.as_deref(), lane, element, instead)
             })
             .collect()

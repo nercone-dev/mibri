@@ -25,7 +25,7 @@ impl Numbers {
     }
 }
 
-const LENGTHS: [usize; 7] = [1, 3, 256, 1024, 1025, 40_000, 1_100_000];
+const LENGTHS: [usize; 10] = [1, 3, 31, 256, 1024, 1025, 32_768, 32_769, 40_000, 1_100_000];
 
 const OPERATIONS: [Operation; 4] = [Operation::Sum, Operation::Product, Operation::Min, Operation::Max];
 
@@ -103,6 +103,29 @@ fn scans() {
                 assert!(in_place.read().unwrap() == exclusive, "exclusive {operation:?} of {length}");
             }
         }
+    });
+}
+
+/// Small numbers count, too, after a large one.
+#[test]
+fn sums_of_floats_are_precise() {
+    Devices::each(|device| {
+        const LARGE: f32 = 16_777_216.0;
+        let numbers: Vec<f32> = (0..200_000).map(|i| if i == 0 { LARGE } else { 1.0 }).collect();
+        let input = device.buffer_from(&numbers).unwrap();
+        let output = device.buffer::<f32>(numbers.len()).unwrap();
+        let mut commands = device.commands();
+        Scan::inclusive(Operation::Sum).record(&mut commands, &input, &output).unwrap();
+        commands.submit().unwrap();
+        for (i, found) in output.read().unwrap().into_iter().enumerate() {
+            let expected = LARGE as f64 + i as f64;
+            assert!((found as f64 - expected).abs() <= expected * 1e-5, "{i}: {found}, not {expected}");
+        }
+        let mut commands = device.commands();
+        Reduce::new(Operation::Sum).record(&mut commands, &input, &output).unwrap();
+        commands.submit().unwrap();
+        let (found, expected) = (output.read().unwrap()[0], LARGE as f64 + 199_999.0);
+        assert!((found as f64 - expected).abs() <= expected * 1e-5, "{found}, not {expected}");
     });
 }
 
@@ -209,6 +232,8 @@ fn matrix_products() {
             [100, 300, 90],
             [1, 200, 129],
             [130, 70, 1],
+            [5, 257, 17],
+            [1030, 20, 34],
         ] {
             let shape = MatMul::new(rows, inner, columns);
             let strided = shape.strides(inner + 3, columns + 1, columns + 5).accumulate();

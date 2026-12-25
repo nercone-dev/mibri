@@ -8,10 +8,13 @@ use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, Qu
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target, TextureModel};
 use crate::memory::MemoryStatus;
-use rayon::{ThreadPool, ThreadPoolBuilder};
+#[cfg(target_vendor = "apple")]
+use crate::memory::System;
+use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 use std::alloc::Layout;
 use std::any::Any;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,25 +25,36 @@ use std::time::{Duration, Instant};
 /// Zeroed memory of the host, aligned for vectors and caches.
 struct AlignedMemory {
     pointer: NonNull<u8>,
+    size: usize,
+    /// What the allocator gave, which `pointer` is inside of.
+    start: NonNull<u8>,
     layout: Layout,
 }
 
 impl AlignedMemory {
     const ALIGN: usize = 128;
+    /// What every allocator aligns to by itself. Asked for more, Rust's writes
+    /// the zeros itself, so that all of the memory is taken from the system at
+    /// once; otherwise a page is taken when it is first used.
+    const NATURAL: usize = 8;
 
     fn new(size: usize) -> Result<Self> {
         let failed = Error::OutOfMemory { bytes: size as u64 };
-        let Ok(layout) = Layout::from_size_align(size.max(1), Self::ALIGN) else { return Err(failed) };
+        let layout = size.checked_add(Self::ALIGN).map(|bytes| Layout::from_size_align(bytes, Self::NATURAL));
+        let Some(Ok(layout)) = layout else { return Err(failed) };
         // SAFETY: the layout has a size.
-        let pointer = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or(failed)?;
-        Ok(Self { pointer, layout })
+        let start = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or(failed)?;
+        let before = start.addr().get().next_multiple_of(Self::ALIGN) - start.addr().get();
+        // SAFETY: less than `ALIGN` bytes on, `size` bytes are left.
+        let pointer = unsafe { start.add(before) };
+        Ok(Self { pointer, size, start, layout })
     }
 }
 
 impl Drop for AlignedMemory {
     fn drop(&mut self) {
         // SAFETY: allocated with this layout, and nothing else frees it.
-        unsafe { std::alloc::dealloc(self.pointer.as_ptr(), self.layout) };
+        unsafe { std::alloc::dealloc(self.start.as_ptr(), self.layout) };
     }
 }
 
@@ -94,11 +108,7 @@ pub struct CPUBackend {
 impl CPUBackend {
     fn name() -> String {
         #[cfg(target_vendor = "apple")]
-        let name = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "machdep.cpu.brand_string"])
-            .output()
-            .ok()
-            .and_then(|output| String::from_utf8(output.stdout).ok());
+        let name = System::text(c"machdep.cpu.brand_string");
         #[cfg(target_os = "linux")]
         let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|text| {
             let line = text.lines().find(|line| line.starts_with("model name"))?;
@@ -425,45 +435,10 @@ impl Worker {
         // SAFETY: the block is new and as large.
         unsafe { std::ptr::copy_nonoverlapping(arguments.as_ptr(), block.pointer.as_ptr(), arguments.len()) };
         let block = Span { from: block.pointer.as_ptr(), to: block.pointer.as_ptr() };
-        let threads = pool.current_num_threads() as u64;
-        let next = AtomicU64::new(0);
-        let failure = Mutex::new(None);
-        let part = (total / (threads * 8)).max(1);
-        let work = || {
-            let result = Self::with_scratch(program, |shared, context| {
-                loop {
-                    let start = next.fetch_add(part, Ordering::Relaxed);
-                    if start >= total {
-                        break;
-                    }
-                    for index in start..(start + part).min(total) {
-                        let (row, x) = (index / count[0] as u64, index % count[0] as u64);
-                        let (z, y) = (row / count[1] as u64, row % count[1] as u64);
-                        let group = [x as u32, y as u32, z as u32];
-                        let frame = Frame { arguments: block.from(0), shared, context, group, count, subgroup: 0 };
-                        // SAFETY: the frontend made the arguments for this
-                        // kernel and keeps its buffers alive; the memory has
-                        // the sizes the program asks for.
-                        if !unsafe { program.run(frame) } {
-                            next.store(total, Ordering::Relaxed);
-                            let message = "not all invocations of a workgroup came to the same barrier";
-                            Lock::get(&failure).get_or_insert(Self::failed(message));
-                            return;
-                        }
-                    }
-                }
-            });
-            if let Err(error) = result {
-                *Lock::get(&failure) = Some(error);
-            }
-        };
-        let threads = threads.min(total);
-        if threads == 1 {
-            work();
-        } else {
-            pool.scope(|scope| (0..threads).for_each(|_| scope.spawn(|_| work())));
-        }
-        match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        let work = Work { program, arguments: block, count, total, next: AtomicU64::new(0), failure: Mutex::new(None) };
+        let helpers = (pool.current_num_threads() as u64).min(total) - 1;
+        pool.in_place_scope(|scope| work.lead(scope, helpers));
+        match work.failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -476,7 +451,7 @@ impl Worker {
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             let memory = match scratch.take() {
-                Some(memory) if memory.layout.size() >= size => memory,
+                Some(memory) if memory.size >= size => memory,
                 _ => AlignedMemory::new(size)?,
             };
             let start = memory.pointer.as_ptr();
@@ -485,5 +460,106 @@ impl Worker {
             *scratch = Some(memory);
             Ok(())
         })
+    }
+}
+
+/// The workgroups of a dispatch, which threads take in parts.
+struct Work<'a> {
+    program: &'a NativeProgram,
+    arguments: Span,
+    count: [u32; 3],
+    total: u64,
+    /// The first workgroup that nobody took.
+    next: AtomicU64,
+    failure: Mutex<Option<Error>>,
+}
+
+impl Work<'_> {
+    /// What another thread has to save to be worth waking. That takes some
+    /// microseconds by itself, and afterwards the thread looks for more work
+    /// for a while before it sleeps again.
+    const WORTH: Duration = Duration::from_micros(10);
+
+    /// Some of the workgroups that are left; more in the beginning, so that
+    /// all of `threads` are done at about the same time in the end.
+    fn share(&self, threads: u64) -> u64 {
+        let left = self.total.saturating_sub(self.next.load(Ordering::Relaxed));
+        (left / (threads * 4)).max(1)
+    }
+
+    fn take(&self, part: u64) -> Option<Range<u64>> {
+        let start = self.next.fetch_add(part, Ordering::Relaxed);
+        (start < self.total).then(|| start..self.total.min(start.saturating_add(part)))
+    }
+
+    /// Runs some workgroups. `false` if one of them failed.
+    fn run(&self, groups: Range<u64>, shared: *mut u8, context: *mut u8) -> bool {
+        let [width, height, _] = self.count.map(u64::from);
+        for index in groups {
+            let (row, x) = (index / width, index % width);
+            let group = [x as u32, (row % height) as u32, (row / height) as u32];
+            let arguments = self.arguments.from(0);
+            let frame = Frame { arguments, shared, context, group, count: self.count, subgroup: 0 };
+            // SAFETY: the frontend made the arguments for this kernel and
+            // keeps its buffers alive; the memory has the sizes the program
+            // asks for.
+            if !unsafe { self.program.run(frame) } {
+                self.next.store(self.total, Ordering::Relaxed);
+                let message = "not all invocations of a workgroup came to the same barrier";
+                Lock::get(&self.failure).get_or_insert(Worker::failed(message));
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Calls `f` with memory for a workgroup.
+    fn with_scratch(&self, f: impl FnOnce(*mut u8, *mut u8)) {
+        if let Err(error) = Worker::with_scratch(self.program, f) {
+            *Lock::get(&self.failure) = Some(error);
+        }
+    }
+
+    /// Does the work, and calls up to `most` other threads as soon as it turns
+    /// out to be enough for them: how long a kernel takes shows only then.
+    fn lead<'scope>(&'scope self, scope: &Scope<'scope>, most: u64) {
+        self.with_scratch(|shared, context| {
+            let (mut part, mut helpers) = (1, 0);
+            let mut start = Instant::now();
+            while let Some(groups) = self.take(part) {
+                let size = groups.end - groups.start;
+                if !self.run(groups, shared, context) {
+                    return;
+                }
+                if helpers == most {
+                    part = self.share(most + 1);
+                    continue;
+                }
+                let now = Instant::now();
+                let time = now - std::mem::replace(&mut start, now);
+                let left = self.total.saturating_sub(self.next.load(Ordering::Relaxed));
+                let alone = time.as_nanos() * left as u128 / size as u128;
+                let wanted = u64::try_from(alone / Self::WORTH.as_nanos()).unwrap_or(u64::MAX).min(left).min(most);
+                while helpers < wanted {
+                    helpers += 1;
+                    scope.spawn(move |_| self.help(most + 1));
+                }
+                // The clock takes time, too, so it is not asked too often. But the
+                // next workgroups may take much longer than those so far, so a
+                // part is never more than with all threads.
+                part = if time * 4 < Self::WORTH { part * 2 } else { part }.min(self.share(most + 1));
+            }
+        });
+    }
+
+    /// Does a part of the work after the other until nothing is left.
+    fn help(&self, threads: u64) {
+        self.with_scratch(|shared, context| {
+            while let Some(groups) = self.take(self.share(threads)) {
+                if !self.run(groups, shared, context) {
+                    return;
+                }
+            }
+        });
     }
 }

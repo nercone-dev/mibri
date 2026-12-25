@@ -7,7 +7,8 @@ use crate::device::{Device, DeviceKind};
 use crate::error::{Error, Result};
 use crate::ir::{BinaryOp, CompareOp, Scalar, Stage, TileShape};
 use crate::kernel::{
-    Element, Expr, Float, Flow, Group, KernelType, Language, Local, Number, Shader, Subgroup, Tile, Variable, View,
+    Element, Expr, Float, Flow, Global, Group, KernelType, Language, Local, Number, Shader, Subgroup, Tile, Variable,
+    View,
 };
 use crate::program::Invocation;
 use mibri_macros::kernel;
@@ -123,6 +124,21 @@ impl Length {
     }
 }
 
+/// Blocks for processors. One thread is good at a long piece of memory, and at
+/// taking one step after the other: there, a workgroup is a single subgroup, or
+/// a single invocation, which goes through many elements.
+struct Long;
+
+impl Long {
+    /// Elements of a block: enough to be worth starting, few enough to stay in
+    /// a cache and to be shared evenly between threads.
+    const BLOCK: u32 = 1 << 15;
+
+    fn suits(device: &Device) -> bool {
+        device.info().kind == DeviceKind::CPU
+    }
+}
+
 /// Puts all elements of a buffer together into one.
 ///
 /// ```no_run
@@ -158,7 +174,7 @@ impl Reduce {
         let mut input = input.clone();
         commands.together(|commands| {
             loop {
-                let blocks = Length::of(&input)?.div_ceil(Self::WORKGROUP * Self::ITEMS);
+                let blocks = Length::of(&input)?.div_ceil(Self::reach(&device, Self::ITEMS));
                 let last = blocks == 1;
                 let results = if last { output.slice(..1) } else { Length::scratch(&device, blocks)? };
                 Self::blocks(commands, self.operation, Self::ITEMS, &input, &results)?;
@@ -170,7 +186,12 @@ impl Reduce {
         })
     }
 
-    /// Writes one element for each `items * WORKGROUP` elements.
+    /// Elements that a block has, if an invocation takes `items`.
+    fn reach(device: &Device, items: u32) -> u32 {
+        if Long::suits(device) { Long::BLOCK } else { Self::WORKGROUP * items }
+    }
+
+    /// Writes one element for each block, see [`reach`](Self::reach).
     fn blocks<T: Number>(
         commands: &mut Commands,
         operation: Operation,
@@ -178,9 +199,55 @@ impl Reduce {
         input: &Buffer<T>,
         output: &Buffer<T>,
     ) -> Result<()> {
-        let groups = Length::of(input)?.div_ceil(Self::WORKGROUP * items);
-        commands.dispatch(Self::block(operation, items, input, output), Dispatch::Groups([groups, 1, 1]))?;
+        let device = commands.device();
+        let groups = Length::of(input)?.div_ceil(Self::reach(device, items));
+        let kernel = if Long::suits(device) {
+            Self::long_block(device.info().subgroup_size, operation, input, output)
+        } else {
+            Self::block(operation, items, input, output)
+        };
+        commands.dispatch(kernel, Dispatch::Groups([groups, 1, 1]))?;
         Ok(())
+    }
+
+    #[kernel(workgroup = lanes)]
+    fn long_block<T: Number>(#[constant] lanes: u32, #[constant] operation: Operation, input: &[T], output: &mut [T]) {
+        let first = Group::id().x * Long::BLOCK;
+        let end = input.len().min(first + Long::BLOCK);
+        let nothing = operation.identity::<T>().constant();
+        // Several sums at a time, because each has to wait for itself.
+        let sums = [0u32, 1, 2, 3].map(|_| Flow::variable(nothing));
+        let totals = [0u32, 1, 2, 3].map(|_| Flow::variable(nothing));
+        let row = lanes * 4;
+        let whole = (end - first) / row;
+        for step in 0..whole {
+            #[unroll]
+            for (i, sum) in (0u32..).zip(sums) {
+                let next = input[first + step * row + i * lanes + Subgroup::lane()];
+                sum.set(operation.combine(sum.get(), next));
+            }
+            // As few after each other as an invocation of `block` takes: a
+            // small float is lost in a large sum.
+            if step % Reduce::ITEMS == Reduce::ITEMS - 1 {
+                #[unroll]
+                for (sum, total) in sums.into_iter().zip(totals) {
+                    total.set(operation.combine(total.get(), sum.get()));
+                    sum.set(nothing);
+                }
+            }
+        }
+        let mut rest = nothing;
+        for at in (first + whole * row)..end {
+            // The same in all lanes, and counted in one.
+            let next = input[at];
+            rest = operation.combine(rest, (Subgroup::lane() == 0).select::<T>(next, nothing));
+        }
+        let mut all = rest;
+        #[unroll]
+        for (sum, total) in sums.into_iter().zip(totals) {
+            all = operation.combine(all, operation.combine(total.get(), sum.get()));
+        }
+        output[Group::id().x] = operation.reduce_subgroup(all);
     }
 
     #[kernel(workgroup = Reduce::WORKGROUP)]
@@ -229,6 +296,8 @@ pub struct Scan {
 impl Scan {
     /// Elements each invocation takes.
     const ITEMS: u32 = 4;
+    /// Elements a processor adds up before it adds them to the others.
+    const RUN: u32 = 64;
 
     pub const fn inclusive(operation: Operation) -> Self {
         Self { operation, inclusive: true }
@@ -248,7 +317,7 @@ impl Scan {
         if input.overlaps(output) && input.pointer().address() != output.pointer().address() {
             return Err(Error::Invalid("a scan cannot be written over another part of its input".to_owned()));
         }
-        let blocks = length.div_ceil(Reduce::WORKGROUP * Self::ITEMS);
+        let blocks = length.div_ceil(Reduce::reach(commands.device(), Self::ITEMS));
         let single = blocks == 1;
         commands.together(|commands| {
             let before = if single {
@@ -260,7 +329,11 @@ impl Scan {
                 Self::exclusive(self.operation).record(commands, &before, &before)?;
                 before
             };
-            let kernel = Self::block(self.operation, self.inclusive, single, input, &before, output);
+            let kernel = if Long::suits(input.device()) {
+                Self::long_block(self.operation, self.inclusive, single, input, &before, output)
+            } else {
+                Self::block(self.operation, self.inclusive, single, input, &before, output)
+            };
             commands.dispatch(kernel, Dispatch::Groups([blocks, 1, 1]))?;
             Ok(())
         })
@@ -299,6 +372,35 @@ impl Scan {
                 output[at] = if inclusive { next } else { running };
             }
             running = next;
+        }
+    }
+
+    #[kernel(workgroup = 1)]
+    fn long_block<T: Number>(
+        #[constant] operation: Operation,
+        #[constant] inclusive: bool,
+        #[constant] single: bool,
+        input: &[T],
+        before: &[T],
+        output: &mut [T],
+    ) {
+        let first = Group::id().x * Long::BLOCK;
+        let end = input.len().min(first + Long::BLOCK);
+        let nothing = operation.identity::<T>().constant();
+        let start = if single { nothing } else { before[Group::id().x] };
+        // Sums of short runs and of the runs before them, because a small float
+        // is lost in a large sum: one by one, many of them would be.
+        let mut done = nothing;
+        for run in 0..(end - first).div_ceil(Scan::RUN) {
+            let from = first + run * Scan::RUN;
+            let base = operation.combine(start, done);
+            let mut running = nothing;
+            for at in from..end.min(from + Scan::RUN) {
+                let next = operation.combine(running, input[at]);
+                output[at] = operation.combine(base, if inclusive { next } else { running });
+                running = next;
+            }
+            done = operation.combine(done, running);
         }
     }
 }
@@ -419,9 +521,12 @@ impl Sort {
     ) -> Result<()> {
         let length = Length::of(keys)?;
         let device = commands.device().clone();
-        let blocks = length.div_ceil(Self::BLOCK);
+        let is_long = Long::suits(&device);
+        // An even number of passes has to come out.
+        let bits = if is_long && K::BITS > 8 { 8 } else { 4 };
+        let blocks = length.div_ceil(if is_long { Long::BLOCK } else { Self::BLOCK });
         let groups = Dispatch::Groups([blocks, 1, 1]);
-        let counts = Length::scratch::<u32>(&device, blocks * Self::DIGITS)?;
+        let counts = Length::scratch::<u32>(&device, blocks << bits)?;
         let mut keys = [keys.clone(), Length::scratch::<K>(&device, length)?];
         let has_values = values.is_some();
         let mut values = match values {
@@ -433,12 +538,22 @@ impl Sort {
         };
         // There is an even number of passes, so the last one ends where the
         // keys came from.
-        for shift in (0..K::BITS).step_by(4) {
-            commands.dispatch(Self::count(shift, self.descending, &keys[0], &counts), groups.clone())?;
+        for shift in (0..K::BITS).step_by(bits as usize) {
+            let count = if is_long {
+                Self::long_count(shift, bits, self.descending, &keys[0], &counts)
+            } else {
+                Self::count(shift, self.descending, &keys[0], &counts)
+            };
+            commands.dispatch(count, groups.clone())?;
             Scan::exclusive(Operation::Sum).record(commands, &counts, &counts)?;
             let [from, to] = &keys;
             let [values_from, values_to] = &values;
-            let scatter = Self::scatter(shift, self.descending, has_values, from, &counts, values_from, to, values_to);
+            let (descending, starts) = (self.descending, &counts);
+            let scatter = if is_long {
+                Self::long_scatter(shift, bits, descending, has_values, from, starts, values_from, to, values_to)
+            } else {
+                Self::scatter(shift, descending, has_values, from, starts, values_from, to, values_to)
+            };
             commands.dispatch(scatter, groups.clone())?;
             keys.swap(0, 1);
             values.swap(0, 1);
@@ -532,6 +647,64 @@ impl Sort {
             }
         }
     }
+
+    /// A digit of four bits, or of eight.
+    fn long_digit<K: SortKey>(key: Expr<K>, shift: u32, bits: u32, descending: bool) -> Expr<u32> {
+        let low = Self::digit(key, shift, descending);
+        if bits == 4 { low } else { low | Self::digit(key, shift + 4, descending) << 4 }
+    }
+
+    #[kernel(workgroup = 1)]
+    fn long_count<K: SortKey>(
+        #[constant] shift: u32,
+        #[constant] bits: u32,
+        #[constant] descending: bool,
+        keys: &[K],
+        counts: &mut [u32],
+    ) {
+        let digits = 1u32 << bits;
+        let totals = Group::shared::<u32>(digits);
+        for digit in 0..digits {
+            totals[digit] = 0;
+        }
+        let first = Group::id().x * Long::BLOCK;
+        for at in first..keys.len().min(first + Long::BLOCK) {
+            totals[Sort::long_digit(keys[at], shift, bits, descending)] += 1;
+        }
+        for digit in 0..digits {
+            counts[digit * Group::count().x + Group::id().x] = totals[digit];
+        }
+    }
+
+    #[kernel(workgroup = 1)]
+    fn long_scatter<K: SortKey, V: Element>(
+        #[constant] shift: u32,
+        #[constant] bits: u32,
+        #[constant] descending: bool,
+        #[constant] has_values: bool,
+        keys: &[K],
+        starts: &[u32],
+        values: &[V],
+        keys_out: &mut [K],
+        values_out: &mut [V],
+    ) {
+        let digits = 1u32 << bits;
+        let places = Group::shared::<u32>(digits);
+        for digit in 0..digits {
+            places[digit] = starts[digit * Group::count().x + Group::id().x];
+        }
+        let first = Group::id().x * Long::BLOCK;
+        for at in first..keys.len().min(first + Long::BLOCK) {
+            let key = keys[at];
+            let digit = Sort::long_digit(key, shift, bits, descending);
+            let to = places[digit];
+            places[digit] = to + 1;
+            keys_out[to] = key;
+            if has_values {
+                values_out[to] = values[at];
+            }
+        }
+    }
 }
 
 /// What the kernels of [`MatMul`] have to know: sizes, strides, and the part
@@ -576,6 +749,8 @@ impl MatMul {
     const TILES: u32 = 2;
     /// Rows of `b` that are read at a time on processors with caches.
     const CACHED: u32 = 256;
+    /// Rows of `a` that are widened at a time, see [`widened`](Self::widened).
+    const WIDENED: u32 = 512;
 
     /// Matrices without gaps between their rows.
     pub const fn new(rows: u32, inner: u32, columns: u32) -> Self {
@@ -689,6 +864,10 @@ impl MatMul {
         let keeps = O::SCALAR.size() >= S::SCALAR.size();
         let step = if info.kind == DeviceKind::CPU && keeps { Self::CACHED } else { part.to };
         let lanes = info.subgroup_size;
+        let is_reused = part.rows > Self::ROWS && part.columns > lanes * Self::COLUMNS;
+        if info.kind == DeviceKind::CPU && T::SCALAR.size() < S::SCALAR.size() && is_reused {
+            return self.widened::<T, O, S>(commands, part, a, b, c);
+        }
         let groups = [part.columns.div_ceil(lanes * Self::COLUMNS), part.rows.div_ceil(Self::ROWS), 1];
         for from in (0..part.to).step_by(step as usize) {
             let part = Part { from, to: part.to.min(from.saturating_add(step)), ..part };
@@ -702,6 +881,78 @@ impl MatMul {
             commands.dispatch(kernel, Dispatch::Groups(groups))?;
         }
         Ok(())
+    }
+
+    /// The product on processors, which compute with `S` only and take several
+    /// steps to make one from a `T`. The general kernel would do that each time
+    /// it uses an element. Here it is done before, for as much at a time as
+    /// stays in the caches.
+    fn widened<T: Float, O: Float, S: Float>(
+        &self,
+        commands: &mut Commands,
+        part: Part,
+        a: &Buffer<T>,
+        b: &Buffer<T>,
+        c: &Buffer<O>,
+    ) -> Result<()> {
+        let device = commands.device().clone();
+        let keeps = O::SCALAR.size() >= S::SCALAR.size();
+        let (rows, inner) = (part.rows.min(Self::WIDENED), part.to.min(Self::CACHED));
+        let left = Length::scratch::<S>(&device, rows * inner)?;
+        let right = Length::scratch::<S>(&device, inner * part.columns)?;
+        let sums = if keeps { None } else { Some(Length::scratch::<S>(&device, rows * part.columns)?) };
+        for row in (0..part.rows).step_by(Self::WIDENED as usize) {
+            let rows = Self::WIDENED.min(part.rows - row);
+            let first = (part.row + row) as usize * part.c_stride as usize + part.column as usize;
+            let c = c.slice(first..);
+            for from in (0..part.to).step_by(Self::CACHED as usize) {
+                let inner = Self::CACHED.min(part.to - from);
+                let start = (part.row + row) as usize * part.a_stride as usize + from as usize;
+                let size = [inner, rows];
+                commands.dispatch(Self::widen(&a.slice(start..), part.a_stride, inner, &left), size)?;
+                let start = from as usize * part.b_stride as usize + part.column as usize;
+                let size = [part.columns, inner];
+                commands.dispatch(Self::widen(&b.slice(start..), part.b_stride, part.columns, &right), size)?;
+                let part = Part {
+                    a_stride: inner,
+                    b_stride: part.columns,
+                    c_stride: if keeps { part.c_stride } else { part.columns },
+                    row: 0,
+                    column: 0,
+                    rows,
+                    columns: part.columns,
+                    from: 0,
+                    to: inner,
+                };
+                let accumulate = (keeps && self.accumulate) || from > 0;
+                let product = Self { accumulate, ..*self };
+                match &sums {
+                    None => product.general::<S, O, S>(commands, part, &left, &right, &c)?,
+                    Some(sums) => product.general::<S, S, S>(commands, part, &left, &right, sums)?,
+                }
+            }
+            if let Some(sums) = &sums {
+                commands.dispatch(Self::narrow(self.accumulate, sums, &c, part.c_stride), [part.columns, rows])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies rows that are `stride` elements apart to rows of `width`.
+    #[kernel]
+    fn widen<T: Float, S: Float>(from: &[T], stride: u32, width: u32, to: &mut [S]) {
+        let id = Global::id();
+        to[id.y * width + id.x] = from[id.y * stride + id.x].cast::<S>();
+    }
+
+    /// Writes sums without gaps between their rows to rows that are `stride`
+    /// elements apart, or adds them.
+    #[kernel]
+    fn narrow<O: Float, S: Float>(#[constant] accumulate: bool, sums: &[S], to: &mut [O], stride: u32) {
+        let id = Global::id();
+        let sum = sums[id.y * Global::size().x + id.x];
+        let place = id.y * stride + id.x;
+        to[place] = if accumulate { to[place].cast::<S>() + sum } else { sum }.cast::<O>();
     }
 
     fn general_kernel<T: Float, O: Float, S: Float>(accumulate: bool) {

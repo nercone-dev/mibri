@@ -3,7 +3,8 @@
 
 use crate::ir::{CompareOp, TextureShape};
 use crate::kernel::{
-    Cast, Expr, Float2, Float3, Float4, IntoValue, KernelType, Language, PointerValue, Shader, Variable, Vector, View,
+    Cast, Element, Expr, Float2, Float3, Float4, IntoValue, KernelType, Language, PointerValue, Shader, UInt2, UInt4,
+    Variable, Vector, View,
 };
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat};
 use half::f16;
@@ -329,6 +330,49 @@ impl Texels {
         (value <= 0.04045).select::<f32>(value / 12.92, ((value + 0.055) / 1.055).powf(2.4))
     }
 
+    /// The texels of a format from an address on, as elements of a view.
+    ///
+    /// # Safety
+    ///
+    /// Only texels that exist may be reached.
+    unsafe fn elements<T: Element>(texels: Expr<u64>) -> View<T> {
+        // SAFETY: passed on to the caller.
+        unsafe { PointerValue::from_address(texels).view(u32::MAX) }
+    }
+
+    /// Writes the texel with a number, counted from the address of the first.
+    /// The format is known while the kernel is built. Faster than
+    /// [`encode`](Self::encode) with an address for each lane, which a
+    /// processor computes with twice the bits.
+    pub(crate) fn encode_at(format: TextureFormat, texels: Expr<u64>, index: Expr<u32>, color: Value<Float4>) {
+        let words = Self::pack(format, color);
+        // SAFETY: the caller gives the number of a texel that exists.
+        unsafe {
+            Language::unchecked(|| match format.size() {
+                1 => Self::elements::<u8>(texels).at(index).set(words[0].cast::<u8>()),
+                2 => Self::elements::<u16>(texels).at(index).set(words[0].cast::<u16>()),
+                4 => Self::elements::<u32>(texels).at(index).set(words[0]),
+                8 => Self::elements::<UInt2>(texels).at(index).set(Vector([words[0], words[1]])),
+                _ => Self::elements::<UInt4>(texels).at(index).set(Vector([words[0], words[1], words[2], words[3]])),
+            });
+        }
+    }
+
+    /// Reads the texel with a number, see [`encode_at`](Self::encode_at).
+    pub(crate) fn decode_at(format: TextureFormat, texels: Expr<u64>, index: Expr<u32>) -> Value<Float4> {
+        // SAFETY: the caller gives the number of a texel that exists.
+        let words = unsafe {
+            Language::unchecked(|| match format.size() {
+                1 => vec![Self::elements::<u8>(texels).at(index).get().cast::<u32>()],
+                2 => vec![Self::elements::<u16>(texels).at(index).get().cast::<u32>()],
+                4 => vec![Self::elements::<u32>(texels).at(index).get()],
+                8 => Self::elements::<UInt2>(texels).at(index).get().0.to_vec(),
+                _ => Self::elements::<UInt4>(texels).at(index).get().0.to_vec(),
+            })
+        };
+        Self::unpack(format, &words)
+    }
+
     /// Writes one texel of a format known while the kernel is built.
     pub fn encode(format: TextureFormat, address: Expr<u64>, color: Value<Float4>) {
         let words = Self::pack(format, color);
@@ -343,18 +387,6 @@ impl Texels {
                 }
             }
         }
-    }
-
-    /// Reads one texel of a format known while the kernel is built.
-    pub fn decode_known(format: TextureFormat, address: Expr<u64>) -> Value<Float4> {
-        let count = (format.size() / 4).max(1);
-        // SAFETY: the caller gives the address of a texel; see `decode`.
-        let texel = unsafe { PointerValue::<u32>::from_address(address & !3u64.constant()).view(count) };
-        let mut words: Vec<_> = (0..count).map(|i| texel.at(i).get()).collect();
-        if format.size() < 4 {
-            words[0] = words[0] >> ((address.cast::<u32>() & 3) * 8);
-        }
-        Self::unpack(format, &words)
     }
 
     /// A colour with the precision it has after it was written, without the way

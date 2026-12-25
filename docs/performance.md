@@ -87,7 +87,9 @@ are multiplied with each other are neighbours in memory: the rows of the left fa
 ## The CPU backend
 
 Lanes of a subgroup become lanes of the processor's vectors, and workgroups are spread
-over threads. Memory that is read in order of `Global::id().x` is much faster than
+over threads. A dispatch starts on one thread, and others are woken only if its work turns out to
+last long enough for them (some ten microseconds each), so small dispatches cost little.
+Memory that is read in order of `Global::id().x` is much faster than
 memory that each lane reads from another place.
 
 ## Rendering
