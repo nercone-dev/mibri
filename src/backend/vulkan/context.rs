@@ -4,6 +4,7 @@ use crate::compile::spirv::{SPIRVOptions, SPIRVWriter};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Scalar, Target, TextureModel, TileShape};
+use crate::memory::MemoryStatus;
 use crate::texture::TextureFormat;
 use ash::vk;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
@@ -139,6 +140,7 @@ impl Abilities {
     const IMPORT: &CStr = ash::ext::external_memory_host::NAME;
     const RECONVERGENCE: &CStr = c"VK_KHR_shader_maximal_reconvergence";
     const FMA: &CStr = c"VK_KHR_shader_fma";
+    const BUDGET: &CStr = ash::ext::memory_budget::NAME;
     #[cfg(feature = "surface")]
     const SWAPCHAIN: &CStr = ash::khr::swapchain::NAME;
 
@@ -155,7 +157,8 @@ impl Abilities {
             }
             let known = functions.enumerate_device_extension_properties(device).ok()?;
             let mut extensions: HashSet<&'static CStr> = HashSet::new();
-            let wanted = [Self::FLOAT_ATOMICS, Self::MATRIX, Self::IMPORT, Self::RECONVERGENCE, Self::FMA];
+            let wanted =
+                [Self::FLOAT_ATOMICS, Self::MATRIX, Self::IMPORT, Self::RECONVERGENCE, Self::FMA, Self::BUDGET];
             #[cfg(feature = "surface")]
             let wanted = wanted.into_iter().chain([Self::SWAPCHAIN]);
             for name in wanted {
@@ -380,12 +383,18 @@ impl Abilities {
         let scalar = |ty: vk::ComponentTypeKHR| match ty {
             vk::ComponentTypeKHR::FLOAT16 => Some(Scalar::F16),
             vk::ComponentTypeKHR::FLOAT32 => Some(Scalar::F32),
+            vk::ComponentTypeKHR::SINT8 => Some(Scalar::I8),
+            vk::ComponentTypeKHR::UINT8 => Some(Scalar::U8),
+            vk::ComponentTypeKHR::SINT32 => Some(Scalar::I32),
+            vk::ComponentTypeKHR::UINT32 => Some(Scalar::U32),
             _ => None,
         };
         let functions = ash::khr::cooperative_matrix::Instance::new(&instance.entry, &instance.instance);
         // SAFETY: the device has the extension.
         let list = unsafe { functions.get_physical_device_cooperative_matrix_properties(device) }.unwrap_or_default();
-        let shapes = list.iter().filter(|p| p.scope == vk::ScopeKHR::SUBGROUP && p.c_type == p.result_type);
+        let shapes = list.iter().filter(|p| {
+            p.scope == vk::ScopeKHR::SUBGROUP && p.c_type == p.result_type && p.saturating_accumulation == vk::FALSE
+        });
         let shapes = shapes.filter_map(|p| {
             Some(TileShape {
                 rows: p.m_size,
@@ -433,6 +442,8 @@ pub struct Context {
     pool: vk::DescriptorPool,
     set_layout: vk::DescriptorSetLayout,
     allocator: Mutex<Option<Allocator>>,
+    /// Bytes the allocator takes from the driver at once.
+    memory_block: u64,
     slots: Mutex<[Slots; 3]>,
     /// Held shared while commands are submitted, and alone while a window
     /// takes its images back.
@@ -484,7 +495,12 @@ impl Context {
         Some((kinds, distinct))
     }
 
-    pub fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, abilities: Abilities) -> Result<Arc<Self>> {
+    pub fn new(
+        instance: Arc<Instance>,
+        physical: vk::PhysicalDevice,
+        abilities: Abilities,
+        memory_block: u64,
+    ) -> Result<Arc<Self>> {
         /// Queues of a family that are used at the same time.
         const QUEUES: u32 = 4;
         let functions = &instance.instance;
@@ -593,6 +609,7 @@ impl Context {
                 pool: vk::DescriptorPool::null(),
                 set_layout: vk::DescriptorSetLayout::null(),
                 allocator: Mutex::new(None),
+                memory_block: memory_block.clamp(4 << 20, 256 << 20).next_multiple_of(4 << 20),
                 slots: Mutex::new(abilities.descriptors.map(Slots::new)),
                 images: RwLock::default(),
                 kinds,
@@ -696,7 +713,11 @@ impl Context {
             physical_device: self.physical,
             debug_settings: Default::default(),
             buffer_device_address: true,
-            allocation_sizes: Default::default(),
+            // Memory of the host is used for less, so its blocks are smaller.
+            allocation_sizes: gpu_allocator::AllocationSizes::new(
+                self.memory_block,
+                (self.memory_block / 4).next_multiple_of(4 << 20),
+            ),
         });
         self.allocator = Mutex::new(Some(allocator.map_err(|e| Self::failed(e.to_string()))?));
         Ok(())
@@ -740,12 +761,14 @@ impl Context {
         drop(queues);
     }
 
+    /// Memory for a buffer, or for an image if there is none.
     pub fn allocate(
         &self,
         requirements: vk::MemoryRequirements,
         location: MemoryLocation,
-        linear: bool,
+        buffer: Option<vk::Buffer>,
     ) -> Result<gpu_allocator::vulkan::Allocation> {
+        use gpu_allocator::vulkan::AllocationScheme as Scheme;
         let mut allocator = Lock::get(&self.allocator);
         let allocator = allocator.as_mut().ok_or_else(|| Self::failed("the device is closed"))?;
         let result = allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
@@ -756,13 +779,43 @@ impl Context {
                 MemoryLocation::HostWrite => gpu_allocator::MemoryLocation::CpuToGpu,
                 MemoryLocation::HostRead => gpu_allocator::MemoryLocation::GpuToCpu,
             },
-            linear,
-            allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+            linear: buffer.is_some(),
+            allocation_scheme: match buffer {
+                // It would leave most of a block to nobody.
+                Some(buffer) if requirements.size > self.memory_block / 2 => Scheme::DedicatedBuffer(buffer),
+                _ => Scheme::GpuAllocatorManaged,
+            },
         });
         result.map_err(|error| match error {
             gpu_allocator::AllocationError::OutOfMemory => Error::OutOfMemory { bytes: requirements.size },
             other => Self::failed(other.to_string()),
         })
+    }
+
+    /// The device's own memory. Without the driver's word on what is left, all
+    /// is that this program does not hold.
+    pub fn memory(&self) -> MemoryStatus {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.abilities.extensions.contains(Abilities::BUDGET) {
+            properties = properties.push_next(&mut budget);
+        }
+        // SAFETY: the structures live until after the call, and the device
+        // knows both.
+        unsafe { self.instance.instance.get_physical_device_memory_properties2(self.physical, &mut properties) };
+        let heaps = properties.memory_properties;
+        let own = |i: &usize| heaps.memory_heaps[*i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let own: Vec<usize> = (0..heaps.memory_heap_count as usize).filter(own).collect();
+        let total = own.iter().map(|i| heaps.memory_heaps[*i].size).sum();
+        let available = if self.abilities.extensions.contains(Abilities::BUDGET) {
+            own.iter().map(|i| budget.heap_budget[*i].saturating_sub(budget.heap_usage[*i])).sum()
+        } else {
+            // (With the blocks of the host's memory, which are few and not told
+            // apart.)
+            let held = Lock::get(&self.allocator).as_ref().map_or(0, Allocator::capacity);
+            total - held.min(total)
+        };
+        MemoryStatus { total, available }
     }
 
     pub fn free(&self, allocation: gpu_allocator::vulkan::Allocation) {

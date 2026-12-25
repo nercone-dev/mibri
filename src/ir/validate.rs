@@ -151,7 +151,7 @@ impl<'a> Validator<'a> {
             Statement::TileZero(tile) => {
                 self.tile(tile)?;
             }
-            Statement::TileLoad { tile, place, stride } | Statement::TileStore { tile, place, stride } => {
+            Statement::TileLoad { tile, place, stride, .. } | Statement::TileStore { tile, place, stride, .. } => {
                 let scalar = self.tile(tile)?.scalar;
                 self.expect(*stride, Scalar::U32)?;
                 match place {

@@ -2,11 +2,12 @@
 
 use super::Backend;
 use super::stream::{StreamBackend, StreamCompiler, StreamDriver};
+use crate::cache::FileCache;
 use crate::compile::c::{CWriter, Dialect};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Scalar, Target, TextureModel, TileShape};
-use libloading::Library;
+use libloading::{Library, Symbol};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::{Arc, OnceLock};
@@ -110,17 +111,30 @@ impl RuntimeCompiler {
 
 struct HIPCompiler {
     options: Vec<String>,
+    /// Where code is kept, and the version of ROCm that makes it.
+    cache: Option<(FileCache, c_int)>,
 }
 
 impl StreamCompiler for HIPCompiler {
-    fn compile(&self, kernel: &Kernel) -> Result<Vec<u8>> {
+    fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<Vec<u8>> {
         let source = CWriter::prelude(Dialect::HIP).to_owned() + &CWriter::write(Dialect::HIP, kernel);
         let compiler = HIPBackend::runtime_compiler()?;
-        compiler.compile(&source, &self.options).map_err(|message| Error::Compile {
+        // Everything the code depends on.
+        let key = |version: &c_int| format!("HIP {version}\n{}\n{source}", self.options.join("\n")).into_bytes();
+        let kept = self.cache.as_ref().map(|(cache, version)| (cache, key(version)));
+        if !fresh && let Some(code) = kept.as_ref().and_then(|(cache, key)| cache.get(key)) {
+            return Ok(code);
+        }
+        let code = compiler.compile(&source, &self.options).map_err(|message| Error::Compile {
             backend: BackendKind::HIP,
             kernel: kernel.name.clone(),
             message,
-        })
+        })?;
+        if let Some((cache, key)) = kept {
+            // The kernel runs all the same when it cannot be kept.
+            let _ = cache.put(&key, &code);
+        }
+        Ok(code)
     }
 
     fn entry(&self) -> &'static str {
@@ -234,7 +248,21 @@ impl HIPBackend {
         (0..driver.device_count()).filter_map(|index| Some(Self::describe(driver, index).ok()?.0)).collect()
     }
 
-    pub fn open(index: usize, _options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
+    /// The version of ROCm, with the number of its build. (HIPRTC has a
+    /// version, too, but it has been 9.0 in all of them.)
+    fn version(driver: &StreamDriver) -> Option<c_int> {
+        let mut version = 0;
+        // SAFETY: the declaration follows `hip_runtime_api.h`, and one number
+        // is written.
+        let code = unsafe {
+            let function: Symbol<unsafe extern "C" fn(*mut c_int) -> c_int> =
+                driver.library.get(b"hipRuntimeGetVersion").ok()?;
+            function(&mut version)
+        };
+        (code == 0 && version > 0).then_some(version)
+    }
+
+    pub fn open(index: usize, device: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
         let driver = Self::driver()?;
         if index >= driver.device_count() {
             return Err(Error::Unavailable(format!("no HIP device {index}")));
@@ -251,12 +279,15 @@ impl HIPBackend {
             "-fno-strict-aliasing".to_owned(),
             format!("-DMIBRI_LANES={}", info.subgroup_size),
         ];
+        // Without the version nobody knows whether kept code is still right.
+        let cache = device.program_cache.clone().zip(Self::version(driver));
         let max_workgroup = properties.numbers(Properties::MAX_WORKGROUP);
         let mut tiles = Vec::new();
         // Later versions of the generation have other matrix units.
         if ["gfx1200", "gfx1201"].contains(&architecture.split(':').next().unwrap_or_default()) {
-            let (a, accumulator) = (Scalar::F16, Scalar::F32);
-            tiles.push(TileShape { rows: 16, inner: 16, columns: 16, a, b: a, accumulator });
+            for (a, accumulator) in [(Scalar::F16, Scalar::F32), (Scalar::I8, Scalar::I32)] {
+                tiles.push(TileShape { rows: 16, inner: 16, columns: 16, a, b: a, accumulator });
+            }
         }
         let target = Target {
             backend: BackendKind::HIP,
@@ -275,7 +306,7 @@ impl HIPBackend {
         Ok(Arc::new(StreamBackend::new(
             driver,
             null_mut(),
-            Box::new(HIPCompiler { options }),
+            Box::new(HIPCompiler { options, cache }),
             info,
             target,
             max_workgroup,

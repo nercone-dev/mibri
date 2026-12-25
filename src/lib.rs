@@ -9,12 +9,14 @@ extern crate self as mibri;
 pub mod algorithm;
 pub mod backend;
 mod buffer;
+mod cache;
 mod commands;
 pub mod compile;
 mod device;
 mod error;
 pub mod ir;
 pub mod kernel;
+mod memory;
 mod program;
 mod raster;
 pub mod render;
@@ -25,11 +27,13 @@ mod texture;
 
 pub use buffer::{Buffer, MemoryLocation};
 pub use bytemuck;
+pub use cache::FileCache;
 pub use commands::{Commands, Dispatch, Fence};
 pub use device::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, QueueKind};
 pub use error::{Error, Result};
 pub use half;
 pub use ir::Access;
+pub use memory::MemoryStatus;
 pub use mibri_macros::{KernelType, fragment, function, kernel, vertex};
 pub use program::{Invocation, ProgramKey, WorkgroupSize};
 #[cfg(feature = "surface")]

@@ -35,6 +35,7 @@ impl Devices {
     }
 
     /// Runs a test on every device and says which one failed.
+    #[allow(dead_code)]
     #[track_caller]
     pub fn each(test: impl Fn(&Device)) {
         for device in Self::all() {

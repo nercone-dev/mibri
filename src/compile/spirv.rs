@@ -41,6 +41,8 @@ type ID = u32;
 enum TypeKey {
     Void,
     Scalar(Scalar),
+    /// An integer with a sign, which only the elements of matrices have.
+    Signed(Scalar),
     Vector(Scalar, u32),
     /// Elements, their number and, for memory with a layout, their size.
     Array(ID, u32, u32),
@@ -321,6 +323,11 @@ impl<'a> SPIRVWriter<'a> {
                 }
                 (Code::TypeInt, vec![scalar.bits(), 0])
             }
+            TypeKey::Signed(scalar) => {
+                // For the capability.
+                self.scalar_type(scalar);
+                (Code::TypeInt, vec![scalar.bits(), 1])
+            }
             TypeKey::Vector(scalar, count) => (Code::TypeVector, vec![self.type_id(TypeKey::Scalar(scalar)), count]),
             TypeKey::Array(of, length, _) => (Code::TypeArray, vec![of, self.word(length)]),
             TypeKey::RuntimeArray(of) => {
@@ -356,7 +363,7 @@ impl<'a> SPIRVWriter<'a> {
             TypeKey::Matrix(scalar, rows, columns, role) => {
                 self.capability(Capability::CooperativeMatrixKHR);
                 self.extensions.insert("SPV_KHR_cooperative_matrix");
-                let scalar = self.scalar_type(scalar);
+                let scalar = self.component_type(scalar);
                 let operands = [Scope::Subgroup as u32, rows, columns, role].map(|word| self.word(word));
                 (Code::TypeCooperativeMatrixKHR, [vec![scalar], operands.to_vec()].concat())
             }
@@ -976,40 +983,64 @@ impl<'a> SPIRVWriter<'a> {
             Statement::TileZero(tile) => {
                 let id = self.tiles[tile.0 as usize];
                 let tile = self.kernel.tiles[tile.0 as usize];
-                let (ty, zero) = (self.tile_type(&tile), self.float(tile.scalar, 0.0));
+                let ty = self.tile_type(&tile);
+                let zero = self.component_type(tile.scalar);
+                let zero = self.null(zero);
                 let zero = self.result(Code::CompositeConstruct, ty, &[zero]);
                 self.act(Code::Store, &[id, zero]);
             }
-            Statement::TileLoad { tile, place, stride } => {
+            Statement::TileLoad { tile, place, stride, transposed } => {
                 let id = self.tiles[tile.0 as usize];
                 let tile = self.kernel.tiles[tile.0 as usize];
-                let (pointer, access) = self.tile_place(place, &tile);
-                let (ty, rows, stride) = (self.tile_type(&tile), self.word(0), self.value(*stride));
-                let operands = [vec![pointer, rows, stride], access].concat();
+                let (pointer, access) = self.tile_place(place, &tile, *transposed);
+                let (ty, layout, stride) = (self.tile_type(&tile), self.layout(*transposed), self.value(*stride));
+                let operands = [vec![pointer, layout, stride], access].concat();
                 let value = self.result(Code::CooperativeMatrixLoadKHR, ty, &operands);
                 self.act(Code::Store, &[id, value]);
             }
-            Statement::TileStore { tile, place, stride } => {
+            Statement::TileStore { tile, place, stride, transposed } => {
                 let id = self.tiles[tile.0 as usize];
                 let tile = self.kernel.tiles[tile.0 as usize];
-                let (pointer, access) = self.tile_place(place, &tile);
+                let (pointer, access) = self.tile_place(place, &tile, *transposed);
                 let ty = self.tile_type(&tile);
                 let value = self.result(Code::Load, ty, &[id]);
-                let (rows, stride) = (self.word(0), self.value(*stride));
-                let operands = [vec![pointer, value, rows, stride], access].concat();
+                let (layout, stride) = (self.layout(*transposed), self.value(*stride));
+                let operands = [vec![pointer, value, layout, stride], access].concat();
                 self.act(Code::CooperativeMatrixStoreKHR, &operands);
             }
             Statement::TileMultiply { accumulator, a, b } => {
+                let kinds = [a, b, accumulator, accumulator].map(|tile| self.kernel.tiles[tile.0 as usize].scalar);
                 let [c, a, b] = [accumulator, a, b].map(|tile| {
                     let ty = self.tile_type(&self.kernel.tiles[tile.0 as usize]);
                     self.result(Code::Load, ty, &[self.tiles[tile.0 as usize]])
                 });
                 let ty = self.tile_type(&self.kernel.tiles[accumulator.0 as usize]);
-                let sum = self.result(Code::CooperativeMatrixMulAddKHR, ty, &[a, b, c]);
+                let mut operands = vec![a, b, c];
+                // Which of the three and the result have a sign.
+                let signs = (0..).zip(kinds).filter(|(_, kind)| kind.is_signed() && kind.is_integer());
+                let signs = signs.fold(0u32, |signs, (bit, _)| signs | 1 << bit);
+                if signs != 0 {
+                    operands.push(signs);
+                }
+                let sum = self.result(Code::CooperativeMatrixMulAddKHR, ty, &operands);
                 self.act(Code::Store, &[self.tiles[accumulator.0 as usize], sum]);
             }
         }
         true
+    }
+
+    fn layout(&mut self, transposed: bool) -> ID {
+        use spirv::CooperativeMatrixLayout as Layout;
+        self.word(if transposed { Layout::ColumnMajorKHR } else { Layout::RowMajorKHR } as u32)
+    }
+
+    /// The type of a matrix's elements, whose sign is part of it.
+    fn component_type(&mut self, scalar: Scalar) -> ID {
+        if scalar.is_integer() && scalar.is_signed() {
+            self.type_id(TypeKey::Signed(scalar))
+        } else {
+            self.scalar_type(scalar)
+        }
     }
 
     fn tile_type(&mut self, tile: &Tile) -> ID {
@@ -1021,7 +1052,7 @@ impl<'a> SPIRVWriter<'a> {
         self.type_id(TypeKey::Matrix(tile.scalar, tile.rows, tile.columns, role as u32))
     }
 
-    fn tile_place(&mut self, place: &TilePlace, tile: &Tile) -> (ID, Vec<u32>) {
+    fn tile_place(&mut self, place: &TilePlace, tile: &Tile, transposed: bool) -> (ID, Vec<u32>) {
         let scalar = tile.scalar;
         match place {
             TilePlace::Buffer(address) => {
@@ -1036,8 +1067,9 @@ impl<'a> SPIRVWriter<'a> {
                 let block = self.result(Code::ConvertUToPtr, block, &[place]);
                 let first = self.word(0);
                 let pointer = self.result(Code::AccessChain, element, &[block, first, first]);
-                // As much as Vulkan asks for: a row, or 16 bytes.
-                let alignment = (tile.columns * scalar.size()).min(Self::TILE_ALIGNMENT);
+                // As much as Vulkan asks for: a row (or column), or 16 bytes.
+                let line = if transposed { tile.rows } else { tile.columns };
+                let alignment = (line * scalar.size()).min(Self::TILE_ALIGNMENT);
                 (pointer, self.visible(Some(alignment)))
             }
             TilePlace::Shared { id, index } => {
@@ -1051,6 +1083,11 @@ impl<'a> SPIRVWriter<'a> {
 
     /// The address of an element.
     fn place(&mut self, address: &Address) -> ID {
+        self.place_of(address, self.value(address.index))
+    }
+
+    /// The address of the element `index` in place of the address's own.
+    fn place_of(&mut self, address: &Address, index: ID) -> ID {
         let wide = self.scalar_type(Scalar::U64);
         let root = match address.root {
             Root::Pointer(pointer) => self.value(pointer),
@@ -1059,7 +1096,6 @@ impl<'a> SPIRVWriter<'a> {
                 None => unreachable!("the parameter is a buffer"),
             },
         };
-        let index = self.value(address.index);
         let mut index = self.result(Code::UConvert, wide, &[index]);
         if let Some(base) = address.base {
             index = self.result(Code::IAdd, wide, &[self.value(base), index]);
@@ -1305,10 +1341,24 @@ impl<'a> SPIRVWriter<'a> {
                 let operands = [self.value(*a), self.value(*b), format];
                 self.result(code, ty, &operands)
             }
-            Op::Load(address) => self.guarded(address, Some(scalar), |this| {
-                let place = this.place(address);
-                Some(this.load_from(place, scalar, address.stride))
-            }),
+            Op::Load(address) => match address.bound {
+                None => {
+                    let place = self.place(address);
+                    self.load_from(place, scalar, address.stride)
+                }
+                Some(bound) => {
+                    // Without a branch, so that loads need not wait for each
+                    // other: outside, element 0 is read and not used.
+                    let (bool, word) = (self.scalar_type(Scalar::Bool), self.scalar_type(Scalar::U32));
+                    let (index, bound, zero) = (self.value(address.index), self.value(bound), self.word(0));
+                    let inside = self.result(Code::ULessThan, bool, &[index, bound]);
+                    let index = self.result(Code::Select, word, &[inside, index, zero]);
+                    let place = self.place_of(address, index);
+                    let value = self.load_from(place, scalar, address.stride);
+                    let zero = self.null(ty);
+                    self.result(Code::Select, ty, &[inside, value, zero])
+                }
+            },
             Op::LoadLocal { id, index } => {
                 let place = self.element(StorageClass::Function, self.locals[id.0 as usize], *index, scalar);
                 self.result(Code::Load, ty, &[place])

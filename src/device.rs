@@ -1,9 +1,11 @@
 use crate::backend::{Allocation, Backend, Backends, Program, QueueObject};
 use crate::buffer::{Buffer, MemoryLocation};
+use crate::cache::FileCache;
 use crate::commands::{Activity, Commands, Fence, Queue};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Parameter, Stage};
 use crate::kernel::Element;
+use crate::memory::MemoryStatus;
 use crate::program::{Invocation, ProgramKey};
 use crate::render::PipelineState;
 use crate::texture::{Sampler, SamplerDescriptor, Texture, TextureDescriptor};
@@ -103,11 +105,35 @@ pub struct DeviceOptions {
     /// Bytes of memory for the triangles of a draw on devices without
     /// rendering hardware. A draw with more of them takes several steps.
     pub raster_memory: u64,
+    /// Bytes that are taken from the driver at once, where Mibri divides
+    /// memory itself: with Vulkan, whose drivers allow only some thousands of
+    /// allocations. Buffers larger than half of it get memory of their own.
+    ///
+    /// A block goes back to the driver when nothing in it is used any more,
+    /// except for the last one of each kind of memory, which is kept for what
+    /// comes. Small blocks go back sooner, large ones cost fewer allocations.
+    /// The size is held to 4 to 256 MiB.
+    pub memory_block: u64,
+    /// Where compiled kernels are kept, so that they need not be compiled
+    /// again when the program runs the next time. `None` writes nothing.
+    ///
+    /// Only HIP makes use of it: the drivers of the other backends compile
+    /// fast, or keep what they compile by themselves. The device runs what is
+    /// in the directory, so only people you trust should be able to write to
+    /// it.
+    pub program_cache: Option<FileCache>,
 }
 
 impl Default for DeviceOptions {
     fn default() -> Self {
-        Self { threads: None, cpu_subgroup_size: 8, validation: false, raster_memory: 32 << 20 }
+        Self {
+            threads: None,
+            cpu_subgroup_size: 8,
+            validation: false,
+            raster_memory: 32 << 20,
+            memory_block: 256 << 20,
+            program_cache: None,
+        }
     }
 }
 
@@ -280,6 +306,17 @@ impl Device {
 
     pub fn info(&self) -> &DeviceInfo {
         self.0.backend.info()
+    }
+
+    /// The memory of the device, and how much of it is left now, also by other
+    /// programs. Memory that dropped buffers held is back once the work that
+    /// used them was waited for. (See [`DeviceOptions::memory_block`] about small
+    /// buffers with Vulkan.)
+    ///
+    /// Many drivers do not refuse to allocate more than there is, but move some
+    /// of it to the host, where the device reads it many times slower.
+    pub fn memory(&self) -> Result<MemoryStatus> {
+        self.0.backend.memory()
     }
 
     pub fn backend(&self) -> &Arc<dyn Backend> {

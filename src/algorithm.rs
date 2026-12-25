@@ -606,15 +606,17 @@ impl MatMul {
         }
         let device = commands.device().clone();
         let tiles = &device.backend().target().tiles;
-        let fits = |shape: &&TileShape| shape.a == T::SCALAR && shape.b == T::SCALAR;
-        let shape = tiles.iter().filter(fits).max_by_key(|shape| shape.accumulator.size());
         let [a_stride, b_stride, c_stride] = self.strides;
         let alignment = device.backend().target().tile_alignment as u64;
-        let shape = shape.filter(|shape| {
+        let is_aligned = |shape: &TileShape| {
             let steps = [shape.inner, shape.columns, a_stride, b_stride].map(|n| n as u64 * T::SCALAR.size() as u64);
             let starts = [a.pointer().address(), b.pointer().address()];
             steps.iter().chain(&starts).all(|bytes| bytes.is_multiple_of(alignment))
-        });
+        };
+        let fits = |shape: &&TileShape| shape.a == T::SCALAR && shape.b == T::SCALAR && is_aligned(shape);
+        // The most precise sums, of the largest tiles.
+        let value = |shape: &&TileShape| (shape.accumulator.size(), shape.rows * shape.inner * shape.columns);
+        let shape = tiles.iter().filter(fits).max_by_key(value);
         let (rows, columns) = (self.rows, self.columns);
         let whole = Part { a_stride, b_stride, c_stride, row: 0, column: 0, rows, columns, from: 0, to: self.inner };
         let mut general = |part: Part| match T::SCALAR {

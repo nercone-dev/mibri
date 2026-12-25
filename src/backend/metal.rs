@@ -12,6 +12,7 @@ use crate::compile::c::{CWriter, Dialect};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Scalar, Target, TextureModel, TileShape};
+use crate::memory::MemoryStatus;
 use crate::render::{Blend, Cull, DepthCompare, Load, PipelineState, RenderPass, Topology, Vertices};
 use crate::texture::{
     AddressMode, Filter, SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureFormat, TextureKind,
@@ -431,6 +432,16 @@ impl Backend for MetalBackend {
         };
         let buffer = buffer.ok_or_else(|| Context::failed("the memory cannot be imported"))?;
         Ok(Arc::new(MetalAllocation { buffer, location: MemoryLocation::HostRead, size }))
+    }
+
+    fn memory(&self) -> Result<MemoryStatus> {
+        let device = &self.context.device;
+        let total = device.recommendedMaxWorkingSetSize();
+        // Metal tells what this program holds. What others hold is seen where
+        // they share the memory with the device.
+        let own = total.saturating_sub(device.currentAllocatedSize() as u64);
+        let host = MemoryStatus::of_host().filter(|_| self.info.unified_memory);
+        Ok(MemoryStatus { total, available: host.map_or(own, |host| host.available.min(own)) })
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {

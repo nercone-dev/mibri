@@ -142,12 +142,16 @@ impl<'a> CWriter<'a> {
 
     /// A pointer to the element an address names.
     fn pointer(&self, address: &Address, scalar: Scalar) -> String {
+        self.pointer_to(address, self.value(address.index), scalar)
+    }
+
+    /// A pointer to the element `index` in place of the address's own.
+    fn pointer_to(&self, address: &Address, index: String, scalar: Scalar) -> String {
         let (space, name) = (self.device(), self.type_name(scalar));
         let root = match address.root {
             Root::Parameter(index) => format!("p{index}"),
             Root::Pointer(pointer) => format!("({space}uchar*){}", self.value(pointer)),
         };
-        let index = self.value(address.index);
         let index = match address.base {
             Some(base) => format!("({} + {index})", self.value(base)),
             None => index,
@@ -209,10 +213,8 @@ impl<'a> CWriter<'a> {
         if self.metal() {
             format!("simdgroup_{}{}x{}", self.type_name(tile.scalar), tile.columns, tile.rows)
         } else {
-            match tile.role {
-                TileUse::Accumulator => "mibri_accumulator".to_owned(),
-                _ => "mibri_tile".to_owned(),
-            }
+            let name = if tile.role == TileUse::Accumulator { "mibri_accumulator" } else { "mibri_tile" };
+            format!("{name}<{}>", self.type_name(tile.scalar))
         }
     }
 
@@ -303,8 +305,14 @@ impl<'a> CWriter<'a> {
                     self.line(format!("t{}.clear();", id.0));
                 }
             }
-            Statement::TileLoad { tile, place, stride } => self.move_tile(*tile, place, *stride, true),
-            Statement::TileStore { tile, place, stride } => self.move_tile(*tile, place, *stride, false),
+            Statement::TileLoad { tile, place, stride, transposed } => {
+                let name = if self.metal() { "simdgroup_load" } else { "load" };
+                self.move_tile(name, *tile, place, *stride, *transposed);
+            }
+            Statement::TileStore { tile, place, stride, transposed } => {
+                let name = if self.metal() { "simdgroup_store" } else { "store" };
+                self.move_tile(name, *tile, place, *stride, *transposed);
+            }
             Statement::TileMultiply { accumulator, a, b } => {
                 let (c, a, b) = (accumulator.0, a.0, b.0);
                 if self.metal() {
@@ -316,7 +324,7 @@ impl<'a> CWriter<'a> {
         }
     }
 
-    fn move_tile(&mut self, id: TileID, place: &TilePlace, stride: ValueID, load: bool) {
+    fn move_tile(&mut self, name: &str, id: TileID, place: &TilePlace, stride: ValueID, transposed: bool) {
         let tile = self.kernel.tiles[id.0 as usize];
         let pointer = match place {
             TilePlace::Buffer(address) => self.pointer(address, tile.scalar),
@@ -324,13 +332,11 @@ impl<'a> CWriter<'a> {
         };
         let (id, stride) = (id.0, self.value(stride));
         if self.metal() {
-            let name = if load { "simdgroup_load" } else { "simdgroup_store" };
-            self.line(format!("{name}(t{id}, {pointer}, {stride});"));
-        } else if load {
-            let role = if tile.role == TileUse::A { "load_a" } else { "load_b" };
-            self.line(format!("t{id}.{role}({pointer}, {stride});"));
+            self.line(format!("{name}(t{id}, {pointer}, {stride}, ulong2(0), {transposed});"));
         } else {
-            self.line(format!("t{id}.store({pointer}, {stride});"));
+            // The matrix unit holds rows of `a`, but columns of the others.
+            let along = (tile.role == TileUse::A) != transposed;
+            self.line(format!("t{id}.{name}<{along}>({pointer}, {stride});"));
         }
     }
 
@@ -353,13 +359,20 @@ impl<'a> CWriter<'a> {
                 self.guarded_atomic(id, scalar, place, &operation);
             }
             Op::Load(address) => {
-                let load = format!("*{}", self.pointer(address, scalar));
                 match self.inside(address) {
+                    // Without a branch, so that loads need not wait for each
+                    // other: outside, element 0 is read and not used.
                     Some(inside) => {
-                        self.line(format!("{name} v{} = 0;", id.0));
-                        self.line(format!("if ({inside}) v{} = {load};", id.0));
+                        let (id, index) = (id.0, self.value(address.index));
+                        self.line(format!("const bool i{id} = {inside};"));
+                        let pointer = self.pointer_to(address, format!("(i{id} ? {index} : 0u)"), scalar);
+                        self.line(format!("const {name} x{id} = *{pointer};"));
+                        self.line(format!("const {name} v{id} = i{id} ? x{id} : ({name})0;"));
                     }
-                    None => self.line(format!("const {name} v{} = {load};", id.0)),
+                    None => {
+                        let pointer = self.pointer(address, scalar);
+                        self.line(format!("const {name} v{} = *{pointer};", id.0));
+                    }
                 }
             }
             _ => {

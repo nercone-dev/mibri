@@ -19,6 +19,7 @@ use crate::buffer::MemoryLocation;
 use crate::device::{BackendKind, DeviceInfo, DeviceOptions, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Target};
+use crate::memory::MemoryStatus;
 use crate::render::{PipelineState, RenderPass};
 use crate::texture::{SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureMemory};
 use std::any::Any;
@@ -149,6 +150,11 @@ pub trait Backend: Send + Sync {
     /// What kernels are built for.
     fn target(&self) -> &Target;
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>>;
+
+    /// The memory of the device, and what is left of it now.
+    fn memory(&self) -> Result<MemoryStatus> {
+        Err(self.unsupported("way to tell how much memory is left"))
+    }
 
     /// Lets the device use memory of the host.
     ///

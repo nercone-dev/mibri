@@ -600,16 +600,19 @@ pub enum Statement {
     /// Waits for the workgroup and makes its writes visible to it.
     Barrier,
     TileZero(TileID),
-    /// Rows are `stride` elements apart, starting at the place.
+    /// Rows, or columns if it is transposed, are `stride` elements apart,
+    /// starting at the place.
     TileLoad {
         tile: TileID,
         place: TilePlace,
         stride: ValueID,
+        transposed: bool,
     },
     TileStore {
         tile: TileID,
         place: TilePlace,
         stride: ValueID,
+        transposed: bool,
     },
     /// `accumulator += a * b`
     TileMultiply {

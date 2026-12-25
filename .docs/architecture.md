@@ -85,8 +85,11 @@ buffers from code without `unsafe`. The builder leaves out checks whose index ha
 known limit. `Language::unchecked` and `Device::open_unchecked` are the `unsafe` ways
 out.
 
-Clamping the index was considered for buffers too. It is cheaper on some GPUs, but
-hides the mistake by changing another element.
+A checked load has no branch: outside, element 0 (which every view has) is read and
+zero used in its place. With a branch around each load, drivers wait for one before they
+start the next. Kernels that read much became up to twice as fast without. Stores and
+atomic operations need the branch. Clamping their index was considered: it is cheaper on
+some GPUs, but hides the mistake by changing another element.
 
 ### What is `unsafe`
 
@@ -114,12 +117,29 @@ is submitted meanwhile (`Activity`). Otherwise the device copies, in order with 
 No backend links against its driver. One binary runs on machines with any of them or
 none. A backend without its driver lists no devices.
 
-### Nothing leaves the machine, nothing is written
+### Nothing leaves the machine, nothing is written unasked
 
-Mibri opens no network connections and writes no files. A cache of compiled kernels on
-disk would shorten the start with HIP, whose compiler takes a good part of a second
-for each kernel. It is left out until it can be something that the user turns on, with
-a place they choose.
+Mibri opens no network connections, and writes files only into the directory that the
+program gives it in `DeviceOptions::program_cache`. There is no default place.
+
+The cache (`FileCache`) exists for HIP, whose compiler takes a good part of a second for
+each kernel. The whole source, the options and ROCm's version are the key
+(`hiprtcVersion` is the same number in every release, so it is not that one). Code that the
+driver refuses is compiled again. It is
+kept in the file and compared, so that a collision of names cannot give another
+kernel's code. Files are written beside their place and renamed. A checksum finds damage, not
+malice: who can write to the directory can choose what the device runs, as `docs/devices.md`
+says. Vulkan's pipeline cache is not kept there: the drivers in use have caches of their
+own.
+
+### Memory is asked for, not guessed
+
+`Device::memory` gives what the driver says, also about other programs. Counting only
+what Mibri allocates was not enough for programs that fill a card: drivers do not fail
+when memory runs out, but move buffers to the host.
+
+Large buffers get their own allocation from Vulkan drivers, because a freed one would
+otherwise leave a hole in a block that nobody else can use.
 
 ## Conventions
 

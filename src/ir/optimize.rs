@@ -223,8 +223,8 @@ impl Optimizer {
     /// Goes through a block backwards, so that every use is seen before the
     /// assignment it uses.
     fn sweep(block: &mut Block, read: &[bool], used: &mut [bool]) {
-        for index in (0..block.len()).rev() {
-            let statement = &mut block[index];
+        let mut kept = vec![true; block.len()];
+        for (statement, kept) in block.iter_mut().zip(&mut kept).rev() {
             let keep = match statement {
                 Statement::Let(id, op) => used[id.0 as usize] || !op.is_removable(),
                 Statement::Texture(ids, _) => ids.iter().any(|id| used[id.0 as usize]),
@@ -248,9 +248,11 @@ impl Optimizer {
             };
             if keep {
                 statement.operands(&mut |v| used[v.0 as usize] = true);
-            } else {
-                block.remove(index);
             }
+            *kept = keep;
         }
+        // All at once: taking them out one by one would move the rest each time.
+        let mut kept = kept.into_iter();
+        block.retain(|_| kept.next().unwrap_or(true));
     }
 }

@@ -35,7 +35,7 @@ fn main() -> mibri::Result<()> {
 - **Safe by default.** Indices are kept inside of buffers, buffers live as long as
   work uses them, and commands wait for the ones they depend on.
 - **Fast.** Kernels are compiled for the constants and types they are used with.
-  Matrix units (Apple GPUs, Vulkan cooperative matrices, AMD WMMA), subgroups,
+  Matrix units (Apple GPUs, Vulkan cooperative matrices, AMD WMMA, NVIDIA MMA), subgroups,
   half floats, packed dot products and 64-bit atomics are within reach of
   portable code.
 - **Algorithms included.** Reductions, running sums, sorting and matrix products.

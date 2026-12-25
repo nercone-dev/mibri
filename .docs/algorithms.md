@@ -26,7 +26,7 @@ stable. Keys are mapped to unsigned numbers of the same order; floats by the ord
 Two kernels cover a product:
 
 - The **tile kernel** computes whole tiles with the device's matrix units: SIMD-group
-  matrices on Metal, cooperative matrices on Vulkan, WMMA with HIP on AMD's gfx12. It runs
+  matrices on Metal, cooperative matrices on Vulkan, WMMA with HIP on AMD's gfx12, `mma.sync` with CUDA. It runs
   where the device has a shape for the types.
 - The **general kernel** computes the rest, or everything on devices without units, with
   several rows and columns held in registers. On the CPU it goes through the inner

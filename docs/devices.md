@@ -53,6 +53,65 @@ save a copy.
 `Device::import` gives the device memory that the host already has, such as a mapped
 file, without copying it. It is `unsafe`, because the memory has to outlive its use.
 
+### How much memory is left
+
+`Device::memory` tells how much memory a device has and how much of it is left now,
+and `MemoryStatus::of_host` the same of the machine:
+
+```rust
+use mibri::{Device, MemoryStatus};
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+if let Ok(status) = device.memory() {
+    println!("{} of {} MiB are left", status.available >> 20, status.total >> 20);
+}
+if let Some(status) = MemoryStatus::of_host() {
+    println!("{} MiB of the host's", status.available >> 20);
+}
+# Ok(())
+# }
+```
+
+Ask before allocating much on a graphics card: many drivers do not refuse what does not
+fit, but move some of it to the host, where the device reads it many times slower. The
+answer holds for the moment only, because other programs take and give memory, too.
+
+| Backend | What `available` is |
+|---|---|
+| Vulkan | What the driver allows this program and it has not used (`VK_EXT_memory_budget`). Without that extension, all that this program does not hold |
+| CUDA, HIP | What no program holds |
+| Metal | What Metal recommends less what this program holds, and at most what the host has left where they share memory |
+| CPU | What the host has left. An error on systems where Mibri does not know how to ask |
+
+Vulkan allows only some thousands of allocations, so there Mibri takes memory in
+blocks and divides them. A block is the driver's again when nothing in it is used any
+more, except for the last one, which is kept for what comes. `DeviceOptions::memory_block` sets its size, 256 MiB by default. Make it smaller
+if other programs should have freed memory back sooner. Buffers of more than half a
+block get memory of their own.
+
+## Keeping compiled kernels
+
+HIP takes a good part of a second to compile a kernel, each time the program runs.
+With a directory in `DeviceOptions::program_cache`, that happens once:
+
+```rust,no_run
+use mibri::{Device, DeviceOptions, FileCache};
+
+# fn main() -> mibri::Result<()> {
+let info = Device::list().remove(0);
+let cache = FileCache::open("/home/me/.cache/my-program")?;
+let device = Device::open(&info, DeviceOptions { program_cache: Some(cache), ..DeviceOptions::default() })?;
+# Ok(())
+# }
+```
+
+Mibri writes no files unless you do this. A kernel is taken from there only if its
+source, the options and the version of ROCm are the same. Files are never removed, and
+deleting them is always safe. The device runs what is in them, so choose a directory
+that only people you trust can write to. The other backends do not use it: their drivers
+compile fast or keep what they compile themselves.
+
 ## Commands
 
 `Device::run` is the shortest way to run one kernel. `Commands` collects several

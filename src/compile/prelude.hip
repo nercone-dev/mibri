@@ -76,53 +76,51 @@ __device__ __forceinline__ T mibri_compare_exchange(T* place, T expected, T valu
 }
 
 #if defined(__GFX12__) && MIBRI_LANES == 32
-// The matrix unit multiplies 16 x 16 halves spread over a wave: lane l holds
+// The matrix unit multiplies 16 x 16 elements spread over a wave: lane l holds
 // eight elements of row l % 16 of `a`, of column l % 16 of `b` and of column
 // l % 16 of the sum; lanes 16 to 31 hold the second eight.
-typedef mibri_half mibri_half8 __attribute__((ext_vector_type(8)));
-typedef float mibri_float8 __attribute__((ext_vector_type(8)));
+template <typename T>
+struct mibri_lines {
+  typedef T vector __attribute__((ext_vector_type(8)));
+  vector data;
 
-struct mibri_tile {
-  mibri_half8 data;
-
-  template <typename T>
-  __device__ __forceinline__ void load_a(const T* from, uint stride) {
+  // Whether what a lane holds are neighbours in memory (`ALONG`) or a stride
+  // apart.
+  template <bool ALONG>
+  __device__ __forceinline__ static uint first(uint stride) {
     const uint lane = mibri_lane();
-    from += lane % 16 * stride + lane / 16 * 8;
-    for (int i = 0; i < 8; ++i) data[i] = from[i];
+    return ALONG ? lane % 16 * stride + lane / 16 * 8 : lane / 16 * 8 * stride + lane % 16;
   }
 
-  template <typename T>
-  __device__ __forceinline__ void load_b(const T* from, uint stride) {
-    const uint lane = mibri_lane();
-    from += lane / 16 * 8 * stride + lane % 16;
-    for (int i = 0; i < 8; ++i) data[i] = from[i * stride];
+  template <bool ALONG>
+  __device__ __forceinline__ void load(const T* from, uint stride) {
+    from += first<ALONG>(stride);
+    for (int i = 0; i < 8; ++i) data[i] = from[ALONG ? i : i * stride];
+  }
+
+  template <bool ALONG>
+  __device__ __forceinline__ void store(T* to, uint stride) const {
+    to += first<ALONG>(stride);
+    for (int i = 0; i < 8; ++i) to[ALONG ? i : i * stride] = data[i];
   }
 };
 
-struct mibri_accumulator {
-  mibri_float8 data;
+template <typename T>
+struct mibri_tile : mibri_lines<T> {};
 
-  __device__ __forceinline__ void clear() { data = 0; }
+template <typename T>
+struct mibri_accumulator : mibri_lines<T> {
+  __device__ __forceinline__ void clear() { this->data = 0; }
 
-  __device__ __forceinline__ void add_product(const mibri_tile& a, const mibri_tile& b) {
-    data = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a.data, b.data, data);
+  __device__ __forceinline__ void add_product(const mibri_tile<mibri_half>& a, const mibri_tile<mibri_half>& b) {
+    this->data = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a.data, b.data, this->data);
   }
 
-  __device__ __forceinline__ void store(float* to, uint stride) const {
-    const uint lane = mibri_lane();
-    to += lane / 16 * 8 * stride + lane % 16;
-    for (int i = 0; i < 8; ++i) to[i * stride] = data[i];
+  __device__ __forceinline__ void add_product(const mibri_tile<signed char>& a, const mibri_tile<signed char>& b) {
+    typedef int words __attribute__((ext_vector_type(2)));
+    // The flags say that both have a sign and that sums wrap around.
+    this->data = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+        true, __builtin_bit_cast(words, a.data), true, __builtin_bit_cast(words, b.data), this->data, false);
   }
-
-  template <typename T>
-  __device__ __forceinline__ void load_a(const T* from, uint stride) {
-    const uint lane = mibri_lane();
-    from += lane / 16 * 8 * stride + lane % 16;
-    for (int i = 0; i < 8; ++i) data[i] = from[i * stride];
-  }
-
-  template <typename T>
-  __device__ __forceinline__ void load_b(const T* from, uint stride) { load_a(from, stride); }
 };
 #endif

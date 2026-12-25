@@ -66,7 +66,13 @@ and contexts.
   the specification allows to round twice.
 - Matrices use the Vulkan memory model, as their extension demands; other kernels the one of
   GLSL, which every driver has.
+- The elements of integer matrices are of a signed type if they have a sign, as drivers
+  list them. All other integers are unsigned types.
 - Validation: `DeviceOptions::validation`. The tests turn it on.
+- Waiting uses `vkWaitSemaphores`, at once. Asking for the semaphore's value again and
+  again first was measured: it takes a wait on an RX 9060 XT from 31 to 26 microseconds
+  and a processor meanwhile. A `VkEvent` that the host looks at takes 20, but the
+  specification does not say that the host may read results once it is set.
 
 Known limit: copying from a render target on one queue while another queue samples it
 changes the image's layout under the sampling queue. Keeping every render target in the
@@ -87,6 +93,8 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
 - **HIP** gets C++ through HIPRTC, which belongs to ROCm's runtime. It is compiled with
   `-fno-strict-aliasing`, because one buffer can be seen as elements of several types. Generating AMD's
   assembly would mean a compiler backend for each generation of GPUs.
+- Matrix units: WMMA on `gfx1200` and `gfx1201`, `mma.sync` from `sm_80` on. Both spread a
+  tile over the lanes in a fixed way (see `prelude.hip`, and `PTXWriter::parts`).
 - There is no indirect dispatch: the submitting thread waits and reads the size.
 - Textures live in plain memory in packed rows, and sampling is code (`texels.rs`). CUDA's
   texture units have no half-pixel exactness, and arrays could not be written by the

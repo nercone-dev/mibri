@@ -11,6 +11,7 @@ use crate::compile::spirv::SPIRVWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
+use crate::memory::MemoryStatus;
 use crate::render::{Blend, Cull, DepthCompare, PipelineState, Topology};
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
 use ash::vk;
@@ -82,7 +83,7 @@ impl VulkanAllocation {
                 size,
             };
             let requirements = device.get_buffer_memory_requirements(buffer);
-            let memory = context.allocate(requirements, location, true)?;
+            let memory = context.allocate(requirements, location, Some(buffer))?;
             // Memory of a discrete GPU may be mapped, but reading it is slow.
             let coherent = memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT);
             if coherent && (location != MemoryLocation::Device || context.abilities.info.unified_memory) {
@@ -411,7 +412,7 @@ impl VulkanBackend {
         let missing = || Error::Unavailable(format!("there is no Vulkan device {index}"));
         let device = instance.devices().get(index).copied().ok_or_else(missing)?;
         let abilities = Abilities::of(&instance, device, index, checked).ok_or_else(missing)?;
-        Ok(Self { context: Context::new(instance, device, abilities)? })
+        Ok(Self { context: Context::new(instance, device, abilities, options.memory_block)? })
     }
 
     fn refused(name: &str, error: vk::Result) -> Error {
@@ -474,6 +475,10 @@ impl Backend for VulkanBackend {
     unsafe fn import(&self, pointer: NonNull<u8>, size: u64) -> Result<Arc<dyn Allocation>> {
         // SAFETY: passed on to the caller.
         Ok(Arc::new(unsafe { VulkanAllocation::import(&self.context, pointer, size) }?))
+    }
+
+    fn memory(&self) -> Result<MemoryStatus> {
+        Ok(self.context.memory())
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
@@ -583,7 +588,7 @@ impl Backend for VulkanBackend {
             let image = context.device.create_image(&info, None).map_err(Context::error)?;
             let mut object = VulkanTexture::new(context, image, true, texture.format, home);
             let requirements = context.device.get_image_memory_requirements(image);
-            let memory = context.allocate(requirements, MemoryLocation::Device, false)?;
+            let memory = context.allocate(requirements, MemoryLocation::Device, None)?;
             let bound = context.device.bind_image_memory(image, memory.memory(), memory.offset());
             object.memory = Some(memory);
             bound.map_err(Context::error)?;

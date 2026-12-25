@@ -17,8 +17,17 @@ of them. What decides is mostly how a kernel uses memory.
   memory traffic even where the arithmetic uses 32 bits.
 - **Give indices a chance.** Checks are left out where Mibri sees that an index fits.
   In tight inner loops over memory, `Language::unchecked` can help; measure first.
+- **Keep checked stores out of inner loops** where you can: a checked load costs a
+  comparison, a checked store or atomic operation also a branch.
+- **Do not let lanes read shared memory a power of two apart.** The memory is made of
+  banks that serve one lane at a time, and with rows of 64, 128 or 256 bytes all lanes
+  ask the same one. A few unused elements between the rows can make a kernel half as fast
+  again.
 - **Use the algorithms.** `MatMul` uses the matrix units of the device. `Tile` gives
   kernels of your own the same units.
+- **Measure after a second of work.** Graphics cards raise their clocks under load, and
+  how soon depends on the driver: the same card and kernel ran at 1.8 GHz through Vulkan
+  and at 3 GHz through HIP for the first half second.
 
 ## Adapting to the device
 
@@ -59,6 +68,21 @@ assert_eq!(out.read()?, [64.0, 64.0]);
 
 Subgroups have 32 lanes on NVIDIA, Apple and most AMD GPUs, 8 to 32 on Intel, and by
 default 8 on the CPU (`DeviceOptions::cpu_subgroup_size`).
+
+## Matrix units
+
+`Tile::shapes()` lists the products that a device has instructions for:
+
+| | Shapes (rows x inner x columns) |
+|---|---|
+| Metal | 8 x 8 x 8 of `f32` or `f16` |
+| Vulkan | What the driver reports (`VK_KHR_cooperative_matrix`), of floats and 8-bit integers |
+| HIP on AMD's gfx1200 and gfx1201 | 16 x 16 x 16 of `f16` with sums of `f32`, and of `i8` with sums of `i32` |
+| CUDA from `sm_80` on | 16 x 16 x 8 of `f16` with sums of `f32`, and 16 x 32 x 8 of `i8` with sums of `i32` |
+
+There may be none, and shapes need not be cubes. Tiles are loaded fastest if the numbers that
+are multiplied with each other are neighbours in memory: the rows of the left factor
+(`Tile::load`) and the columns of the right one (`Tile::load_transposed`).
 
 ## The CPU backend
 

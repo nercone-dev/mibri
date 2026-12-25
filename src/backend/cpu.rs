@@ -7,6 +7,7 @@ use crate::compile::native::{Frame, NativeProgram};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target, TextureModel};
+use crate::memory::MemoryStatus;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::alloc::Layout;
 use std::any::Any;
@@ -109,24 +110,6 @@ impl CPUBackend {
             .unwrap_or_else(|| std::env::consts::ARCH.to_owned())
     }
 
-    /// Bytes of memory of the machine, where it is known how to ask.
-    fn memory() -> Option<u64> {
-        #[cfg(target_vendor = "apple")]
-        let memory = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|output| String::from_utf8(output.stdout).ok()?.trim().parse().ok());
-        #[cfg(target_os = "linux")]
-        let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
-            let line = text.lines().find(|line| line.starts_with("MemTotal"))?;
-            line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kib| kib * 1024)
-        });
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-        let memory = None;
-        memory
-    }
-
     fn describe(lanes: u32) -> DeviceInfo {
         DeviceInfo {
             backend: BackendKind::CPU,
@@ -134,7 +117,7 @@ impl CPUBackend {
             name: Self::name(),
             kind: DeviceKind::CPU,
             // A careful guess where it is not known.
-            memory: Self::memory().unwrap_or(4 << 30),
+            memory: MemoryStatus::of_host().map_or(4 << 30, |status| status.total),
             unified_memory: true,
             subgroup_size: lanes,
             max_workgroup_invocations: 1024,
@@ -202,6 +185,10 @@ impl Backend for CPUBackend {
 
     unsafe fn import(&self, pointer: NonNull<u8>, size: u64) -> Result<Arc<dyn Allocation>> {
         Ok(Arc::new(CPUAllocation { pointer, size, location: MemoryLocation::HostRead, _memory: None }))
+    }
+
+    fn memory(&self) -> Result<MemoryStatus> {
+        MemoryStatus::of_host().ok_or_else(|| self.unsupported("way to tell how much memory is left"))
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {

@@ -37,8 +37,8 @@ pub struct Target {
     pub float_atomics: bool,
     /// Matrix tile products the target has instructions for.
     pub tiles: Vec<TileShape>,
-    /// What the address of a tile in a buffer and the bytes from row to row
-    /// must be multiples of.
+    /// What the address of a tile in a buffer and the bytes from row to row (or
+    /// column to column) must be multiples of.
     pub tile_alignment: u32,
     /// Most workgroups along each axis that the device starts at once. Larger
     /// dispatches are split.

@@ -7,6 +7,7 @@ use crate::commands::Fence;
 use crate::device::{BackendKind, DeviceInfo, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
+use crate::memory::MemoryStatus;
 use libloading::Library;
 use std::any::Any;
 use std::collections::VecDeque;
@@ -48,6 +49,7 @@ stream_functions! {
     device_count: "cuDeviceGetCount", "hipGetDeviceCount", (*mut c_int);
     device_name: "cuDeviceGetName", "hipDeviceGetName", (*mut c_char, c_int, c_int);
     device_memory: "cuDeviceTotalMem_v2", "hipDeviceTotalMem", (*mut usize, c_int);
+    memory_left: "cuMemGetInfo_v2", "hipMemGetInfo", (*mut usize, *mut usize);
     unload_module: "cuModuleUnload", "hipModuleUnload", (*mut c_void);
     find_function: "cuModuleGetFunction", "hipModuleGetFunction", (*mut *mut c_void, *mut c_void, *const c_char);
     allocate: "cuMemAlloc_v2", "hipMalloc", (*mut u64, usize);
@@ -345,8 +347,9 @@ impl Drop for StreamProgram {
 /// Turns kernels into something the driver can load.
 pub trait StreamCompiler: Send + Sync {
     /// The code of a module whose entry point is called
-    /// [`Self::ENTRY`](StreamCompiler::entry).
-    fn compile(&self, kernel: &Kernel) -> Result<Vec<u8>>;
+    /// [`Self::ENTRY`](StreamCompiler::entry). If it has to be `fresh`, none
+    /// that was kept from before.
+    fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<Vec<u8>>;
     fn entry(&self) -> &'static str;
 }
 
@@ -436,6 +439,14 @@ impl Backend for StreamBackend {
         }))
     }
 
+    fn memory(&self) -> Result<MemoryStatus> {
+        let functions = self.device.functions()?;
+        let (mut available, mut total) = (0, 0);
+        // SAFETY: writes two numbers.
+        self.device.check(unsafe { (functions.memory_left)(&mut available, &mut total) })?;
+        Ok(MemoryStatus { total: total as u64, available: available as u64 })
+    }
+
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
         let failed = |error: Error| Error::Compile {
             backend: self.info.backend,
@@ -446,12 +457,18 @@ impl Backend for StreamBackend {
             let (size, most) = (kernel.workgroup, self.max_workgroup);
             return Err(Error::Kernel(format!("{}: a workgroup of {size:?}; the device allows {most:?}", kernel.name)));
         }
-        let code = self.compiler.compile(kernel)?;
         let entry = CString::new(self.compiler.entry()).map_err(|e| Error::Kernel(e.to_string()))?;
         let functions = self.device.functions()?;
-        let mut module = null_mut();
-        // SAFETY: the code is complete and, if it is text, ends with a zero.
-        unsafe { self.device.driver.load_module(&mut module, &code) }.map_err(failed)?;
+        let load = |code: Vec<u8>| {
+            let mut module = null_mut();
+            // SAFETY: the code is complete and, if it is text, ends with a zero.
+            unsafe { self.device.driver.load_module(&mut module, &code) }.map(|()| module)
+        };
+        let module = match load(self.compiler.compile(kernel, false)?) {
+            Ok(module) => module,
+            // Code that was kept may no longer suit the driver.
+            Err(_) => load(self.compiler.compile(kernel, true)?).map_err(failed)?,
+        };
         let mut program = StreamProgram { device: self.device.clone(), module, function: null_mut() };
         // SAFETY: the module was just loaded.
         let code = unsafe { (functions.find_function)(&mut program.function, module, entry.as_ptr()) };

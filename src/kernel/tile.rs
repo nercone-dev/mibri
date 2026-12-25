@@ -23,7 +23,12 @@ impl<T> Clone for Tile<T> {
 impl<T> Copy for Tile<T> {}
 
 impl<T: Number> Tile<T> {
-    fn new(role: TileUse, rows: u32, columns: u32) -> Self {
+    fn new(shape: TileShape, role: TileUse, rows: u32, columns: u32) -> Self {
+        Builder::with(|b| {
+            if !b.target().tiles.contains(&shape) {
+                b.error(format!("the device has no matrix unit for {shape:?}"));
+            }
+        });
         let id = Builder::with(|b| b.tile(TileVariable { scalar: T::SCALAR, rows, columns, role }));
         Self { id, of: PhantomData }
     }
@@ -31,19 +36,19 @@ impl<T: Number> Tile<T> {
     /// The left factor of products of this shape.
     pub fn a(shape: TileShape) -> Self {
         Self::expect(shape.a);
-        Self::new(TileUse::A, shape.rows, shape.inner)
+        Self::new(shape, TileUse::A, shape.rows, shape.inner)
     }
 
     /// The right factor of products of this shape.
     pub fn b(shape: TileShape) -> Self {
         Self::expect(shape.b);
-        Self::new(TileUse::B, shape.inner, shape.columns)
+        Self::new(shape, TileUse::B, shape.inner, shape.columns)
     }
 
     /// The sum of products of this shape, zero at first.
     pub fn accumulator(shape: TileShape) -> Self {
         Self::expect(shape.accumulator);
-        let tile = Self::new(TileUse::Accumulator, shape.rows, shape.columns);
+        let tile = Self::new(shape, TileUse::Accumulator, shape.rows, shape.columns);
         tile.clear();
         tile
     }
@@ -77,10 +82,29 @@ impl<T: Number> Tile<T> {
     ///
     /// The whole tile must lie in the memory: it is not checked. In a buffer
     /// its address and the bytes from row to row must be multiples of
-    /// [`Target::tile_alignment`](crate::ir::Target::tile_alignment).
+    /// [`Target::tile_alignment`](crate::ir::Target::tile_alignment), in a
+    /// shared array the bytes before it and from row to row as well.
     pub unsafe fn load(self, memory: View<T>, start: impl IntoIndex, stride: impl IntoValue<u32>) {
+        self.read(memory, start, stride, false);
+    }
+
+    /// Reads the tile, whose columns are `stride` elements apart, the first
+    /// one at `start`. The elements of a column are neighbours.
+    ///
+    /// Factors are read fastest if what is multiplied with each other are
+    /// neighbours: the rows of `a` ([`load`](Self::load)) and the columns of
+    /// `b` (this).
+    ///
+    /// # Safety
+    ///
+    /// As for [`load`](Self::load), with columns for rows.
+    pub unsafe fn load_transposed(self, memory: View<T>, start: impl IntoIndex, stride: impl IntoValue<u32>) {
+        self.read(memory, start, stride, true);
+    }
+
+    fn read(self, memory: View<T>, start: impl IntoIndex, stride: impl IntoValue<u32>, transposed: bool) {
         let (place, stride) = (Self::place(memory, start), stride.into_value().id());
-        Builder::with(|b| b.push(Statement::TileLoad { tile: self.id, place, stride }));
+        Builder::with(|b| b.push(Statement::TileLoad { tile: self.id, place, stride, transposed }));
     }
 
     /// Writes the tile.
@@ -89,13 +113,38 @@ impl<T: Number> Tile<T> {
     ///
     /// As for [`load`](Self::load).
     pub unsafe fn store(self, memory: View<T>, start: impl IntoIndex, stride: impl IntoValue<u32>) {
+        self.write(memory, start, stride, false);
+    }
+
+    /// Writes the tile column after column.
+    ///
+    /// # Safety
+    ///
+    /// As for [`load_transposed`](Self::load_transposed).
+    pub unsafe fn store_transposed(self, memory: View<T>, start: impl IntoIndex, stride: impl IntoValue<u32>) {
+        self.write(memory, start, stride, true);
+    }
+
+    fn write(self, memory: View<T>, start: impl IntoIndex, stride: impl IntoValue<u32>, transposed: bool) {
         let (place, stride) = (Self::place(memory, start), stride.into_value().id());
-        Builder::with(|b| b.push(Statement::TileStore { tile: self.id, place, stride }));
+        Builder::with(|b| b.push(Statement::TileStore { tile: self.id, place, stride, transposed }));
     }
 
     /// `self += a * b`
+    ///
+    /// Sums of integers wrap around.
     pub fn add_product<A: Number, B: Number>(self, a: Tile<A>, b: Tile<B>) {
         Builder::with(|builder| {
+            let tile = |id: TileID| builder.kernel().tiles[id.0 as usize];
+            let (sum, left, right) = (tile(self.id), tile(a.id), tile(b.id));
+            let exists = builder.target().tiles.iter().any(|shape| {
+                (shape.a, shape.b, shape.accumulator) == (left.scalar, right.scalar, sum.scalar)
+                    && [shape.rows, shape.inner] == [left.rows, left.columns]
+                    && [shape.inner, shape.columns] == [right.rows, right.columns]
+            });
+            if !exists {
+                builder.error("the device has no matrix unit for a product of these tiles");
+            }
             builder.push(Statement::TileMultiply { accumulator: self.id, a: a.id, b: b.id });
         });
     }
