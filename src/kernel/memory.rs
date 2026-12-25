@@ -1,6 +1,7 @@
 use super::{Argument, Element, Expr, Flow, IntoValue, KernelType, Leaf, Merge, Number, Staged, Vector};
 use crate::ir::{
-    Access, Address, AtomicOp, AtomicPlace, BinaryOp, Builder, LocalID, Op, Root, Scalar, SharedID, Statement, ValueID,
+    Access, Address, AtomicOp, AtomicPlace, BinaryOp, Builder, Constant, LocalID, Op, Root, Scalar, SharedID,
+    Statement, ValueID,
 };
 use crate::program::Invocation;
 use bytemuck::{Pod, Zeroable};
@@ -24,6 +25,8 @@ pub struct PlaceBase {
     pub(crate) root: PlaceRoot,
     /// The first of the root's leaves this place covers.
     pub(crate) leaf: u32,
+    /// The kernel it belongs to, see [`Builder::serial`].
+    pub(crate) kernel: u64,
 }
 
 impl PlaceBase {
@@ -33,7 +36,7 @@ impl PlaceBase {
             PlaceRoot::Buffer(address) => PlaceRoot::Buffer(Address { offset: address.offset + offset, ..address }),
             root => root,
         };
-        Self { root, leaf: self.leaf + leaf as u32 }
+        Self { root, leaf: self.leaf + leaf as u32, ..self }
     }
 
     fn load(self, index: usize, leaf: Leaf) -> ValueID {
@@ -43,7 +46,10 @@ impl PlaceBase {
             PlaceRoot::Shared { first, index } => Op::LoadShared { id: SharedID(first.0 + part.leaf), index },
             PlaceRoot::Local { first, index } => Op::LoadLocal { id: LocalID(first.0 + part.leaf), index },
         };
-        Builder::with(|b| b.emit(leaf.scalar, op))
+        Builder::with(|b| {
+            b.expect_own(self.kernel);
+            b.emit(leaf.scalar, op)
+        })
     }
 
     fn store(self, index: usize, leaf: Leaf, value: ValueID) {
@@ -58,6 +64,7 @@ impl PlaceBase {
             }
         };
         Builder::with(|b| {
+            b.expect_own(self.kernel);
             if let Statement::Store { address: Address { root: Root::Parameter(parameter), .. }, .. } = statement
                 && let Some(crate::ir::Parameter::Buffer { access: Access::Read, .. }) =
                     b.kernel().parameters.get(parameter as usize)
@@ -82,7 +89,8 @@ pub unsafe trait Variable: Copy + 'static {
     fn get(&self) -> <Self::Type as KernelType>::Value {
         let leaves: Vec<_> =
             Self::Type::leaf_list().into_iter().enumerate().map(|(i, leaf)| self.base().load(i, leaf)).collect();
-        Self::Type::from_leaves(&leaves)
+        // SAFETY: the place holds a value of the type.
+        unsafe { Self::Type::from_leaves(&leaves) }
     }
 
     fn set(&self, value: impl IntoValue<Self::Type>) {
@@ -219,6 +227,7 @@ impl<T: AtomicNumber> Place<T> {
     }
 
     fn atomic_place(self) -> AtomicPlace {
+        Builder::with(|b| b.expect_own(self.base.kernel));
         match self.base.root {
             PlaceRoot::Buffer(address) => {
                 Builder::with(|b| {
@@ -358,6 +367,8 @@ pub struct View<T> {
     /// Elements skipped, for a part of a buffer.
     start: Option<ValueID>,
     length: ValueID,
+    /// The kernel it belongs to, see [`Builder::serial`].
+    kernel: u64,
     of: PhantomData<fn() -> T>,
 }
 
@@ -377,36 +388,58 @@ impl<T> Clone for View<T> {
 impl<T> Copy for View<T> {}
 
 impl<T: KernelType> View<T> {
+    fn new(b: &Builder, root: ViewRoot, length: ValueID) -> Self {
+        Self { root, start: None, length, kernel: b.serial(), of: PhantomData }
+    }
+
     /// Adds a buffer parameter to the kernel being built.
     pub fn parameter(access: Access) -> Self
     where
         T: Element,
     {
         Builder::with(|b| {
-            let index = b.buffer_parameter(size_of::<T>() as u32, access);
-            let crate::ir::Parameter::Buffer { offset, .. } = b.kernel().parameters[index as usize] else {
-                unreachable!("a buffer parameter was just added")
-            };
+            let (index, offset) = b.buffer_parameter(size_of::<T>() as u32, align_of::<T>() as u32, access);
             let length = b.emit(Scalar::U32, Op::Argument(offset + 8));
-            Self { root: ViewRoot::Buffer(Root::Parameter(index)), start: None, length, of: PhantomData }
+            Self::new(b, ViewRoot::Buffer(Root::Parameter(index)), length)
         })
     }
 
     /// An array shared by the workgroup, with undefined contents.
     pub fn shared(length: u32) -> Self {
+        const { assert!(T::PLAIN, "textures and samplers cannot be in shared memory") };
         let leaves = T::leaf_list();
         Builder::with(|b| {
             let ids: Vec<_> = leaves.iter().map(|leaf| b.shared(leaf.scalar, length)).collect();
-            Self { root: ViewRoot::Shared(ids[0]), start: None, length: b.u32(length), of: PhantomData }
+            let length = b.u32(length);
+            Self::new(b, ViewRoot::Shared(ids[0]), length)
         })
     }
 
-    /// An array of the invocation, with undefined contents.
+    /// An array of the invocation, whose elements are zero.
     pub fn private(length: u32) -> Self {
+        const { assert!(T::PLAIN, "textures and samplers need a value: use `Flow::array`") };
+        let array = Self::unfilled(length);
+        let zeros: Vec<_> = T::leaf_list()
+            .iter()
+            .map(|leaf| Builder::with(|b| b.constant(Constant { scalar: leaf.scalar, bits: 0 })))
+            .collect();
+        // SAFETY: the type is plain.
+        array.fill(length, unsafe { T::from_leaves(&zeros) });
+        array
+    }
+
+    /// Sets the `length` elements of the array.
+    pub(super) fn fill(self, length: u32, value: T::Value) {
+        Flow::for_each(Flow::range::<u32>(0, length), |i| self.at(i).set(value));
+    }
+
+    /// An array of the invocation, with undefined contents.
+    pub(super) fn unfilled(length: u32) -> Self {
         let leaves = T::leaf_list();
         Builder::with(|b| {
             let ids: Vec<_> = leaves.iter().map(|leaf| b.local(leaf.scalar, Some(length))).collect();
-            Self { root: ViewRoot::Local(ids[0]), start: None, length: b.u32(length), of: PhantomData }
+            let length = b.u32(length);
+            Self::new(b, ViewRoot::Local(ids[0]), length)
         })
     }
 
@@ -422,6 +455,7 @@ impl<T: KernelType> View<T> {
     pub fn at(self, index: impl IntoIndex) -> T::Place {
         let index = index.into_index().id();
         let root = Builder::with(|b| {
+            b.expect_own(self.kernel);
             let inside = match b.constant_of(self.length) {
                 Some(length) => (b.maximum(index) as u64) < length.bits,
                 None => false,
@@ -441,7 +475,7 @@ impl<T: KernelType> View<T> {
             }
         });
         // SAFETY: the elements have the type `T`, and the index is checked.
-        unsafe { T::place(PlaceBase { root, leaf: 0 }) }
+        unsafe { T::place(PlaceBase { root, leaf: 0, kernel: self.kernel }) }
     }
 
     fn clamped(self, b: &mut Builder, index: ValueID, checked: bool) -> ValueID {
@@ -461,7 +495,10 @@ impl<T: KernelType> View<T> {
             Builder::with(|b| b.error("only a buffer can be sliced"));
             return self;
         }
-        let checked = Builder::with(|b| b.is_checked());
+        let checked = Builder::with(|b| {
+            b.expect_own(self.kernel);
+            b.is_checked()
+        });
         let (start, length) = if checked {
             let all = self.len().cast::<u64>();
             let start = start.min(all);
@@ -520,7 +557,7 @@ unsafe impl<T: Element> KernelType for Pointer<T> {
         out.push(Leaf { scalar: Scalar::U64, offset });
     }
 
-    fn from_leaves(leaves: &[ValueID]) -> PointerValue<T> {
+    unsafe fn from_leaves(leaves: &[ValueID]) -> PointerValue<T> {
         PointerValue { address: Expr::new(leaves[0]), of: PhantomData }
     }
 
@@ -576,15 +613,15 @@ impl<T: Element> Staged for PointerValue<T> {
 impl<T> Merge for PointerValue<T> {
     type Slot = Place<u64>;
 
-    fn reserve(&self) -> Place<u64> {
-        self.address.reserve()
+    fn reserve() -> Place<u64> {
+        Expr::<u64>::reserve()
     }
 
     fn store(self, slot: &Place<u64>) {
         self.address.store(slot);
     }
 
-    fn load(slot: &Place<u64>) -> Self {
+    unsafe fn load(slot: &Place<u64>) -> Self {
         Self { address: slot.get(), of: PhantomData }
     }
 }
@@ -606,11 +643,7 @@ impl<T: Element> PointerValue<T> {
     /// When the kernel runs, the pointer must lead to that many elements (at
     /// least one) of a live buffer that the invocation was told it uses.
     pub unsafe fn view(self, length: impl IntoValue<u32>) -> View<T> {
-        View {
-            root: ViewRoot::Buffer(Root::Pointer(self.address.id())),
-            start: None,
-            length: length.into_value().id(),
-            of: PhantomData,
-        }
+        let length = length.into_value().id();
+        Builder::with(|b| View::new(b, ViewRoot::Buffer(Root::Pointer(self.address.id())), length))
     }
 }

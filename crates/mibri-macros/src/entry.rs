@@ -3,7 +3,7 @@ use proc_macro2::{Ident, Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Attribute, Error, Expr, FnArg, GenericParam, ItemFn, Pat, Result, ReturnType, Type};
+use syn::{Attribute, Error, Expr, FnArg, ItemFn, Pat, Result, ReturnType, Type};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Stage {
@@ -50,6 +50,16 @@ impl Marker {
     fn has(attributes: &[Attribute], name: &str) -> bool {
         attributes.iter().any(|a| a.path().is_ident(name))
     }
+
+    /// Refuses the attributes of a parameter that mean nothing: a mistake in
+    /// `#[constant]` would be silent otherwise.
+    fn check(attributes: &[Attribute]) -> Result<()> {
+        let known = |a: &&Attribute| ["constant", "input", "allow", "expect"].iter().any(|n| a.path().is_ident(n));
+        match attributes.iter().find(|a| !known(a)) {
+            Some(unknown) => Err(Error::new(unknown.span(), "this attribute has no meaning on a parameter")),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Entry {
@@ -85,23 +95,10 @@ impl Entry {
         let mut declarations = TokenStream::new();
         let returns = if self.stage == Stage::Compute { Return::Kernel } else { Return::Shader };
         let mut translator = Translator::new(returns);
-        for generic in &sig.generics.params {
-            match generic {
-                GenericParam::Type(ty) => {
-                    let ident = &ty.ident;
-                    keys.extend(quote! {
-                        #invocation.constant(&::core::any::type_name::<#ident>());
-                        #invocation.constant(&::core::any::TypeId::of::<#ident>());
-                    });
-                }
-                GenericParam::Const(constant) => {
-                    let ident = &constant.ident;
-                    keys.extend(quote!(#invocation.constant(&#ident);));
-                }
-                GenericParam::Lifetime(lifetime) => {
-                    return Err(Error::new(lifetime.span(), "a kernel has no lifetimes"));
-                }
-            }
+        // The type of the body's closure tells apart what types and constants
+        // the kernel is generic over, so they are no part of the key's text.
+        if let Some(lifetime) = sig.generics.lifetimes().next() {
+            return Err(Error::new(lifetime.span(), "a kernel has no lifetimes"));
         }
         for input in &sig.inputs {
             let FnArg::Typed(input) = input else {
@@ -110,8 +107,9 @@ impl Entry {
             let Pat::Ident(pattern) = &*input.pat else {
                 return Err(Error::new(input.pat.span(), "a parameter of a kernel needs a plain name"));
             };
-            let (ident, ty) = (&pattern.ident, &*input.ty);
+            let (ident, ty) = (&pattern.ident, Types::plain(&input.ty));
             let span = input.span();
+            Marker::check(&input.attrs)?;
             if Marker::has(&input.attrs, "constant") {
                 parameters.extend(quote!(#ident: #ty,));
                 keys.extend(quote!(#invocation.constant(&#ident);));
@@ -212,7 +210,11 @@ pub fn expand_function(function: syn::ImplItemFn) -> Result<TokenStream> {
             parameters.extend(quote!(#input,));
             continue;
         };
-        let (pattern, ty) = (&input.pat, &*input.ty);
+        let (pattern, ty) = (&input.pat, Types::plain(&input.ty));
+        Marker::check(&input.attrs)?;
+        if Marker::has(&input.attrs, "input") {
+            return Err(Error::new(input.span(), "only a fragment shader has an `#[input]`"));
+        }
         let Pat::Ident(name) = &**pattern else {
             return Err(Error::new(pattern.span(), "a parameter needs a plain name"));
         };
@@ -251,6 +253,7 @@ pub fn expand_function(function: syn::ImplItemFn) -> Result<TokenStream> {
         }
     }
     let body = translator.block(block)?;
+    let leaves = Translator::block_leaves(block);
     let (output, body) = match &sig.output {
         ReturnType::Default if translator.returned => {
             (TokenStream::new(), quote!(::mibri::kernel::Flow::procedure(|| { #body });))
@@ -264,6 +267,12 @@ pub fn expand_function(function: syn::ImplItemFn) -> Result<TokenStream> {
             }
             let body = if is_tuple {
                 quote!({ #body })
+            } else if leaves && translator.returned {
+                // `return` set the result, so the one at the end is not used.
+                quote!(::mibri::kernel::Flow::function::<#ty>(|#result| {
+                    let () = { #body };
+                    ::mibri::kernel::Variable::get(&#result)
+                }))
             } else if translator.returned {
                 quote!(::mibri::kernel::Flow::function::<#ty>(|#result| {
                     ::mibri::kernel::IntoValue::<#ty>::into_value({ #body })
@@ -280,6 +289,7 @@ pub fn expand_function(function: syn::ImplItemFn) -> Result<TokenStream> {
         #(#attrs)*
         #[allow(clippy::let_unit_value, clippy::redundant_locals, unused_braces, unused_parens, clippy::too_many_arguments)]
         #vis #safety fn #name #generics(#parameters) #output #conditions {
+            let _entered = ::mibri::kernel::Flow::enter();
             #declarations
             #body
         }

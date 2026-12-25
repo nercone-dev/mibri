@@ -43,7 +43,11 @@ because some drivers crash when a process exits with work still running.
 | `buffer.cast::<U>()` | The same memory as elements of another type |
 | `buffer.mapped()` | Where the host can reach the memory itself, if it can |
 
-A buffer's memory is freed when no handle is left and no submitted work uses it.
+A buffer's memory is freed when no handle is left and no submitted work uses it. Mibri
+notices that work is done when more is submitted or waited for, and when memory runs out.
+Algorithms, and draws on devices without rendering hardware, keep memory for the next time, up
+to `DeviceOptions::kept_memory` (512 MiB by default), and uploads up to 16 MiB. All that is given
+back before a buffer or texture is refused for want of memory.
 
 `MemoryLocation::Device` is the default and right for nearly everything. `HostWrite`
 is memory of the host that the device reads: for data that changes for each piece of
@@ -149,7 +153,8 @@ writes: it makes those wait that depend on each other, and lets the others overl
 
 The size of a dispatch is a number of invocations (`1000`, `[64, 64]`), a number of
 workgroups (`Dispatch::Groups`), or in a buffer that the device itself wrote
-(`Dispatch::Indirect`).
+(`Dispatch::Indirect`). The latter cannot be divided: groups beyond `Target::max_groups` along
+an axis, 65535 with some devices, are left out.
 
 `submit` returns at once. Its `Fence` tells when the work is done, and gives the
 error if it failed. `Buffer::read` waits by itself.

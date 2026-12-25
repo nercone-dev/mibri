@@ -252,45 +252,44 @@ pub struct Pass<'a> {
 
 impl<'a> Pass<'a> {
     pub(crate) fn new(device: &'a Device, targets: &Targets<'a>) -> Result<Self> {
-        let fail = |message: &str| Err::<Self, _>(Error::Invalid(format!("render pass: {message}")));
-        let refuse = |message: &str| Err::<(), _>(Error::Invalid(format!("render pass: {message}")));
+        let refused = |message: &str| Error::Invalid(format!("render pass: {message}"));
         if targets.misplaced {
-            return fail("`resolve` belongs to the colour target before it, but there is none");
+            return Err(refused("`resolve` belongs to the colour target before it, but there is none"));
         }
         let mut size = None;
         let mut samples = None;
         let mut check = |texture: &Texture, level: u32, layer: u32| {
             let descriptor = texture.descriptor();
             if !descriptor.usage.target {
-                return refuse("a target needs `TextureDescriptor::target`");
+                return Err(refused("a target needs `TextureDescriptor::target`"));
             }
             if level >= descriptor.levels || layer >= descriptor.depth {
-                return refuse("a target has no such level or layer");
+                return Err(refused("a target has no such level or layer"));
             }
             let [width, height, _] = descriptor.extent(level);
             if *size.get_or_insert([width, height]) != [width, height] {
-                return refuse("the targets have different sizes");
+                return Err(refused("the targets have different sizes"));
             }
             if *samples.get_or_insert(descriptor.samples) != descriptor.samples {
-                return refuse("the targets have different numbers of samples");
+                return Err(refused("the targets have different numbers of samples"));
             }
             Ok(())
         };
         for target in &targets.colors {
             check(target.texture, target.level, target.layer)?;
             if target.texture.descriptor().format.is_depth() {
-                return fail("a depth texture cannot take colours");
+                return Err(refused("a depth texture cannot take colours"));
             }
             if let Some(resolve) = target.resolve {
                 let (from, to) = (target.texture.descriptor(), resolve.descriptor());
                 if from.samples == 1 || to.samples != 1 || to.format != from.format || !to.usage.target {
-                    return fail("samples are resolved into a target of the same format with one sample");
+                    return Err(refused("samples are resolved into a target of the same format with one sample"));
                 }
                 if [to.width, to.height] != [from.width, from.height] {
-                    return fail("samples are resolved into a target of the same size");
+                    return Err(refused("samples are resolved into a target of the same size"));
                 }
                 if from.format.is_float32() && !device.info().float32_filter {
-                    return fail("the device cannot resolve samples of 32-bit floats");
+                    return Err(refused("the device cannot resolve samples of 32-bit floats"));
                 }
             }
         }
@@ -302,23 +301,23 @@ impl<'a> Pass<'a> {
             a.is(b) && a_level == b_level && a_layer == b_layer
         };
         if parts.iter().enumerate().any(|(i, part)| parts[..i].iter().any(|other| is_same(part, other))) {
-            return fail("a level of a texture can only be one target");
+            return Err(refused("a level of a texture can only be one target"));
         }
         if let Some((_, Load::Clear(depth))) = targets.depth
             && !(0.0..=1.0).contains(&depth)
         {
-            return fail("depth is cleared to a value from 0 to 1");
+            return Err(refused("depth is cleared to a value from 0 to 1"));
         }
         if let Some((texture, _)) = targets.depth {
             check(texture, 0, 0)?;
             if !texture.descriptor().format.is_depth() {
-                return fail("the depth target has no depth format");
+                return Err(refused("the depth target has no depth format"));
             }
         }
         if targets.colors.len() > 4 {
-            return fail("at most four colour targets");
+            return Err(refused("at most four colour targets"));
         }
-        let (Some(size), Some(samples)) = (size, samples) else { return fail("no targets") };
+        let (Some(size), Some(samples)) = (size, samples) else { return Err(refused("no targets")) };
         Ok(Self {
             device,
             targets: targets.clone(),
@@ -431,14 +430,14 @@ impl<'a> Pass<'a> {
             resources.push((Resource::Texture(texture.memory.clone()), Access::ReadWrite));
         }
         let mut draws = Vec::with_capacity(self.draws.len());
-        for draw in self.draws {
+        for mut draw in self.draws {
             let program = self.device.pipeline(&draw.vertex, &draw.fragment, &state(draw.state))?;
             resources.extend(draw.vertex.resources.iter().chain(&draw.fragment.resources).cloned());
             let size = Some([self.size[0], self.size[1], 1]);
             draws.push(Draw {
                 program,
-                vertex_arguments: draw.vertex.arguments(size, [0; 3]),
-                fragment_arguments: draw.fragment.arguments(size, [0; 3]),
+                vertex_arguments: std::mem::take(draw.vertex.arguments(size, [0; 3])),
+                fragment_arguments: std::mem::take(draw.fragment.arguments(size, [0; 3])),
                 vertices: draw.vertices,
                 instances: draw.instances,
                 scissor: draw.scissor,

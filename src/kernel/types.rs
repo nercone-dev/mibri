@@ -19,6 +19,10 @@ pub struct Leaf {
 /// without overlapping, and always the same ones. `from_leaves`, `to_leaves`
 /// and `place` must follow that order.
 pub unsafe trait KernelType: Copy + Send + Sync + 'static {
+    /// Whether any bits make a value of the type that is safe to use. Those of
+    /// textures and samplers are not: they have to come from an argument.
+    const PLAIN: bool = true;
+
     /// What a value of the type is inside a kernel.
     type Value: Copy + IntoValue<Self> + super::Merge + Staged<Type = Self> + 'static;
     /// What a variable or buffer element of the type is inside a kernel.
@@ -27,7 +31,12 @@ pub unsafe trait KernelType: Copy + Send + Sync + 'static {
     /// Lists the scalars of the type, the first at `offset`.
     fn leaves(offset: u32, out: &mut Vec<Leaf>);
     /// The value made of one value per leaf.
-    fn from_leaves(leaves: &[ValueID]) -> Self::Value;
+    ///
+    /// # Safety
+    ///
+    /// The leaves must be those of a value of the type, unless it is
+    /// [`PLAIN`](Self::PLAIN).
+    unsafe fn from_leaves(leaves: &[ValueID]) -> Self::Value;
     /// The leaves of a value.
     fn to_leaves(value: &Self::Value, out: &mut Vec<ValueID>);
     /// # Safety
@@ -70,7 +79,8 @@ pub trait Argument: KernelType {
             let offset = b.data_parameter(size_of::<Self>() as u32, align_of::<Self>() as u32);
             leaves.iter().map(|leaf| b.emit(leaf.scalar, Op::Argument(offset + leaf.offset))).collect()
         });
-        Self::from_leaves(&ids)
+        // SAFETY: the caller of the kernel gave a value of the type.
+        unsafe { Self::from_leaves(&ids) }
     }
 }
 
@@ -123,7 +133,7 @@ macro_rules! primitive {
                 out.push(Leaf { scalar: Scalar::$scalar, offset });
             }
 
-            fn from_leaves(leaves: &[ValueID]) -> Self::Value {
+            unsafe fn from_leaves(leaves: &[ValueID]) -> Self::Value {
                 Expr::new(leaves[0])
             }
 

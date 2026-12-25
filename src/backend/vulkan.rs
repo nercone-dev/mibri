@@ -15,7 +15,7 @@ use crate::memory::MemoryStatus;
 use crate::render::{Blend, Cull, DepthCompare, PipelineState, Topology};
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
 use ash::vk;
-use context::{Abilities, Context, Instance};
+use context::{Abilities, Context, Instance, Resident};
 use queue::VulkanQueue;
 use std::any::Any;
 use std::collections::HashMap;
@@ -83,7 +83,7 @@ impl VulkanAllocation {
                 size,
             };
             let requirements = device.get_buffer_memory_requirements(buffer);
-            let memory = context.allocate(requirements, location, Some(buffer))?;
+            let memory = context.allocate(requirements, location, Resident::Buffer(buffer))?;
             // Memory of a discrete GPU may be mapped, but reading it is slow.
             let coherent = memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT);
             if coherent && (location != MemoryLocation::Device || context.abilities.info.unified_memory) {
@@ -105,6 +105,9 @@ impl VulkanAllocation {
         let alignment = context.abilities.import_alignment;
         if alignment == 0 {
             return Err(Error::Unavailable("Vulkan cannot import memory of the host on this device".to_owned()));
+        }
+        if size > context.abilities.info.max_allocation {
+            return Err(Error::OutOfMemory { bytes: size });
         }
         if !(pointer.as_ptr() as u64).is_multiple_of(alignment) || !size.is_multiple_of(alignment) || size == 0 {
             return Err(Error::Invalid(format!(
@@ -138,7 +141,11 @@ impl VulkanAllocation {
                 location: MemoryLocation::HostRead,
                 size,
             };
-            let types = device.get_buffer_memory_requirements(buffer).memory_type_bits & properties.memory_type_bits;
+            let requirements = device.get_buffer_memory_requirements(buffer);
+            if requirements.size > size {
+                return Err(Error::Unavailable(format!("the device needs {} bytes for {size}", requirements.size)));
+            }
+            let types = requirements.memory_type_bits & properties.memory_type_bits;
             let known = functions.get_physical_device_memory_properties(context.physical);
             let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let ty = (0..known.memory_type_count)
@@ -211,8 +218,8 @@ pub struct VulkanTexture {
     aspect: vk::ImageAspectFlags,
     /// The layout between uses.
     home: vk::ImageLayout,
-    /// Whether the image has no layout yet.
-    fresh: AtomicBool,
+    /// What gives the image its first layout.
+    begun: Option<(Arc<VulkanQueue>, u64)>,
     views: Vec<vk::ImageView>,
     /// Views of single levels and layers, made when they are drawn to.
     targets: Mutex<HashMap<(u32, u32), vk::ImageView>>,
@@ -239,13 +246,19 @@ impl VulkanTexture {
             format: VulkanBackend::format(format),
             aspect: if format.is_depth() { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
             home,
-            fresh: AtomicBool::new(true),
+            begun: None,
             views: Vec::new(),
             targets: Mutex::default(),
             sampled: Vec::new(),
             storage: None,
             gone: AtomicBool::new(false),
         }
+    }
+
+    /// Gives the image its first layout, before anyone uses it.
+    fn begin(&mut self, beginner: &Arc<VulkanQueue>) -> Result<()> {
+        self.begun = Some((beginner.clone(), beginner.begin(self)?));
+        Ok(())
     }
 
     fn view(&self, ty: vk::ImageViewType, range: vk::ImageSubresourceRange) -> Result<vk::ImageView> {
@@ -289,6 +302,11 @@ impl VulkanTexture {
 
 impl Drop for VulkanTexture {
     fn drop(&mut self) {
+        if let Some((beginner, submission)) = self.begun.take() {
+            // Done long ago, unless nobody used the texture. If the device is
+            // lost, the work is over, too.
+            let _ = beginner.wait(submission, None);
+        }
         for slot in &self.sampled {
             self.context.unbind(SPIRVWriter::TEXTURES, *slot);
         }
@@ -398,6 +416,8 @@ impl Drop for Module<'_> {
 
 pub struct VulkanBackend {
     context: Arc<Context>,
+    /// Gives textures their first layout.
+    beginner: Arc<VulkanQueue>,
 }
 
 impl VulkanBackend {
@@ -412,10 +432,15 @@ impl VulkanBackend {
         let missing = || Error::Unavailable(format!("there is no Vulkan device {index}"));
         let device = instance.devices().get(index).copied().ok_or_else(missing)?;
         let abilities = Abilities::of(&instance, device, index, checked).ok_or_else(missing)?;
-        Ok(Self { context: Context::new(instance, device, abilities, options.memory_block)? })
+        let context = Context::new(instance, device, abilities, options.memory_block)?;
+        let beginner = Arc::new(VulkanQueue::new(context.clone(), QueueKind::General, None)?);
+        Ok(Self { context, beginner })
     }
 
     fn refused(name: &str, error: vk::Result) -> Error {
+        if error == vk::Result::ERROR_DEVICE_LOST {
+            return Context::error(error);
+        }
         Error::Compile { backend: BackendKind::Vulkan, kernel: name.to_owned(), message: error.to_string() }
     }
 
@@ -519,7 +544,7 @@ impl Backend for VulkanBackend {
     }
 
     fn queue(&self, kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
-        Ok(Arc::new(VulkanQueue::new(self.context.clone(), kind)?))
+        Ok(Arc::new(VulkanQueue::new(self.context.clone(), kind, Some(self.beginner.clone()))?))
     }
 
     fn texture(&self, texture: &TextureDescriptor) -> Result<Arc<dyn TextureObject>> {
@@ -588,7 +613,7 @@ impl Backend for VulkanBackend {
             let image = context.device.create_image(&info, None).map_err(Context::error)?;
             let mut object = VulkanTexture::new(context, image, true, texture.format, home);
             let requirements = context.device.get_image_memory_requirements(image);
-            let memory = context.allocate(requirements, MemoryLocation::Device, None)?;
+            let memory = context.allocate(requirements, MemoryLocation::Device, Resident::Image(image))?;
             let bound = context.device.bind_image_memory(image, memory.memory(), memory.offset());
             object.memory = Some(memory);
             bound.map_err(Context::error)?;
@@ -611,6 +636,7 @@ impl Backend for VulkanBackend {
                 object.views.push(view);
                 object.storage = Some(context.bind_image(SPIRVWriter::STORAGE, view, home)?);
             }
+            object.begin(&self.beginner)?;
             Ok(Arc::new(object))
         }
     }
@@ -636,7 +662,7 @@ impl Backend for VulkanBackend {
             .address_mode_v(mode(sampler.address[1]))
             .address_mode_w(mode(sampler.address[2]))
             .min_lod(sampler.levels.0)
-            .max_lod(sampler.levels.1.max(sampler.levels.0));
+            .max_lod(sampler.levels.1);
         // SAFETY: the structure lives until after the call.
         let object = unsafe { self.context.device.create_sampler(&info, None) }.map_err(Context::error)?;
         let mut sampler = VulkanSampler { context: self.context.clone(), sampler: object, slot: None };
@@ -727,7 +753,7 @@ impl Backend for VulkanBackend {
         window: raw_window_handle::RawWindowHandle,
     ) -> Result<Box<dyn super::SurfaceObject>> {
         // SAFETY: passed on to the caller.
-        Ok(Box::new(unsafe { surface::VulkanSurface::new(&self.context, display, window) }?))
+        Ok(Box::new(unsafe { surface::VulkanSurface::new(&self.beginner, display, window) }?))
     }
 
     fn as_any(&self) -> &dyn Any {

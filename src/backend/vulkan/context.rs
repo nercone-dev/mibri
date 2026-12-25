@@ -95,7 +95,6 @@ impl Instance {
             ash::khr::wayland_surface::NAME,
             ash::khr::win32_surface::NAME,
             ash::khr::android_surface::NAME,
-            ash::ext::headless_surface::NAME,
         ]
     }
 
@@ -132,6 +131,8 @@ pub struct Abilities {
     pub import_alignment: u64,
     float_atomics: [bool; 2],
     full_indices: bool,
+    /// Whether descriptors can change while work runs that does not use them.
+    updates_unused: bool,
 }
 
 impl Abilities {
@@ -321,9 +322,13 @@ impl Abilities {
                 ],
                 independent_floats: true,
                 maximal_reconvergence: has(reconvergence.shader_maximal_reconvergence),
-                shared_float_atomics: float_atomics[1],
+                // As for buffers: kernels are written for both or none.
+                shared_float_atomics: float_atomics == [true; 2],
             }
-            .settled([floats.denorm_behavior_independence, floats.rounding_mode_independence]);
+            .settled(
+                [floats.rounding_mode_independence, floats.denorm_behavior_independence],
+                [float16, true, has(core.shader_float64)],
+            );
             let target = Target {
                 backend: BackendKind::Vulkan,
                 checked,
@@ -365,6 +370,7 @@ impl Abilities {
                 import_alignment: import.min_imported_host_pointer_alignment,
                 float_atomics,
                 full_indices: has(core.full_draw_index_uint32),
+                updates_unused: has(v12.descriptor_binding_update_unused_while_pending),
             })
         }
     }
@@ -411,17 +417,29 @@ impl Abilities {
 
 impl SPIRVOptions {
     /// Leaves out what the driver only allows in combinations it does not
-    /// have.
-    fn settled(mut self, independence: [vk::ShaderFloatControlsIndependence; 2]) -> Self {
-        if independence == [vk::ShaderFloatControlsIndependence::ALL; 2] {
-            return self;
-        }
-        self.independent_floats = false;
-        for allowed in [&mut self.special_values, &mut self.rounding, &mut self.subnormals] {
-            *allowed = [*allowed == [true; 3]; 3];
+    /// have: rounding and subnormals, in this order, of the types that exist.
+    /// (Special values are always independent.)
+    fn settled(mut self, independence: [vk::ShaderFloatControlsIndependence; 2], exists: [bool; 3]) -> Self {
+        self.independent_floats = independence == [vk::ShaderFloatControlsIndependence::ALL; 2];
+        for (allowed, independence) in [&mut self.rounding, &mut self.subnormals].into_iter().zip(independence) {
+            // Types that have to do the same.
+            let equal: &[usize] = match independence {
+                vk::ShaderFloatControlsIndependence::ALL => &[],
+                vk::ShaderFloatControlsIndependence::TYPE_32_ONLY => &[0, 2],
+                _ => &[0, 1, 2],
+            };
+            let all = equal.iter().filter(|i| exists[**i]).all(|i| allowed[*i]);
+            equal.iter().for_each(|i| allowed[*i] = all && exists[*i]);
         }
         self
     }
+}
+
+/// What memory is allocated for.
+#[derive(Clone, Copy)]
+pub enum Resident {
+    Buffer(vk::Buffer),
+    Image(vk::Image),
 }
 
 /// The queues of a kind.
@@ -457,9 +475,6 @@ pub struct Context {
 }
 
 impl Context {
-    const BINDING_FLAGS: vk::DescriptorBindingFlags = vk::DescriptorBindingFlags::from_raw(
-        vk::DescriptorBindingFlags::PARTIALLY_BOUND.as_raw() | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_raw(),
-    );
     pub const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
         vk::ShaderStageFlags::COMPUTE.as_raw()
             | vk::ShaderStageFlags::VERTEX.as_raw()
@@ -540,6 +555,7 @@ impl Context {
                 .shader_sampled_image_array_non_uniform_indexing(true)
                 .shader_storage_image_array_non_uniform_indexing(true)
                 .descriptor_binding_partially_bound(true)
+                .descriptor_binding_update_unused_while_pending(abilities.updates_unused)
                 .descriptor_binding_sampled_image_update_after_bind(true)
                 .descriptor_binding_storage_image_update_after_bind(true)
                 .shader_subgroup_extended_types(true)
@@ -624,9 +640,17 @@ impl Context {
         }
     }
 
+    fn binding_flags(&self) -> [vk::DescriptorBindingFlags; 3] {
+        let mut flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+        if self.abilities.updates_unused {
+            flags |= vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+        }
+        [flags; 3]
+    }
+
     /// As many descriptors as one set can have on this device, up to `counts`.
     fn supported_descriptors(&self, types: [(u32, vk::DescriptorType); 3], mut counts: [u32; 3]) -> [u32; 3] {
-        let flags = [Self::BINDING_FLAGS; 3];
+        let flags = self.binding_flags();
         loop {
             let bindings = Self::bindings(types, counts);
             let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
@@ -672,7 +696,7 @@ impl Context {
         let counts = self.supported_descriptors(types, self.abilities.descriptors);
         self.slots = Mutex::new(counts.map(Slots::new));
         let bindings = Self::bindings(types, counts);
-        let flags = [Self::BINDING_FLAGS; 3];
+        let flags = self.binding_flags();
         let device = &self.device;
         let sizes: Vec<_> = types
             .iter()
@@ -761,31 +785,42 @@ impl Context {
         drop(queues);
     }
 
-    /// Memory for a buffer, or for an image if there is none.
     pub fn allocate(
         &self,
         requirements: vk::MemoryRequirements,
         location: MemoryLocation,
-        buffer: Option<vk::Buffer>,
+        resident: Resident,
     ) -> Result<gpu_allocator::vulkan::Allocation> {
         use gpu_allocator::vulkan::AllocationScheme as Scheme;
+        let own = match resident {
+            Resident::Buffer(buffer) => Scheme::DedicatedBuffer(buffer),
+            Resident::Image(image) => Scheme::DedicatedImage(image),
+        };
         let mut allocator = Lock::get(&self.allocator);
         let allocator = allocator.as_mut().ok_or_else(|| Self::failed("the device is closed"))?;
-        let result = allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
-            name: "mibri",
-            requirements,
-            location: match location {
-                MemoryLocation::Device => gpu_allocator::MemoryLocation::GpuOnly,
-                MemoryLocation::HostWrite => gpu_allocator::MemoryLocation::CpuToGpu,
-                MemoryLocation::HostRead => gpu_allocator::MemoryLocation::GpuToCpu,
-            },
-            linear: buffer.is_some(),
-            allocation_scheme: match buffer {
-                // It would leave most of a block to nobody.
-                Some(buffer) if requirements.size > self.memory_block / 2 => Scheme::DedicatedBuffer(buffer),
-                _ => Scheme::GpuAllocatorManaged,
-            },
-        });
+        let mut allocate = |allocation_scheme| {
+            allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                name: "mibri",
+                requirements,
+                location: match location {
+                    MemoryLocation::Device => gpu_allocator::MemoryLocation::GpuOnly,
+                    MemoryLocation::HostWrite => gpu_allocator::MemoryLocation::CpuToGpu,
+                    MemoryLocation::HostRead => gpu_allocator::MemoryLocation::GpuToCpu,
+                },
+                linear: matches!(resident, Resident::Buffer(_)),
+                allocation_scheme,
+            })
+        };
+        // In a block, something large would leave most of the rest to nobody.
+        let result = if requirements.size > self.memory_block / 2 {
+            allocate(own)
+        } else {
+            match allocate(Scheme::GpuAllocatorManaged) {
+                // There may be room for this, but not for a whole new block.
+                Err(gpu_allocator::AllocationError::OutOfMemory) => allocate(own),
+                result => result,
+            }
+        };
         result.map_err(|error| match error {
             gpu_allocator::AllocationError::OutOfMemory => Error::OutOfMemory { bytes: requirements.size },
             other => Self::failed(other.to_string()),

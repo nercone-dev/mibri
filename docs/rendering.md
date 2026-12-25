@@ -67,7 +67,8 @@ All of them together may have 60 numbers of 32 bits.
 ## Targets
 
 `Targets` names the textures a pass draws to: up to four colours and a depth, with
-what happens to their old contents (`Load::Clear` or `Load::Keep`). `ColorTarget`
+what happens to their old contents (`Load::Clear` or `Load::Keep`). If a draw of a pass is refused, nothing of the pass is
+recorded. `ColorTarget`
 draws to a mip level or layer of a texture. A texture with four samples per pixel
 gives smooth edges, and `resolve` averages it into a plain one at the end of the pass.
 

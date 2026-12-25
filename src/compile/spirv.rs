@@ -26,7 +26,7 @@ pub struct SPIRVOptions {
     /// Whether numbers without full precision can be asked to be kept, for
     /// `f16`, `f32` and `f64`.
     pub subnormals: [bool; 3],
-    /// Whether those may differ between the types.
+    /// Whether rounding and subnormals may differ between the types.
     pub independent_floats: bool,
     pub maximal_reconvergence: bool,
     /// Whether `f32` in shared memory can be loaded, stored, exchanged and
@@ -86,6 +86,8 @@ pub struct SPIRVWriter<'a> {
     images: HashMap<TypeKey, ID>,
     values: Vec<Option<ID>>,
     locals: Vec<ID>,
+    /// The zero of each type.
+    nulls: HashMap<ID, ID>,
     shared: Vec<(Scalar, ID)>,
     tiles: Vec<ID>,
     parameters: Vec<Option<ID>>,
@@ -135,6 +137,7 @@ impl<'a> SPIRVWriter<'a> {
             images: HashMap::new(),
             values: vec![None; kernel.values.len()],
             locals: Vec::new(),
+            nulls: HashMap::new(),
             shared: Vec::new(),
             tiles: Vec::new(),
             parameters: vec![None; kernel.parameters.len()],
@@ -487,8 +490,10 @@ impl<'a> SPIRVWriter<'a> {
                 ty = self.type_id(TypeKey::Array(ty, length, 0));
             }
             let id = self.variable(ty);
-            let zero = self.null(ty);
-            self.act(Code::Store, &[id, zero]);
+            if local.length.is_none() {
+                let zero = self.null(ty);
+                self.act(Code::Store, &[id, zero]);
+            }
             self.locals.push(id);
         }
         for (index, shared) in (0..).zip(&kernel.shared) {
@@ -556,7 +561,12 @@ impl<'a> SPIRVWriter<'a> {
     }
 
     fn null(&mut self, ty: ID) -> ID {
-        self.global(Code::ConstantNull, ty, &[])
+        if let Some(null) = self.nulls.get(&ty) {
+            return *null;
+        }
+        let null = self.global(Code::ConstantNull, ty, &[]);
+        self.nulls.insert(ty, null);
+        null
     }
 
     fn float_modes(&mut self) {
@@ -565,9 +575,6 @@ impl<'a> SPIRVWriter<'a> {
         };
         let used = [uses(Scalar::F16) && self.options.float16, true, uses(Scalar::F64)];
         for (index, bits) in [16, 32, 64].into_iter().enumerate() {
-            if !used[index] && self.options.independent_floats {
-                continue;
-            }
             for (allowed, mode, capability) in [
                 (
                     self.options.special_values,
@@ -577,7 +584,10 @@ impl<'a> SPIRVWriter<'a> {
                 (self.options.rounding, ExecutionMode::RoundingModeRTE, Capability::RoundingModeRTE),
                 (self.options.subnormals, ExecutionMode::DenormPreserve, Capability::DenormPreserve),
             ] {
-                if allowed[index] {
+                // Where the types have to agree, that includes unused ones.
+                // Special values never have to.
+                let needed = !self.options.independent_floats && mode != ExecutionMode::SignedZeroInfNanPreserve;
+                if allowed[index] && (used[index] || needed) {
                     self.capability(capability);
                     self.modes.push((mode, vec![bits]));
                 }
@@ -663,6 +673,12 @@ impl<'a> SPIRVWriter<'a> {
         let pair = self.result(Code::CompositeConstruct, pair, &[value, zero]);
         let word = self.scalar_type(Scalar::U32);
         self.library_call(GLOp::PackHalf2x16, word, &[pair])
+    }
+
+    /// The nearest half of an `f32` that stands for one.
+    fn round_half(&mut self, value: ID) -> ID {
+        let word = self.word_from_half(value);
+        self.half_from_word(word)
     }
 
     /// Converts between float types as they are held.
@@ -1123,7 +1139,6 @@ impl<'a> SPIRVWriter<'a> {
     fn stored(&self, scalar: Scalar) -> Scalar {
         match (scalar, self.held(scalar)) {
             (Scalar::F16, Scalar::F32) => Scalar::U16,
-            (Scalar::Bool, _) => Scalar::U8,
             (_, held) => held,
         }
     }
@@ -1580,13 +1595,19 @@ impl<'a> SPIRVWriter<'a> {
             };
             return self.result(Code::Select, ty, &[a, one, zero]);
         }
+        if self.held(Scalar::F16) == Scalar::F32 {
+            // Halves have more digits here until they are converted.
+            if from == Scalar::F16 {
+                let single = self.round_half(a);
+                return if to == Scalar::F32 { single } else { self.cast(Scalar::F32, to, single) };
+            }
+            if to == Scalar::F16 {
+                let single = if from == Scalar::F32 { a } else { self.cast(from, Scalar::F32, a) };
+                return self.round_half(single);
+            }
+        }
         match (from.is_float(), to.is_float()) {
             (true, true) => self.convert_float(from, to, a),
-            (false, true) if from.size() == 8 && to == Scalar::F16 => {
-                // Few drivers know how to go all the way at once.
-                let single = self.cast(from, Scalar::F32, a);
-                self.convert_float(Scalar::F32, to, single)
-            }
             (false, true) if from.is_signed() => self.result(Code::ConvertSToF, ty, &[a]),
             (false, true) => self.result(Code::ConvertUToF, ty, &[a]),
             (true, false) if from == Scalar::F16 => {

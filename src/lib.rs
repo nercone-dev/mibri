@@ -130,5 +130,77 @@ mod documentation {
     ///     out[0] = handles[0].open().levels();
     /// }
     /// ```
+    ///
+    /// Textures only come from the caller.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [Float4]) {
+    ///     let texture: Texture2D;
+    ///     out[0] = texture.load(uint2(0, 0), 0);
+    /// }
+    /// # fn main() {
+    /// #     let device = Device::new().unwrap();
+    /// #     let _ = device.run(wrong(&device.buffer(1).unwrap()), 1);
+    /// # }
+    /// ```
+    ///
+    /// Arrays are not copied by a `let`, and closures do not copy variables.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     let mut a = [0u32; 2];
+    ///     let b = { a };
+    ///     out[0] = b[0];
+    /// }
+    /// ```
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(texture: Texture2D, out: &mut [Float4]) {
+    ///     let other = if Global::id().x == 0 { return; } else { texture };
+    ///     out[0] = other.load(uint2(0, 0), 0);
+    /// }
+    /// # fn main() {
+    /// #     let device = Device::new().unwrap();
+    /// #     let texture = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1, 1)).unwrap();
+    /// #     let _ = device.run(wrong(&texture, &device.buffer(1).unwrap()), 1);
+    /// # }
+    /// ```
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     let mut y = 1u32;
+    ///     let f = move |x: Expr<u32>| x + y;
+    ///     y = 5;
+    ///     out[0] = f(1u32.constant());
+    /// }
+    /// ```
+    ///
+    /// Mistakes in the attributes of parameters and functions are not ignored.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(#[constants] n: u32, out: &mut [u32]) {
+    ///     out[0] = n;
+    /// }
+    /// ```
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[function(inline)]
+    /// fn wrong(n: u32) -> u32 { n }
+    /// ```
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     let mut n = 4u32;
+    ///     #[unroll]
+    ///     while n > 0 { n -= 1; }
+    ///     out[0] = n;
+    /// }
+    /// ```
     pub struct Refused;
 }

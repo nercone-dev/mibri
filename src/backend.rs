@@ -123,11 +123,15 @@ pub trait QueueObject: Send + Sync {
     ///
     /// Commands do not check anything: their ranges must lie in their memory,
     /// their arguments must be made for their programs, and what kernels reach
-    /// must be among the resources.
+    /// must be among the resources. The caller keeps `commands`, and with them
+    /// their resources, until the submission is over.
     unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[crate::commands::Fence]) -> Result<u64>;
-    /// Whether a submission is done. An error of the work itself comes out
-    /// here.
+    /// Whether a submission is done. An error says that it is over and failed:
+    /// its resources are freed then. A backend that cannot tell whether the
+    /// work still runs gives `false`.
     fn is_done(&self, submission: u64) -> Result<bool>;
+    /// Waits for a submission. Every error but [`Error::Timeout`] says that it
+    /// is over and failed.
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()>;
     fn as_any(&self) -> &dyn Any;
 }
@@ -139,7 +143,8 @@ pub trait SurfaceObject: Send {
     /// Makes the images this large.
     fn configure(&mut self, width: u32, height: u32, vsync: bool) -> Result<()>;
     /// The next image to draw to. `None` if the surface has to be configured
-    /// again first.
+    /// again first, and [`Error::Timeout`] if the window has no image to give
+    /// for a while.
     fn acquire(&mut self) -> Result<Option<Arc<dyn TextureObject>>>;
     /// Shows the image from `acquire`, after the work of `queue`.
     fn present(&mut self, queue: &dyn QueueObject) -> Result<()>;

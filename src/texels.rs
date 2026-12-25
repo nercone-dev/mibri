@@ -1,13 +1,14 @@
 //! Textures as plain memory, for backends without texture hardware: their
 //! layout, and the kernel code that decodes, filters and encodes them.
 
-use crate::ir::TextureShape;
+use crate::ir::{CompareOp, TextureShape};
 use crate::kernel::{
-    Cast, Expr, Float2, Float3, Float4, IntoValue, KernelType, PointerValue, Shader, Variable, Vector, View,
+    Cast, Expr, Float2, Float3, Float4, IntoValue, KernelType, Language, PointerValue, Shader, Variable, Vector, View,
 };
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat};
 use half::f16;
 use mibri_macros::function;
+use std::sync::LazyLock;
 
 type Value<T> = <T as KernelType>::Value;
 
@@ -31,9 +32,8 @@ impl Cast<u32> for AddressMode {
 ///
 /// A texture handle is the address of a descriptor of [`Texels::WORDS`] `u32`:
 /// the address of the texels (two words), width, height, depth or layers,
-/// levels, format, bytes per texel, and the byte offset of each level. The
-/// descriptor of an sRGB texture is followed by the linear value of each of
-/// the 256 codes. Within a level texels are packed row after row, layer after
+/// levels, format, bytes per texel, the byte offset of each level, and the
+/// linear value of each of the 256 codes of sRGB. Within a level texels are packed row after row, layer after
 /// layer. A sampler handle is the address of eight words.
 pub struct Texels;
 
@@ -73,7 +73,9 @@ impl Texels {
         ];
         words.extend(offsets.iter().map(|o| *o as u32));
         words.resize(Self::SRGB as usize, 0);
-        words.extend((0..256).map(|code| Self::linear_from_srgb(code as f32 / 255.0).to_bits()));
+        static LINEAR: LazyLock<[u32; 256]> =
+            LazyLock::new(|| std::array::from_fn(|code| Texels::linear_from_srgb(code as f32 / 255.0).to_bits()));
+        words.extend(*LINEAR);
         words
     }
 
@@ -233,6 +235,35 @@ impl Texels {
         (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
     }
 
+    /// The third or fifth root of a positive number, to four digits: from a
+    /// third or fifth of its exponent, with one step of Halley's method.
+    #[function]
+    fn root(x: f32, #[constant] degree: u32) -> f32 {
+        let part = 1.0 / degree as f32;
+        let start = (x.bitcast::<i32>() as f32 * part + (1.0 - part) * 126.955 * 8_388_608.0) as i32;
+        let r = start.bitcast::<f32>();
+        let square = r * r;
+        let power = if degree == 3 { square * r } else { square * square * r };
+        let (less, more) = (degree as f32 - 1.0, degree as f32 + 1.0);
+        r * ((power * less + x * more) / (power * more + x * less))
+    }
+
+    /// The linear value of the code of sRGB nearest to one from 0 to 1. It is
+    /// off by a hundredth of a code at most, for a tenth of the work that the
+    /// exact functions take.
+    #[function]
+    fn round_srgb(value: f32) -> f32 {
+        let half = value.sqrt();
+        // x^(5/12) = x^(1/4) * x^(1/6)
+        let curve = half.sqrt() * Texels::root(half, 3) * 1.055 - 0.055;
+        let code = (value <= 0.0031308).select::<f32>(value * 12.92, curve);
+        let code = (code * 255.0 + 0.5).floor() * (1.0 / 255.0);
+        let base = (code + 0.055) / 1.055;
+        // x^2.4 = x^2 * (x^2)^(1/5)
+        let square = base * base;
+        (code <= 0.04045).select::<f32>(code / 12.92, square * Texels::root(square, 5))
+    }
+
     #[function]
     fn srgb_from_linear(value: f32) -> f32 {
         let value = value.clamp(0.0, 1.0);
@@ -244,94 +275,107 @@ impl Texels {
         (value as f16).bitcast::<u16>() as u32
     }
 
-    /// Writes one texel of a format known while the kernel is built.
-    #[function]
-    pub fn encode(#[constant] format: TextureFormat, address: u64, color: Float4) {
+    /// The words of a texel. Formats of less than a word use its low bits.
+    fn pack(format: TextureFormat, color: Value<Float4>) -> Vec<Expr<u32>> {
+        let [x, y, z, w] = color.0;
+        let bytes = |values: [Expr<f32>; 4]| {
+            let [x, y, z, w] = values.map(Self::unorm_code);
+            vec![x | y << 8 | z << 16 | w << 24]
+        };
+        let halves = |x: Expr<f32>, y: Expr<f32>| Self::half_code(x) | Self::half_code(y) << 16;
+        let bits = |value: Expr<f32>| value.bitcast::<u32>();
+        let srgb = Self::srgb_from_linear;
         match format {
-            TextureFormat::R8Unorm => {
-                let texel = unsafe { PointerValue::<u8>::from_address(address).view(1) };
-                texel[0] = Texels::unorm_code(color.x) as u8;
-            }
-            TextureFormat::RG8Unorm => {
-                let texel = unsafe { PointerValue::<u16>::from_address(address).view(1) };
-                texel[0] = (Texels::unorm_code(color.x) | Texels::unorm_code(color.y) << 8) as u16;
-            }
-            TextureFormat::R16Float => {
-                let texel = unsafe { PointerValue::<u16>::from_address(address).view(1) };
-                texel[0] = Texels::half_code(color.x) as u16;
-            }
-            _ => {
-                let words = format.size() / 4;
-                let texel = unsafe { PointerValue::<u32>::from_address(address).view(words) };
-                match format {
-                    TextureFormat::RG16Float => {
-                        texel[0] = Texels::half_code(color.x) | Texels::half_code(color.y) << 16;
-                    }
-                    TextureFormat::RGBA16Float => {
-                        texel[0] = Texels::half_code(color.x) | Texels::half_code(color.y) << 16;
-                        texel[1] = Texels::half_code(color.z) | Texels::half_code(color.w) << 16;
-                    }
-                    TextureFormat::R32Float
-                    | TextureFormat::RG32Float
-                    | TextureFormat::RGBA32Float
-                    | TextureFormat::Depth32Float =>
-                    {
-                        #[unroll]
-                        for i in 0..words {
-                            texel[i] = host!(color.0[i as usize]).bitcast::<u32>();
-                        }
-                    }
-                    _ => {
-                        let rgb = if format.is_srgb() { color.xyz.map(Texels::srgb_from_linear) } else { color.xyz };
-                        let blue_first = matches!(format, TextureFormat::BGRA8Unorm | TextureFormat::BGRA8UnormSRGB);
-                        let rgb = if blue_first { rgb.zyx } else { rgb };
-                        texel[0] = Texels::unorm_code(rgb.x)
-                            | Texels::unorm_code(rgb.y) << 8
-                            | Texels::unorm_code(rgb.z) << 16
-                            | Texels::unorm_code(color.w) << 24;
-                    }
+            TextureFormat::R8Unorm => vec![Self::unorm_code(x)],
+            TextureFormat::RG8Unorm => vec![Self::unorm_code(x) | Self::unorm_code(y) << 8],
+            TextureFormat::RGBA8Unorm => bytes([x, y, z, w]),
+            TextureFormat::RGBA8UnormSRGB => bytes([srgb(x), srgb(y), srgb(z), w]),
+            TextureFormat::BGRA8Unorm => bytes([z, y, x, w]),
+            TextureFormat::BGRA8UnormSRGB => bytes([srgb(z), srgb(y), srgb(x), w]),
+            TextureFormat::R16Float => vec![Self::half_code(x)],
+            TextureFormat::RG16Float => vec![halves(x, y)],
+            TextureFormat::RGBA16Float => vec![halves(x, y), halves(z, w)],
+            TextureFormat::R32Float | TextureFormat::Depth32Float => vec![bits(x)],
+            TextureFormat::RG32Float => vec![bits(x), bits(y)],
+            TextureFormat::RGBA32Float => vec![bits(x), bits(y), bits(z), bits(w)],
+        }
+    }
+
+    /// The colour in the words of a texel, see [`pack`](Self::pack).
+    fn unpack(format: TextureFormat, words: &[Expr<u32>]) -> Value<Float4> {
+        let byte = |shift: u32| Self::unorm(words[0], shift);
+        let half = |i: usize, shift: u32| Self::half(words[i], shift);
+        let float = |i: usize| words[i].bitcast::<f32>();
+        let srgb = |shift: u32| Self::linear(byte(shift));
+        match format {
+            TextureFormat::R8Unorm => float4(byte(0), 0.0, 0.0, 1.0),
+            TextureFormat::RG8Unorm => float4(byte(0), byte(8), 0.0, 1.0),
+            TextureFormat::RGBA8Unorm => float4(byte(0), byte(8), byte(16), byte(24)),
+            TextureFormat::RGBA8UnormSRGB => float4(srgb(0), srgb(8), srgb(16), byte(24)),
+            TextureFormat::BGRA8Unorm => float4(byte(16), byte(8), byte(0), byte(24)),
+            TextureFormat::BGRA8UnormSRGB => float4(srgb(16), srgb(8), srgb(0), byte(24)),
+            TextureFormat::R16Float => float4(half(0, 0), 0.0, 0.0, 1.0),
+            TextureFormat::RG16Float => float4(half(0, 0), half(0, 16), 0.0, 1.0),
+            TextureFormat::RGBA16Float => float4(half(0, 0), half(0, 16), half(1, 0), half(1, 16)),
+            TextureFormat::R32Float | TextureFormat::Depth32Float => float4(float(0), 0.0, 0.0, 1.0),
+            TextureFormat::RG32Float => float4(float(0), float(1), 0.0, 1.0),
+            TextureFormat::RGBA32Float => float4(float(0), float(1), float(2), float(3)),
+        }
+    }
+
+    /// The same as [`linear_from_srgb`](Self::linear_from_srgb), in a kernel.
+    #[function]
+    fn linear(value: f32) -> f32 {
+        (value <= 0.04045).select::<f32>(value / 12.92, ((value + 0.055) / 1.055).powf(2.4))
+    }
+
+    /// Writes one texel of a format known while the kernel is built.
+    pub fn encode(format: TextureFormat, address: Expr<u64>, color: Value<Float4>) {
+        let words = Self::pack(format, color);
+        // SAFETY: the caller gives the address of a texel.
+        unsafe {
+            match format.size() {
+                1 => PointerValue::<u8>::from_address(address).view(1).at(0).set(words[0].cast::<u8>()),
+                2 => PointerValue::<u16>::from_address(address).view(1).at(0).set(words[0].cast::<u16>()),
+                size => {
+                    let texel = PointerValue::<u32>::from_address(address).view(size / 4);
+                    (0u32..).zip(words).for_each(|(i, word)| texel.at(i).set(word));
                 }
             }
         }
     }
 
     /// Reads one texel of a format known while the kernel is built.
-    #[function]
-    pub fn decode_known(#[constant] format: TextureFormat, address: u64) -> Float4 {
-        let words = (format.size() / 4).max(1);
+    pub fn decode_known(format: TextureFormat, address: Expr<u64>) -> Value<Float4> {
+        let count = (format.size() / 4).max(1);
         // SAFETY: the caller gives the address of a texel; see `decode`.
-        let texel = unsafe { PointerValue::<u32>::from_address(address & !3u64.constant()).view(words) };
-        let word = texel[0] >> ((address as u32 & 3) * 8);
+        let texel = unsafe { PointerValue::<u32>::from_address(address & !3u64.constant()).view(count) };
+        let mut words: Vec<_> = (0..count).map(|i| texel.at(i).get()).collect();
+        if format.size() < 4 {
+            words[0] = words[0] >> ((address.cast::<u32>() & 3) * 8);
+        }
+        Self::unpack(format, &words)
+    }
+
+    /// A colour with the precision it has after it was written, without the way
+    /// through its bits: this runs for every triangle that blends.
+    pub fn round(format: TextureFormat, color: Value<Float4>) -> Value<Float4> {
+        let step = |value: Expr<f32>| (value * 255.0 + 0.5).floor() * (1.0 / 255.0);
+        let half = |value: Expr<f32>| {
+            // Leaves the 11 digits of a half ("A floating-point technique for
+            // extending the available precision", Dekker 1971). What is too
+            // large for one stays as it is until it is written.
+            let rounded = Language::precise(|| {
+                let large = value * 8193.0;
+                large - (large - value)
+            });
+            value.abs().compare(CompareOp::Lt, 65520.0).select::<f32>(rounded, value)
+        };
         match format {
-            TextureFormat::R8Unorm => float4(Texels::unorm(word, 0), 0.0, 0.0, 1.0),
-            TextureFormat::RG8Unorm => float4(Texels::unorm(word, 0), Texels::unorm(word, 8), 0.0, 1.0),
-            TextureFormat::R16Float => float4(Texels::half(word, 0), 0.0, 0.0, 1.0),
-            TextureFormat::RG16Float => float4(Texels::half(word, 0), Texels::half(word, 16), 0.0, 1.0),
-            TextureFormat::RGBA16Float => float4(
-                Texels::half(texel[0], 0),
-                Texels::half(texel[0], 16),
-                Texels::half(texel[1], 0),
-                Texels::half(texel[1], 16),
-            ),
-            TextureFormat::R32Float | TextureFormat::Depth32Float => float4(texel[0].bitcast::<f32>(), 0.0, 0.0, 1.0),
-            TextureFormat::RG32Float => float4(texel[0].bitcast::<f32>(), texel[1].bitcast::<f32>(), 0.0, 1.0),
-            TextureFormat::RGBA32Float => float4(
-                texel[0].bitcast::<f32>(),
-                texel[1].bitcast::<f32>(),
-                texel[2].bitcast::<f32>(),
-                texel[3].bitcast::<f32>(),
-            ),
-            _ => {
-                let rgb = float3(Texels::unorm(word, 0), Texels::unorm(word, 8), Texels::unorm(word, 16));
-                let rgb = if format.is_srgb() {
-                    rgb.map(|v: Expr<f32>| (v <= 0.04045).select::<f32>(v / 12.92, ((v + 0.055) / 1.055).powf(2.4)))
-                } else {
-                    rgb
-                };
-                let blue_first = matches!(format, TextureFormat::BGRA8Unorm | TextureFormat::BGRA8UnormSRGB);
-                let rgb = if blue_first { rgb.zyx } else { rgb };
-                float4(rgb.x, rgb.y, rgb.z, Texels::unorm(word, 24))
-            }
+            _ if format.is_srgb() => color.xyz().map(Self::round_srgb).extend(step(color.w())),
+            _ if format.is_unorm() => color.map(step),
+            TextureFormat::R16Float | TextureFormat::RG16Float | TextureFormat::RGBA16Float => color.map(half),
+            _ => color,
         }
     }
 

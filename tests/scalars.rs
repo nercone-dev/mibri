@@ -732,3 +732,99 @@ fn negative_constants_can_be_negated() {
         assert_eq!(out.read().unwrap(), [1.5]);
     });
 }
+
+#[kernel]
+fn powers(x: &[f32], y: &[f32], out: &mut [f32]) {
+    let i = Global::id().x;
+    out[i] = x[i].powf(y[i]);
+}
+
+/// Exponents beyond every range give zero, one or infinity.
+#[test]
+fn huge_exponents() {
+    Devices::each(|device| {
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for base in [0.5f32, 0.9999999, 1.0, 1.0000001, 1.5, 3.0, 6.0, 1.0e30, 1.0e-30] {
+            for exponent in [1.0e9f32, 2.5e9, 3.0e9, 1.0e10, 1.0e20, f32::MAX] {
+                for sign in [1.0, -1.0] {
+                    x.push(base);
+                    y.push(exponent * sign);
+                }
+            }
+        }
+        let out = device.buffer::<f32>(x.len()).unwrap();
+        let kernel = powers(&device.buffer_from(&x).unwrap(), &device.buffer_from(&y).unwrap(), &out);
+        device.run(kernel, x.len() as u32).unwrap();
+        for ((x, y), found) in x.iter().zip(&y).zip(out.read().unwrap()) {
+            assert_eq!(found, x.powf(*y), "{x} to the power of {y}");
+        }
+    });
+}
+
+#[kernel]
+fn thirds(numbers: &[f16], third: f16, out: &mut [f32], whole: &mut [i32]) {
+    let i = Global::id().x;
+    let mut products = [third; 4];
+    products[i & 3] = numbers[i] * third;
+    out[i] = products[i & 3] as f32;
+    whole[i] = (numbers[i] * third) as i32;
+}
+
+/// A half is rounded when it becomes something else, also where it is computed
+/// with more digits.
+#[test]
+fn halves_are_rounded_before_conversions() {
+    Devices::each(|device| {
+        let numbers: Vec<f16> = (1..200).map(|i| f16::from_f32(i as f32)).collect();
+        let (out, whole) = (device.buffer(numbers.len()).unwrap(), device.buffer(numbers.len()).unwrap());
+        let input = device.buffer_from(&numbers).unwrap();
+        let third = f16::from_f32(1.0 / 3.0);
+        device.run(thirds(&input, third, &out, &whole), numbers.len() as u32).unwrap();
+        for ((x, out), whole) in numbers.iter().zip(out.read().unwrap()).zip(whole.read().unwrap()) {
+            // The product of two halves is exact in `f32`.
+            let expected = f16::from_f32(x.to_f32() * third.to_f32()).to_f32();
+            assert_eq!((out, whole), (expected, expected as i32), "{x}");
+        }
+    });
+}
+
+#[kernel]
+fn long_to_half(numbers: &[i64], signed: &mut [f16], unsigned: &mut [f16]) {
+    let i = Global::id().x;
+    signed[i] = numbers[i] as f16;
+    unsigned[i] = (numbers[i] as u64) as f16;
+}
+
+#[test]
+fn long_integers_to_halves() {
+    Devices::each(|device| {
+        let near = (65400..65600i64).chain(2040..2060).chain([0, 1, 1 << 24, (1 << 40) + 1, i64::MAX]);
+        let numbers: Vec<i64> = near.flat_map(|n| [n, -n]).collect();
+        let (signed, unsigned) = (device.buffer(numbers.len()).unwrap(), device.buffer(numbers.len()).unwrap());
+        let input = device.buffer_from(&numbers).unwrap();
+        device.run(long_to_half(&input, &signed, &unsigned), numbers.len() as u32).unwrap();
+        for ((n, signed), unsigned) in numbers.iter().zip(signed.read().unwrap()).zip(unsigned.read().unwrap()) {
+            // Everything a half can tell apart is exact in `f64`.
+            assert_eq!(signed, f16::from_f64(*n as f64), "{n}");
+            assert_eq!(unsigned, f16::from_f64(*n as u64 as f64), "{n}");
+        }
+    });
+}
+
+#[kernel]
+fn precise_product(a: f32, b: f32, c: f32, out: &mut [f32]) {
+    let product = Language::precise(|| a * b);
+    out[0] = product + c;
+    out[1] = c - product;
+}
+
+/// What was computed precisely stays so in what is made of it.
+#[test]
+fn precise_products_are_rounded() {
+    Devices::each(|device| {
+        let out = device.buffer::<f32>(2).unwrap();
+        let (a, b) = (1.0000001f32, 1.0000001f32);
+        device.run(precise_product(a, b, -1.0000002, &out), 1).unwrap();
+        assert_eq!(out.read().unwrap(), [a * b - 1.0000002, -1.0000002 - a * b]);
+    });
+}

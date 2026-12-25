@@ -4,10 +4,11 @@
 mod common;
 
 use common::Devices;
-use mibri::ir::{Access, Stage};
+use mibri::ir::{Access, CompareOp, Stage};
 use mibri::prelude::*;
 use mibri::{Buffer, Commands, Device, Invocation, MemoryLocation, QueueKind};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[kernel]
 fn sample(texture: Texture2D, sampler: Sampler, out: &mut [Float4]) {
@@ -199,5 +200,264 @@ fn signs_and_infinite_powers() {
             device.run(negative_zero(&out, x), 1).unwrap();
             assert_eq!(out.read().unwrap(), [x.signum(), x.powf(f32::INFINITY)], "{x}");
         }
+    });
+}
+
+/// What was made in one kernel means something else in another.
+#[test]
+fn nothing_leaves_its_kernel() {
+    Devices::each(|device| {
+        let whole = device.buffer_from(&[7u32; 64]).unwrap();
+        let bytes: Buffer<u8> = whole.cast().unwrap();
+        let view = Arc::new(Mutex::new(None));
+        let place = Arc::new(Mutex::new(None));
+        let handle = Arc::new(Mutex::new(None));
+        let texture = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1, 1)).unwrap();
+        let mut first = Invocation::new(Stage::Compute, "first", "tests/safety.rs, first");
+        first.buffer(&whole, Access::ReadWrite);
+        first.texture::<Texture2D>(&texture);
+        let kept = (view.clone(), place.clone(), handle.clone());
+        first.body(move || {
+            let own = View::<u32>::parameter(Access::ReadWrite);
+            *kept.0.lock().unwrap() = Some(own);
+            *kept.1.lock().unwrap() = Some(own.at(1u32));
+            *kept.2.lock().unwrap() = Some(Shader::argument::<Texture2D>());
+        });
+        device.run(first, 1).unwrap();
+        let uses: [Box<dyn Fn() + Send + Sync>; 5] = [
+            Box::new({
+                let view = view.clone();
+                move || view.lock().unwrap().unwrap().at(40u32).set(1)
+            }),
+            Box::new({
+                let view = view.clone();
+                move || view.lock().unwrap().unwrap().slice(1u64, 2u32).at(0u32).set(1)
+            }),
+            Box::new({
+                let place = place.clone();
+                move || place.lock().unwrap().unwrap().set(1)
+            }),
+            Box::new({
+                let place = place.clone();
+                move || {
+                    let _ = place.lock().unwrap().unwrap().atomic_add(1);
+                }
+            }),
+            Box::new(move || {
+                let _ = 0u64.constant();
+                let texel = handle.lock().unwrap().unwrap().load(uint2(0, 0), 0);
+                View::<u8>::parameter(Access::ReadWrite).at(0u32).set(texel.x().cast::<u8>());
+            }),
+        ];
+        for (number, body) in uses.into_iter().enumerate() {
+            let location: &'static str = ["0", "1", "2", "3", "4"][number];
+            let mut second = Invocation::new(Stage::Compute, "second", location);
+            second.buffer(&bytes.slice(..16), Access::ReadWrite);
+            second.body(move || {
+                if number < 4 {
+                    View::<u8>::parameter(Access::ReadWrite);
+                }
+                body();
+            });
+            assert!(device.run(second, 1).is_err(), "{number}");
+        }
+        assert_eq!(whole.read().unwrap(), [7; 64]);
+    });
+}
+
+/// A branch that is not taken is not even described, so nothing of it is left
+/// that later values could be mistaken for.
+#[test]
+fn nothing_leaves_a_branch_that_is_not_taken() {
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(1).unwrap();
+        let mut invocation = Invocation::new(Stage::Compute, "stale", "tests/safety.rs, stale");
+        invocation.buffer(&out, Access::ReadWrite);
+        invocation.body(|| {
+            let out = View::<u32>::parameter(Access::ReadWrite);
+            let kept = std::cell::Cell::new(None);
+            Flow::for_each(Flow::range::<u32>(0, 1), |_| {
+                Flow::if_else_leaving(true, true, Flow::break_loop, || kept.set(Some(out.slice(0u64, 1u32))));
+            });
+            assert!(kept.get().is_none());
+            out.at(0u32).set(1);
+        });
+        device.run(invocation, 1).unwrap();
+        assert_eq!(out.read().unwrap(), [1]);
+    });
+}
+
+/// Elements of the same size can need another alignment.
+#[test]
+fn arguments_have_to_be_aligned_for_the_body() {
+    Devices::each(|device| {
+        let bytes = device.buffer::<u8>(20).unwrap();
+        let unaligned: Buffer<Vector<u8, 4>> = bytes.slice(1..17).cast().unwrap();
+        let give = |invocation: &mut Invocation| invocation.buffer(&unaligned, Access::Read);
+        let take = || {
+            let _ = View::<u32>::parameter(Access::Read).at(0u32).get();
+        };
+        assert!(device.run(mismatched(give, take), 1).is_err());
+    });
+}
+
+/// Fills the memory that private arrays are made of.
+#[kernel]
+fn dirty_private(out: &mut [u32]) {
+    let i = Global::id().x;
+    let array = Flow::array(0xabcdef12u32, 200);
+    array[i & 127] = i;
+    out[i] = array[(i * 7 + 1) & 127];
+}
+
+#[kernel]
+fn untouched(out: &mut [u32]) {
+    let i = Global::id().x;
+    let array = View::<u32>::private(40);
+    array[i] = 5;
+    out[i] = array[(i * 7 + 1) % 40];
+}
+
+#[test]
+fn private_arrays_start_with_zeros() {
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(40).unwrap();
+        for _ in 0..4 {
+            device.run(dirty_private(&out), 40).unwrap();
+        }
+        device.run(untouched(&out), 40).unwrap();
+        let expected: Vec<u32> = (0..40).map(|i| if (i * 7 + 1) % 40 == i { 5 } else { 0 }).collect();
+        assert_eq!(out.read().unwrap(), expected);
+    });
+}
+
+/// What only a fragment shader knows is no zero elsewhere.
+#[test]
+fn compute_kernels_have_no_pixels() {
+    Devices::each(|device| {
+        let bodies: [fn(); 4] = [
+            || {
+                let _ = FragmentInput::position();
+            },
+            || {
+                let _ = FragmentInput::is_front();
+            },
+            || {
+                let _ = Shader::input::<u32>();
+            },
+            || Shader::set_depth(0.5f32.constant()),
+        ];
+        for (body, location) in bodies.into_iter().zip(["a", "b", "c", "d"]) {
+            let mut invocation = Invocation::new(Stage::Compute, "no pixel", location);
+            invocation.body(body);
+            assert!(device.run(invocation, 1).is_err(), "{location}");
+        }
+    });
+}
+
+#[kernel(workgroup = 64)]
+fn dirty(out: &mut [u32]) {
+    let shared = Group::shared::<u32>(64);
+    shared[Local::index()] = 0xabcdef12u32;
+    Group::barrier();
+    out[Local::index()] = shared[63 - Local::index()];
+}
+
+#[kernel(workgroup = 64)]
+fn undefined_choice(out: &mut [u32]) {
+    let i = Local::index();
+    let unwritten = Group::shared::<bool>(128);
+    let x = unwritten[i];
+    let chosen = x.select::<u32>(0x8000, 0x7fff);
+    let mut ways = 0u32;
+    if x {
+        ways += 1;
+    } else {
+        ways += 2;
+    }
+    out[i] = ((chosen == 0x8000 || chosen == 0x7fff) && (ways == 1 || ways == 2)).select::<u32>(1, 0);
+}
+
+/// Shared memory starts with undefined contents, but a `bool` is one of two
+/// things whatever is there.
+#[test]
+fn undefined_bools_are_true_or_false() {
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(64).unwrap();
+        for _ in 0..4 {
+            device.run(dirty(&out), 64).unwrap();
+            device.run(undefined_choice(&out), 64).unwrap();
+            assert_eq!(out.read().unwrap(), [1; 64]);
+        }
+    });
+}
+
+/// Operations mean something for some types only.
+#[test]
+fn meaningless_operations_are_errors() {
+    use mibri::ir::{BinaryOp, UnaryOp};
+    Devices::each(|device| {
+        let bodies: [fn(); 8] = [
+            || {
+                let _ = 1u32.constant().unary(UnaryOp::Sqrt);
+            },
+            || {
+                let _ = 1.0f32.constant().unary(UnaryOp::Not);
+            },
+            || {
+                let _ = true.constant().unary(UnaryOp::Neg);
+            },
+            || {
+                let _ = 1.0f32.constant().binary(BinaryOp::And, 1.0);
+            },
+            || {
+                let _ = 1u32.constant().binary(BinaryOp::Pow, 1);
+            },
+            || {
+                let _ = 1.0f32.constant().binary(BinaryOp::Shl, 1.0);
+            },
+            || {
+                let _ = u64::MAX.constant().binary(BinaryOp::MulHigh, u64::MAX);
+            },
+            || {
+                let _ = true.constant().binary(BinaryOp::Add, true);
+            },
+        ];
+        for (number, body) in bodies.into_iter().enumerate() {
+            let location = ["a", "b", "c", "d", "e", "f", "g", "h"][number];
+            let mut invocation = Invocation::new(Stage::Compute, "meaningless", location);
+            invocation.body(body);
+            assert!(device.run(invocation, 1).is_err(), "{number}");
+        }
+    });
+}
+
+/// Every step through a kernel is recursive, so its depth has a limit that a
+/// thread's stack has room for.
+#[test]
+fn kernels_can_only_be_so_deep() {
+    fn nest(depth: u32) {
+        let out = View::<u32>::parameter(Access::ReadWrite);
+        fn inner(out: View<u32>, depth: u32) {
+            match depth {
+                0 => out.at(0u32).set(1),
+                depth => Flow::if_then(out.at(depth).get().compare(CompareOp::Eq, 0), || inner(out, depth - 1)),
+            }
+        }
+        inner(out, depth);
+    }
+    Devices::each(|device| {
+        let out = device.buffer_from(&[0u32; 1]).unwrap();
+        for (depth, location, works) in [(190, "shallow", true), (5000, "deep", false)] {
+            let mut invocation = Invocation::new(Stage::Compute, "nested", location);
+            invocation.buffer(&out, Access::ReadWrite);
+            invocation.body(move || nest(depth));
+            // Describing the kernel is the test's own recursion.
+            let thread = std::thread::Builder::new().stack_size(64 << 20);
+            let device = device.clone();
+            let result = thread.spawn(move || device.run(invocation, 1).map(|_| ())).unwrap().join().unwrap();
+            assert_eq!(result.is_ok(), works, "{depth}");
+        }
+        assert_eq!(out.read().unwrap(), [1]);
     });
 }

@@ -12,6 +12,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::alloc::Layout;
 use std::any::Any;
 use std::cell::RefCell;
+use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
@@ -231,11 +232,14 @@ impl CPUQueue {
             .name("mibri-queue".to_owned())
             .spawn(move || {
                 for job in receiver {
-                    let result = job
-                        .waits
-                        .iter()
-                        .try_for_each(Fence::wait)
-                        .and_then(|()| job.commands.iter().try_for_each(|command| Worker::run(&pool, command)));
+                    let run = || {
+                        job.waits.iter().try_for_each(Fence::wait)?;
+                        job.commands.iter().try_for_each(|command| Worker::run(&pool, command))
+                    };
+                    // Who waits for the job would do so for ever if a panic
+                    // ended this thread.
+                    let result = std::panic::catch_unwind(AssertUnwindSafe(run))
+                        .unwrap_or_else(|_| Err(Worker::failed("a panic ended the work")));
                     drop(job.commands);
                     let mut done = Lock::get(&shared.done);
                     done.0 = job.submission;

@@ -37,9 +37,11 @@ assert_eq!(c.read()?, [19.0, 22.0, 43.0, 50.0]);
 | | |
 |---|---|
 | `Reduce::new(operation)` | One value from all elements: `Sum`, `Product`, `Min` or `Max` |
-| `Scan::inclusive(operation)`, `exclusive` | For each element, the value of all up to it, with or without itself. Input and output may be the same buffer |
+| `Scan::inclusive(operation)`, `exclusive` | For each element, the value of all up to it, with or without itself. Input and output may be the same buffer, but not overlap otherwise |
 | `Sort::ascending()`, `descending` | Sorts numbers of any type in place, and keeps the order of equal ones. `record_pairs` moves values along with their keys. Floats are ordered as by `total_cmp` |
 | `MatMul::new(rows, inner, columns)` | The product of two matrices stored row after row. `strides` leaves gaps between rows, `accumulate` adds to the result |
+
+If one of them fails while it is recorded, nothing of it stays in the list.
 
 Reductions, scans and sorts take up to 2^31 elements.
 

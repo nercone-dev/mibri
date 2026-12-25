@@ -99,6 +99,7 @@ the function is `unsafe` and says what has to hold:
 | | Why |
 |---|---|
 | `PointerValue::view`, `HandleValue::open` | Addresses and handles in memory may be stale, or made of any bits |
+| `KernelType::from_leaves`, `Merge::load` | They make a value of any bits, also a texture (`KernelType::PLAIN` says which types can take that) |
 | `Language::unchecked`, `Device::open_unchecked`, tiles | No bounds are checked |
 | `Device::import`, `Device::from_backend`, `QueueObject::submit`, `Builder::access` | The caller vouches for what is below or beside Mibri's checks |
 | Implementing `KernelType` or `Variable` by hand | Offsets are believed |
@@ -106,8 +107,15 @@ the function is `unsafe` and says what has to hold:
 Textures were elements of buffers themselves at first. Sampling one that had been dropped was a
 use after free in safe code, so buffers now hold a `Handle`.
 
-The arguments of every invocation are compared with the parameters its body took (kind, size of
-elements, access), also when the program was compiled before.
+A `View`, a `Place` and the values of textures know the kernel they belong to
+(`Builder::serial`). Values are numbers that every kernel has, so one that was carried into
+another kernel through a `Cell` would name some other length there, and nothing would check the
+bounds. For the same reason the builder never gives a number twice, not even one of a block that is
+thrown away. Plain `Expr`s need no such mark: whatever they name, their type and visibility are
+validated.
+
+The arguments of every invocation are compared with the parameters its body took (kind, size and
+alignment of elements, access), also when the program was compiled before.
 
 `Buffer::write` and `read` copy directly only while no queue of the device has work, and nothing
 is submitted meanwhile (`Activity`). Otherwise the device copies, in order with its work.
@@ -131,6 +139,18 @@ kernel's code. Files are written beside their place and renamed. A checksum find
 malice: who can write to the directory can choose what the device runs, as `docs/devices.md`
 says. Vulkan's pipeline cache is not kept there: the drivers in use have caches of their
 own.
+
+### Lists are not left half recorded
+
+A render pass without hardware, a scan or a sort becomes many commands. `Commands::together`
+takes back what was recorded if one of them fails. Barriers go with it, so the list goes on with a
+new one, instead of remembering what the hazards were before.
+
+### Memory that is kept is given back when it is needed
+
+Pools of staging and scratch memory (`Pool`) keep a limited number of bytes. When an allocation
+fails, `Device::with_room` lets go of the pools and of what finished work held, and tries once
+more. It does not wait for running work: a program may prefer the error to a pause of any length.
 
 ### Memory is asked for, not guessed
 

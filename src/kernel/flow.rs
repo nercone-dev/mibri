@@ -1,5 +1,6 @@
 use super::{Condition, Expr, Integer, IntoValue, KernelType, Merge, PlaceBase, PlaceRoot, Staged, View};
 use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Scalar, Statement, ValueID};
+use std::cell::Cell;
 
 /// Statements of the kernel language.
 pub struct Flow;
@@ -23,6 +24,7 @@ impl Flow {
 
     /// A variable that is assigned before it is read.
     pub fn uninitialized<T: KernelType>() -> T::Place {
+        const { assert!(T::PLAIN, "a variable for a texture or sampler needs a value") };
         // SAFETY: the variables are reserved for this type.
         unsafe { T::place(Self::reserve::<T>()) }
     }
@@ -31,7 +33,7 @@ impl Flow {
         let leaves = T::leaf_list();
         Builder::with(|b| {
             let ids: Vec<_> = leaves.iter().map(|leaf| b.local(leaf.scalar, None)).collect();
-            PlaceBase { root: PlaceRoot::Local { first: ids[0], index: None }, leaf: 0 }
+            PlaceBase { root: PlaceRoot::Local { first: ids[0], index: None }, leaf: 0, kernel: b.serial() }
         })
     }
 
@@ -41,8 +43,8 @@ impl Flow {
         <V::Type as KernelType>::Value: IntoValue<V::Type>,
     {
         let value = value.stage();
-        let array = View::<V::Type>::private(length);
-        Self::for_each(Self::range::<u32>(0, length), |i| super::Variable::set(&array.at(i), value));
+        let array = View::<V::Type>::unfilled(length);
+        array.fill(length, value);
         array
     }
 
@@ -54,6 +56,56 @@ impl Flow {
     /// `if condition { then }`
     pub fn if_then(condition: impl Condition, then: impl FnOnce()) {
         condition.choose(then, || ());
+    }
+
+    /// An `if` with a result, one branch of which leaves the function or loop
+    /// instead of giving one. `leaves` says which: the one for this value of
+    /// the condition.
+    pub fn if_else_leaving<R: Merge>(
+        condition: impl Condition,
+        leaves: bool,
+        leave: impl FnOnce(),
+        value: impl FnOnce() -> R,
+    ) -> R {
+        const { assert!(R::PLAIN, "a texture or sampler cannot come out of an `if` with a branch that leaves") };
+        let slot = R::reserve();
+        let value = || value().store(&slot);
+        if leaves {
+            condition.choose(leave, value)
+        } else {
+            condition.choose(value, leave)
+        }
+        // SAFETY: the type is plain, and where the kernel does not leave, the
+        // value was stored.
+        unsafe { R::load(&slot) }
+    }
+
+    /// Notes that a function of the kernel language is entered, until what it
+    /// gives is dropped.
+    ///
+    /// # Panics
+    ///
+    /// If more than 256 are entered inside of each other. A recursion that ends
+    /// only where the device says so would never end while the kernel is built.
+    #[track_caller]
+    pub fn enter() -> impl Drop {
+        const MOST: u32 = 256;
+        thread_local! {
+            static DEPTH: Cell<u32> = const { Cell::new(0) };
+        }
+        struct Entered;
+        impl Drop for Entered {
+            fn drop(&mut self) {
+                DEPTH.set(DEPTH.get() - 1);
+            }
+        }
+        DEPTH.set(DEPTH.get() + 1);
+        let entered = Entered;
+        assert!(
+            DEPTH.get() <= MOST,
+            "functions of a kernel call each other more than {MOST} deep: only constants can end a recursion"
+        );
+        entered
     }
 
     /// `while condition { body }`
@@ -189,6 +241,9 @@ impl<T: Integer> KernelRange<T> {
     /// Every `step`th number. A step of zero is taken as one.
     pub fn step_by(self, step: impl IntoValue<T>) -> Self {
         let step = step.into_value().max(T::from_f64(1.0));
+        if self.step.is_some() {
+            Builder::with(|b| b.error("a range has one `step_by` only: multiply the steps"));
+        }
         if self.reversed {
             Builder::with(|b| b.error("use `(a..b).step_by(n).rev()`, not `(a..b).rev().step_by(n)`"));
         }

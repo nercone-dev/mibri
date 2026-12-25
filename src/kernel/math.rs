@@ -178,6 +178,8 @@ impl Math {
     #[function]
     pub fn powf(x: f32, y: f32) -> f32 {
         let size = x.abs();
+        // With larger exponents every x but 1 is at zero or infinity already.
+        let exponent = y.clamp(-1.0e10, 1.0e10);
         // y * log2(|x|) as a rounded product and its error, so that the error
         // is not multiplied by a large y.
         let (m, rest, e) = Math::split_logarithm(size);
@@ -185,13 +187,14 @@ impl Math {
         let fraction = rest.mul_add(tail, m * tail) + rest;
         let high = fraction + m;
         let low = fraction - (high - m);
-        let whole = y * e;
-        let whole_rest = y.mul_add(e, -whole);
-        let part = y * high;
-        let part_rest = y.mul_add(high, -part) + y * low + whole_rest;
-        let whole = whole.clamp(-1.0e9, 1.0e9);
-        let n = (whole + part).clamp(-300.0, 300.0).round_ties_even();
-        let r = ((whole - n) + part) + part_rest;
+        let whole = exponent * e;
+        let whole_rest = exponent.mul_add(e, -whole);
+        let part = exponent * high;
+        let part_rest = exponent.mul_add(high, -part) + exponent * low + whole_rest;
+        // Fused with the products, whose errors are kept already, the sums
+        // would count them twice.
+        let n = Language::precise(|| whole + part).clamp(-300.0, 300.0).round_ties_even();
+        let r = Language::precise(|| ((whole - n) + part) + part_rest);
         let r = r.clamp(-1.0, 1.0) * std::f32::consts::LN_2;
         let bounded = n.clamp(-200.0, 200.0);
         let result = Math::scale(Math::exp_near_zero(r), bounded as i32);
@@ -367,14 +370,16 @@ impl<T: Real> Expr<T> {
         self.atan2(T::from_f64(1.0))
     }
 
+    /// Beyond -1 and 1 the angle there, unlike in Rust.
     pub fn asin(self) -> Self {
         let x = self.cast::<f32>();
-        x.atan2((1.0 - x * x).max(0.0).sqrt()).cast::<T>()
+        x.atan2(((1.0 - x) * (1.0 + x)).max(0.0).sqrt()).cast::<T>()
     }
 
+    /// Beyond -1 and 1 the angle there, unlike in Rust.
     pub fn acos(self) -> Self {
         let x = self.cast::<f32>();
-        (1.0 - x * x).max(0.0).sqrt().atan2(x).cast::<T>()
+        ((1.0 - x) * (1.0 + x)).max(0.0).sqrt().atan2(x).cast::<T>()
     }
 }
 

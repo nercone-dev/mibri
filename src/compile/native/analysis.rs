@@ -52,10 +52,10 @@ impl<'a> Analysis<'a> {
         // Everything is uniform until shown otherwise; what is shown for one
         // statement may matter for those before it.
         loop {
-            let known = (analysis.varying_locals.clone(), analysis.divergent_loops.len(), analysis.divergent_return);
+            let known = analysis.facts();
             let mut around = vec![Around { key: 0, varying: false }];
             analysis.block(&kernel.body, &mut around);
-            if known == (analysis.varying_locals.clone(), analysis.divergent_loops.len(), analysis.divergent_return) {
+            if known == analysis.facts() {
                 break;
             }
         }
@@ -66,6 +66,12 @@ impl<'a> Analysis<'a> {
             Spans::find(kernel, &mut analysis.kept);
         }
         analysis
+    }
+
+    /// How much is known to differ. It only ever becomes more.
+    fn facts(&self) -> (usize, usize, bool) {
+        let locals = self.varying_locals.iter().filter(|varying| **varying).count();
+        (locals, self.divergent_loops.len(), self.divergent_return)
     }
 
     /// How often statements read or write each variable.

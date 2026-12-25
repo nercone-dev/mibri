@@ -343,9 +343,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     let size = length * self.lanes * Self::scalar_type(local.scalar).bytes().max(4);
                     let offset = self.context_size.next_multiple_of(16);
                     self.context_size = offset + size;
-                    let start = self.b.ins().iadd_imm_s(self.context, offset as i64);
-                    self.clear(start, size.next_multiple_of(16));
-                    self.context_size = self.context_size.next_multiple_of(16);
                     LocalSlot::Array(offset)
                 }
                 None => {
@@ -361,28 +358,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
             };
             self.locals.push(slot);
         }
-    }
-
-    /// Writes zeros, sixteen bytes at a time.
-    fn clear(&mut self, start: Value, size: u32) {
-        let zero = self.zero(types::I32X4);
-        if size <= 256 {
-            for offset in (0..size).step_by(16) {
-                self.b.ins().store(Self::flags(), zero, start, offset as i32);
-            }
-            return;
-        }
-        let (head, done) = (self.b.create_block(), self.b.create_block());
-        let at = self.b.append_block_param(head, types::I64);
-        let end = self.b.ins().iadd_imm_s(start, size as i64);
-        self.b.ins().jump(head, &[start.into()]);
-        self.b.switch_to_block(head);
-        let zero = self.zero(types::I32X4);
-        self.b.ins().store(Self::flags(), zero, at, 0);
-        let next = self.b.ins().iadd_imm_s(at, 16);
-        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next, end);
-        self.b.ins().brif(more, head, &[next.into()], done, &[]);
-        self.b.switch_to_block(done);
     }
 
     // Masks.
@@ -982,11 +957,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     /// Loads an element as [`Self::scalar_type`] says, but halves as their
-    /// bits in 32.
+    /// bits in 32. Of a `bool` one bit counts: shared memory that nobody wrote
+    /// to can hold any byte, and all of the bits of a mask have to be equal.
     fn load_raw(&mut self, scalar: Scalar, address: Value) -> Value {
         let flags = Self::flags();
         match scalar {
-            Scalar::Bool => self.b.ins().load(types::I8, flags, address, 0),
+            Scalar::Bool => {
+                let byte = self.b.ins().load(types::I8, flags, address, 0);
+                self.b.ins().band_imm_s(byte, 1)
+            }
             Scalar::I8 => self.b.ins().sload8(types::I32, flags, address, 0),
             Scalar::U8 => self.b.ins().uload8(types::I32, flags, address, 0),
             Scalar::I16 => self.b.ins().sload16(types::I32, flags, address, 0),
@@ -1021,7 +1000,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 .iter()
                 .map(|address| {
                     let byte = self.b.ins().uload8(types::I32, Self::flags(), *address, 0);
-                    self.b.ins().ineg(byte)
+                    let bit = self.b.ins().band_imm_s(byte, 1);
+                    self.b.ins().ineg(bit)
                 })
                 .collect();
             return self.gather(scalar, &lanes);
@@ -1375,9 +1355,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         (0..self.lanes)
             .map(|lane| {
                 let index = self.lane(Scalar::U32, index, lane);
-                let index = self.b.ins().uextend(types::I64, index);
-                let bytes = self.b.ins().imul_imm_s(index, size as i64);
-                self.b.ins().iadd(base, bytes)
+                self.array_element(base, index, size)
             })
             .collect()
     }
@@ -1387,7 +1365,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         (self.kernel.shared[id.0 as usize].scalar, self.b.ins().iadd_imm_s(self.shared_base, offset as i64))
     }
 
-    fn shared_element(&mut self, base: Value, index: Value, size: u32) -> Value {
+    fn array_element(&mut self, base: Value, index: Value, size: u32) -> Value {
         let index = self.b.ins().uextend(types::I64, index);
         let bytes = self.b.ins().imul_imm_s(index, size as i64);
         self.b.ins().iadd(base, bytes)
@@ -1397,7 +1375,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let (scalar, base) = self.shared_array(id);
         match self.data(index) {
             Data::Uniform(index) => {
-                let place = self.shared_element(base, index, scalar.size());
+                let place = self.array_element(base, index, scalar.size());
                 Data::Uniform(self.load_scalar(scalar, place))
             }
             Data::Linear(first, 1) => {
@@ -1405,7 +1383,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 Data::Varying(self.fast_or_slow(
                     condition,
                     |this| {
-                        let place = this.shared_element(base, first, scalar.size());
+                        let place = this.array_element(base, first, scalar.size());
                         this.load_row(scalar, place)
                     },
                     |this| this.load_shared_each(base, scalar, index),
@@ -1425,7 +1403,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let (scalar, base) = self.shared_array(id);
         let data = self.data(index);
         if let (Data::Uniform(index), Some(value)) = (&data, self.uniform(value)) {
-            let place = self.shared_element(base, *index, scalar.size());
+            let place = self.array_element(base, *index, scalar.size());
             return self.store_scalar(scalar, value, place);
         }
         if let Data::Linear(first, 1) = data {
@@ -1433,7 +1411,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             self.fast_or_slow(
                 condition,
                 |this| {
-                    let place = this.shared_element(base, first, scalar.size());
+                    let place = this.array_element(base, first, scalar.size());
                     let parts = this.varying(value);
                     this.store_row(scalar, &parts, place);
                     Vec::new()
@@ -1486,7 +1464,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let base = self.b.ins().iadd_imm_s(self.context, offset as i64);
         let size = Self::slot_size(scalar);
         if let Some(index) = self.uniform(index) {
-            let row = self.shared_element(base, index, size * self.lanes);
+            let row = self.array_element(base, index, size * self.lanes);
             let ty = Self::vector_type(scalar);
             let parts = (0..self.parts(scalar)).map(|p| self.b.ins().load(ty, Self::flags(), row, p as i32 * 16));
             return Data::Varying(parts.collect());
@@ -1528,7 +1506,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let size = Self::slot_size(scalar);
         let mut parts = self.varying(value);
         if let Some(index) = self.uniform(index) {
-            let row = self.shared_element(base, index, size * self.lanes);
+            let row = self.array_element(base, index, size * self.lanes);
             if self.active.is_some() {
                 let ty = Self::vector_type(scalar);
                 let old: Vec<_> = (0..self.parts(scalar))
@@ -1555,7 +1533,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     // Atomic operations.
 
-    /// Whether the place is the same for all lanes, and its address then.
+    /// The address for each lane, or the sink for lanes that change nothing.
     fn atomic_places(&mut self, place: &AtomicPlace, scalar: Scalar) -> Vec<Value> {
         match place {
             AtomicPlace::Buffer(address) => self.lane_addresses(address, self.context),
@@ -1755,7 +1733,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let ty = Self::vector_type(scalar).lane_type();
         if let Some(lane) = self.uniform(lane) {
             let lane = self.b.ins().band_imm_s(lane, self.lanes as i64 - 1);
-            let place = self.shared_element(start, lane, 4);
+            let place = self.array_element(start, lane, 4);
             return Data::Uniform(self.b.ins().load(ty, Self::flags(), place, 0));
         }
         let lane = self.varying(lane);
@@ -1944,8 +1922,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             Op::Cast(a) => {
                 let from = self.kernel.scalar(*a);
-                let a = self.operand(width, *a);
-                self.cast(width, from, scalar, &a)
+                let mut operand = self.operand(width, *a);
+                if from == Scalar::F16 && !self.is_rounded(*a) {
+                    operand = operand.iter().map(|value| self.round_half(width, *value)).collect();
+                }
+                self.cast(width, from, scalar, &operand)
             }
             Op::Bitcast(a) => {
                 let from = self.kernel.scalar(*a);
@@ -2328,6 +2309,22 @@ impl<'a, 'b> Emitter<'a, 'b> {
         if width == Width::Vector { self.halves_to_floats(bits) } else { self.scalar_from_half(bits) }
     }
 
+    fn round_half(&mut self, width: Width, value: Value) -> Value {
+        let bits = self.half_bits(width, value);
+        self.half_value(width, bits)
+    }
+
+    /// Whether a half is known to have no more digits than its type.
+    fn is_rounded(&self, id: ValueID) -> bool {
+        let definition = self.definitions[id.0 as usize];
+        let is_exact = |op: &Op| {
+            // (Private variables and arrays hold what was computed.)
+            matches!(op, Op::Constant(_) | Op::Argument(_) | Op::Load(_) | Op::LoadShared { .. })
+                || matches!(op, Op::Cast(_) | Op::Bitcast(_))
+        };
+        definition.as_ref().is_some_and(is_exact)
+    }
+
     fn reinterpret(&mut self, width: Width, from: Scalar, to: Scalar, value: Value) -> Value {
         match (from, to) {
             (Scalar::F16, _) => {
@@ -2350,13 +2347,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         // Halves are computed with as `f32`.
         if to == Scalar::F16 {
             let single = self.cast(width, from, Scalar::F32, a);
-            return single
-                .into_iter()
-                .map(|value| {
-                    let bits = self.half_bits(width, value);
-                    self.half_value(width, bits)
-                })
-                .collect();
+            return single.into_iter().map(|value| self.round_half(width, value)).collect();
         }
         let from = if from == Scalar::F16 { Scalar::F32 } else { from };
         if from == to {

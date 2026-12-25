@@ -6,6 +6,8 @@ use super::*;
 pub struct Validator<'a> {
     kernel: &'a Kernel,
     visible: Vec<bool>,
+    /// The operands of the current statement; kept for its memory.
+    operands: Vec<ValueID>,
 }
 
 impl<'a> Validator<'a> {
@@ -19,7 +21,7 @@ impl<'a> Validator<'a> {
         if kernel.locals.iter().any(|l| l.length == Some(0)) {
             return Err(format!("{}: a private array has no elements", kernel.name));
         }
-        let mut validator = Self { kernel, visible: vec![false; kernel.values.len()] };
+        let mut validator = Self { kernel, visible: vec![false; kernel.values.len()], operands: Vec::new() };
         validator.block(&kernel.body, false).map_err(|e| format!("{}: {e}", kernel.name))
     }
 
@@ -60,13 +62,9 @@ impl<'a> Validator<'a> {
     }
 
     fn statement(&mut self, statement: &Statement, in_loop: bool, defined: &mut Vec<u32>) -> Result<(), String> {
-        let mut result = Ok(());
-        statement.clone().operands(&mut |v| {
-            if result.is_ok() {
-                result = self.used(*v).map(|_| ());
-            }
-        });
-        result?;
+        self.operands.clear();
+        statement.collect_operands(&mut self.operands);
+        self.operands.iter().try_for_each(|v| self.used(*v).map(|_| ()))?;
         let compute = self.kernel.stage == Stage::Compute;
         match statement {
             Statement::Let(_, Op::Atomic { .. } | Op::CompareExchange { .. }) if !compute => {
@@ -258,6 +256,8 @@ impl<'a> Validator<'a> {
                 Err("shaders have no workgroup, no subgroup and no global index".to_owned())
             }
             Op::Constant(constant) if constant.scalar != result => Err("a constant has the wrong type".to_owned()),
+            Op::Unary(op, _) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
+            Op::Binary(op, ..) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
             Op::Unary(_, a) | Op::Subgroup(_, a) => self.expect(*a, result),
             Op::Binary(_, a, b) => self.expect(*a, result).and_then(|()| self.expect(*b, result)),
             Op::Compare(_, a, b) => self.expect(*b, self.kernel.scalar(*a)),

@@ -28,6 +28,7 @@ impl FragmentInput {
     /// The centre of the pixel, counted from the top left corner of the
     /// target, the depth, and the reciprocal of the clip-space w.
     pub fn position() -> Value<Float4> {
+        Shader::expect_fragment("only a fragment shader has a position of the pixel");
         let locals = Builder::with(|b| {
             if let Some(locals) = b.interface().fragment_position {
                 return locals;
@@ -41,6 +42,7 @@ impl FragmentInput {
 
     /// Whether the triangle's vertices go counter-clockwise on the target.
     pub fn is_front() -> Expr<bool> {
+        Shader::expect_fragment("only a fragment shader knows the side of the triangle");
         Expr::new(Builder::with(|b| {
             let id = match b.interface().front_facing {
                 Some(id) => id,
@@ -80,6 +82,8 @@ impl Shader {
 
     /// What the vertex shader gave, interpolated.
     pub fn input<T: KernelType>() -> T::Value {
+        const { assert!(T::PLAIN, "textures and samplers cannot be interpolated") };
+        Self::expect_fragment("only a fragment shader has an input from the vertex shader");
         let leaves = T::leaf_list();
         let ids: Vec<_> = Builder::with(|b| {
             leaves
@@ -91,7 +95,8 @@ impl Shader {
                 })
                 .collect()
         });
-        T::from_leaves(&ids)
+        // SAFETY: the type is plain.
+        unsafe { T::from_leaves(&ids) }
     }
 
     /// The change of `value` from this pixel to the one on the right.
@@ -108,11 +113,17 @@ impl Shader {
 
     /// Derivatives compare a pixel with those beside it.
     pub(crate) fn need_neighbours() {
-        let is_vertex = Builder::with(|b| b.kernel().stage == Stage::Vertex) || VertexContext::is_active();
-        let is_kernel = Builder::with(|b| b.kernel().stage == Stage::Compute) && !FragmentContext::is_active();
-        if is_vertex || is_kernel {
-            Builder::with(|b| b.error("only a fragment shader has derivatives; use `sample_level` for textures"));
-        }
+        Self::expect_fragment("only a fragment shader has derivatives; use `sample_level` for textures");
+    }
+
+    /// Reports `message` outside of fragment shaders, which may also run inside
+    /// of a compute kernel.
+    fn expect_fragment(message: &str) {
+        Builder::with(|b| {
+            if b.kernel().stage != Stage::Fragment && !FragmentContext::is_active() {
+                b.error(message);
+            }
+        });
     }
 
     /// Leaves the pixel as it is, whatever the shader gives. The rest of the
@@ -124,6 +135,7 @@ impl Shader {
     /// Replaces the depth of the pixel. Where the shader does not get here the
     /// pixel keeps the depth of the triangle.
     pub fn set_depth(depth: Expr<f32>) {
+        Self::expect_fragment("only a fragment shader sets a depth");
         Builder::with(|b| {
             let id = match b.interface().depth {
                 Some(id) => id,
@@ -159,10 +171,6 @@ thread_local! {
 impl VertexContext {
     fn local(builtin: Builtin) -> Option<LocalID> {
         VERTEX.get().map(|[vertex, instance]| if builtin == Builtin::VertexIndex { vertex } else { instance })
-    }
-
-    pub fn is_active() -> bool {
-        VERTEX.get().is_some()
     }
 
     /// Runs `body` with the vertex and instance in these variables.

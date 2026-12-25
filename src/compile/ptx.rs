@@ -12,6 +12,8 @@ use std::fmt::Write;
 pub struct PTXWriter<'a> {
     kernel: &'a Kernel,
     constants: Vec<Option<Constant>>,
+    /// Values the body assigns; the optimizer leaves many without use.
+    assigned: Vec<bool>,
     out: String,
     /// How many registers of each class there are.
     registers: HashMap<&'static str, u32>,
@@ -38,6 +40,7 @@ impl<'a> PTXWriter<'a> {
         let mut writer = Self {
             kernel,
             constants: kernel.constants(),
+            assigned: kernel.assigned(),
             out: String::new(),
             registers: HashMap::new(),
             labels: 0,
@@ -66,8 +69,11 @@ impl<'a> PTXWriter<'a> {
                 let _ = writeln!(module, "  .reg .{} %{class}<{count}>;", Self::class_type(class));
             }
         }
+        // Constants are literals and need none.
         for (index, scalar) in kernel.values.iter().enumerate() {
-            let _ = writeln!(module, "  .reg .{} %v{index};", Self::class_type(Self::class(*scalar)));
+            if writer.assigned[index] && writer.constants[index].is_none() {
+                let _ = writeln!(module, "  .reg .{} %v{index};", Self::class_type(Self::class(*scalar)));
+            }
         }
         for (index, local) in kernel.locals.iter().enumerate() {
             if local.length.is_none() {
@@ -193,33 +199,8 @@ impl<'a> PTXWriter<'a> {
                 (None, Scalar::F16 | Scalar::F32) => self.line(format!("mov.f32 %l{index}, 0f00000000;")),
                 (None, Scalar::F64) => self.line(format!("mov.f64 %l{index}, 0d0000000000000000;")),
                 (None, scalar) => self.line(format!("mov.{} %l{index}, 0;", Self::untyped(scalar))),
-                (Some(length), scalar) => self.clear(&format!("l{index}"), length * scalar.size()),
+                (Some(_), _) => {}
             }
-        }
-    }
-
-    /// Zeroes a private array, whose bytes may be fewer than whole words.
-    fn clear(&mut self, name: &str, bytes: u32) {
-        let base = self.register("d");
-        self.line(format!("mov.u64 {base}, {name};"));
-        let words = bytes / 4;
-        if words <= 16 {
-            for word in 0..words {
-                self.line(format!("st.local.u32 [{base}+{}], 0;", word * 4));
-            }
-        } else {
-            let (offset, more, head) = (self.register("d"), self.register("p"), self.label());
-            let place = self.register("d");
-            self.line(format!("mov.u64 {offset}, 0;"));
-            self.mark(head);
-            self.line(format!("add.u64 {place}, {base}, {offset};"));
-            self.line(format!("st.local.u32 [{place}], 0;"));
-            self.line(format!("add.u64 {offset}, {offset}, 4;"));
-            self.line(format!("setp.lt.u64 {more}, {offset}, {};", words * 4));
-            self.line(format!("@{more} bra L{head};"));
-        }
-        for byte in words * 4..bytes {
-            self.line(format!("st.local.u8 [{base}+{byte}], 0;"));
         }
     }
 
@@ -375,7 +356,8 @@ impl<'a> PTXWriter<'a> {
         self.line(format!("and.b32 {quarter}, {index}, 3;"));
         // Bytes from element to element of a register.
         let along = (tile.role == TileUse::A) != transposed;
-        let step = (!along).then(|| {
+        // What is not made of whole words has to be put together.
+        let step = (!along && size < 4).then(|| {
             let (bytes, wide) = (self.register("r"), self.register("d"));
             self.line(format!("mul.lo.u32 {bytes}, {stride}, {size};"));
             self.line(format!("cvt.u64.u32 {wide}, {bytes};"));
@@ -399,7 +381,7 @@ impl<'a> PTXWriter<'a> {
             self.line(format!("add.u64 {first}, {first}, {offset};"));
             match &step {
                 // An element of a sum, or neighbours: whole words.
-                step if size == 4 || step.is_none() => {
+                None => {
                     let line = if load {
                         format!("ld.{space}.b32 {register}, [{first}];")
                     } else {
@@ -407,10 +389,7 @@ impl<'a> PTXWriter<'a> {
                     };
                     self.line(line);
                 }
-                step => {
-                    let step = step.clone().unwrap_or_default();
-                    self.move_apart(space, &register, &first, &step, size, load);
-                }
+                Some(step) => self.move_apart(space, &register, &first, step, size, load),
             }
         }
     }
@@ -707,15 +686,7 @@ impl<'a> PTXWriter<'a> {
             Op::Dot4 { signed, a, b } => {
                 let (a, b) = (self.value(*a), self.value(*b));
                 let ty = if *signed { "s32" } else { "u32" };
-                let sum = self.register("r");
-                self.line(format!("mov.b32 {sum}, 0;"));
-                for byte in 0..4 {
-                    let (x, y) = (self.register("r"), self.register("r"));
-                    self.line(format!("bfe.{ty} {x}, {a}, {}, 8;", byte * 8));
-                    self.line(format!("bfe.{ty} {y}, {b}, {}, 8;", byte * 8));
-                    self.line(format!("mad.lo.{ty} {sum}, {x}, {y}, {sum};"));
-                }
-                self.line(format!("mov.b32 {to}, {sum};"));
+                self.line(format!("dp4a.{ty}.{ty} {to}, {a}, {b}, 0;"));
             }
             Op::Shuffle(a, lane) => {
                 let (a, lane, mask) = (self.value(*a), self.operand(*lane), self.members());
@@ -879,12 +850,22 @@ impl<'a> PTXWriter<'a> {
             BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
         };
         self.line(format!("{instruction} {to}, {a}, {b};"));
-        self.wrap(to, scalar);
+        // The others stay in the range of their operands. (The minimum divided
+        // by -1 does not, but the builder makes a negation of it.)
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl) {
+            self.wrap(to, scalar);
+        }
     }
 
     fn cast(&mut self, to: &str, scalar: Scalar, a: ValueID) {
         let from = self.kernel.scalar(a);
-        let a = self.value(a);
+        let mut a = self.value(a);
+        if from == Scalar::F16 {
+            // It may have more digits until now.
+            let (half, rounded) = (self.half(&a), self.register("f"));
+            self.line(format!("cvt.f32.f16 {rounded}, {half};"));
+            a = rounded;
+        }
         let (ty, of) = (Self::held(scalar), Self::held(from));
         match (from.is_float(), scalar.is_float()) {
             _ if from == Scalar::Bool => {

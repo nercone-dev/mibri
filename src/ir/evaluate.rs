@@ -65,7 +65,7 @@ impl Constant {
                     BinaryOp::Xor => a ^ b,
                     BinaryOp::Shl if (0..width).contains(&b) => a << b,
                     BinaryOp::Shr if (0..width).contains(&b) => a >> b,
-                    BinaryOp::MulHigh => (a * b) >> 32,
+                    BinaryOp::MulHigh if width == 32 => (a * b) >> 32,
                     _ => return None,
                 },
             ));

@@ -7,7 +7,7 @@ use crate::compile::c::{CWriter, Dialect};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Scalar, Target, TextureModel, TileShape};
-use libloading::{Library, Symbol};
+use libloading::Symbol;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::{Arc, OnceLock};
@@ -34,16 +34,7 @@ struct RuntimeCompiler {
 impl RuntimeCompiler {
     fn load() -> Result<Self> {
         let missing = |error: libloading::Error| Error::Unavailable(format!("no HIPRTC: {error}"));
-        let mut library = Err(Error::Unavailable("no HIPRTC".to_owned()));
-        for name in HIPBackend::COMPILERS {
-            // SAFETY: the library of the vendor can be loaded at any time.
-            library = unsafe { Library::new(name) }.map_err(missing);
-            if library.is_ok() {
-                break;
-            }
-        }
-        // Never unloaded, as the driver.
-        let library: &'static Library = Box::leak(Box::new(library?));
+        let library = StreamDriver::library("HIPRTC", &HIPBackend::COMPILERS)?;
         // SAFETY: the declarations follow `hiprtc.h`.
         unsafe {
             Ok(Self {
@@ -211,7 +202,7 @@ impl HIPBackend {
         digits.get(..digits.len().checked_sub(2)?)?.parse().ok()
     }
 
-    fn describe(driver: &StreamDriver, index: usize) -> Result<(DeviceInfo, String)> {
+    fn describe(driver: &StreamDriver, index: usize) -> Result<(DeviceInfo, Box<Properties>)> {
         let properties = Self::properties(driver, index)?;
         let architecture = properties.architecture();
         let subgroup_size = match Self::generation(&architecture) {
@@ -237,7 +228,7 @@ impl HIPBackend {
             atomic64: true,
             float32_filter: true,
         };
-        Ok((info, architecture))
+        Ok((info, properties))
     }
 
     pub fn list() -> Vec<DeviceInfo> {
@@ -267,8 +258,8 @@ impl HIPBackend {
         if index >= driver.device_count() {
             return Err(Error::Unavailable(format!("no HIP device {index}")));
         }
-        let (info, architecture) = Self::describe(driver, index)?;
-        let properties = Self::properties(driver, index)?;
+        let (info, properties) = Self::describe(driver, index)?;
+        let architecture = properties.architecture();
         let options = vec![
             format!("--offload-arch={architecture}"),
             "-std=c++20".to_owned(),

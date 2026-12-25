@@ -93,7 +93,6 @@ pub enum VendorFunctions {
 /// A loaded driver.
 pub struct StreamDriver {
     pub kind: BackendKind,
-    /// Never unloaded: drivers have threads of their own.
     pub library: &'static Library,
     pub functions: StreamFunctions,
     vendor: VendorFunctions,
@@ -103,18 +102,25 @@ impl StreamDriver {
     const OUT_OF_MEMORY: c_int = 2;
     const NOT_READY: c_int = 600;
 
+    /// The first of these libraries of a vendor that is there. `what` it is
+    /// goes into the error. It is never unloaded: drivers have threads of
+    /// their own.
+    pub fn library(what: &str, names: &[&str]) -> Result<&'static Library> {
+        let mut result = Err(Error::Unavailable(format!("no {what}")));
+        for name in names {
+            // SAFETY: the vendors' libraries can be loaded at any time.
+            match unsafe { Library::new(*name) } {
+                Ok(library) => return Ok(Box::leak(Box::new(library))),
+                Err(error) => result = Err(Error::Unavailable(format!("no {what}: {error}"))),
+            }
+        }
+        result
+    }
+
     /// The first library that is there, with every function Mibri uses.
     pub fn load(kind: BackendKind, names: &[&str]) -> Result<Self> {
         let missing = |error: libloading::Error| Error::Unavailable(format!("no {kind} driver: {error}"));
-        let mut library = Err(Error::Unavailable(format!("no {kind} driver")));
-        for name in names {
-            // SAFETY: the vendors' drivers can be loaded at any time.
-            library = unsafe { Library::new(*name) }.map_err(missing);
-            if library.is_ok() {
-                break;
-            }
-        }
-        let library: &'static Library = Box::leak(Box::new(library?));
+        let library = Self::library(&format!("{kind} driver"), names)?;
         // SAFETY: the declarations follow the vendors' headers.
         let vendor = unsafe {
             if kind == BackendKind::CUDA {

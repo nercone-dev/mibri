@@ -5,7 +5,7 @@
 | Backend | Needs |
 |---|---|
 | Metal | macOS 15 or iOS 18, and a GPU of the Apple7 family (M1, A14) or newer |
-| Vulkan | Version 1.3 with buffer addresses, descriptor indexing, scalar block layout and subgroup operations |
+| Vulkan | Version 1.3 with buffer addresses, descriptor indexing and subgroup operations |
 | CUDA | A driver of NVIDIA, and a GPU of Volta (`sm_70`) or newer. CUDA's own toolkit is not needed |
 | HIP | `libamdhip64` and `libhiprtc` of ROCm 6 or newer |
 | CPU | AArch64 or x86-64 with SSE4.2; faster with FMA |
@@ -38,6 +38,7 @@ These remain although the source is the same:
 | 64-bit atomics | See `DeviceInfo::atomic64` |
 | `f16` arithmetic | Done with 32 bits on CPU and CUDA, and on Vulkan devices without `shaderFloat16` |
 | `f64` to `f16` | Rounded twice on Vulkan devices without `shaderFloat16` |
+| Division of floats | Vulkan devices may be wrong in the last two bits |
 | Subnormal `f32` | Metal and Vulkan devices may take them for zero |
 | `mul_add` | Vulkan devices without `VK_KHR_shader_fma` may round twice |
 | Accuracy of `sin`, `exp`, ... | Differs in the last bits |

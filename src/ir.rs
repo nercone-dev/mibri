@@ -219,6 +219,22 @@ pub enum UnaryOp {
     DerivativeY,
 }
 
+impl UnaryOp {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
+        match self {
+            Self::Neg | Self::Abs => !matches!(scalar, Scalar::Bool),
+            Self::Not => !scalar.is_float(),
+            Self::Floor | Self::Ceil | Self::Round | Self::Trunc | Self::Sqrt | Self::Rsqrt => scalar.is_float(),
+            Self::Exp | Self::Exp2 | Self::Ln | Self::Log2 | Self::Sin | Self::Cos | Self::Tanh => {
+                matches!(scalar, Scalar::F32)
+            }
+            Self::CountOnes | Self::LeadingZeros | Self::TrailingZeros | Self::ReverseBits => scalar.is_integer(),
+            Self::DerivativeX | Self::DerivativeY => matches!(scalar, Scalar::F16 | Scalar::F32),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
     Add,
@@ -240,6 +256,21 @@ pub enum BinaryOp {
     Atan2,
     /// The high half of the full product of two 32-bit integers.
     MulHigh,
+}
+
+impl BinaryOp {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
+        match self {
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::Min | Self::Max => {
+                !matches!(scalar, Scalar::Bool)
+            }
+            Self::And | Self::Or | Self::Xor => !scalar.is_float(),
+            Self::Shl | Self::Shr => scalar.is_integer(),
+            Self::Pow | Self::Atan2 => matches!(scalar, Scalar::F32),
+            Self::MulHigh => matches!(scalar, Scalar::I32 | Scalar::U32),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -707,7 +738,8 @@ impl Statement {
 
 pub type Block = Vec<Statement>;
 
-/// A variable or array private to an invocation, zero at the start.
+/// A variable or array private to an invocation. Variables are zero at the
+/// start, the contents of arrays undefined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Local {
     pub scalar: Scalar,
@@ -740,13 +772,42 @@ pub enum Access {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Parameter {
     /// 16 bytes at `offset`: the device address (`U64`), the number of
-    /// elements (`U32`, saturated) of `element` bytes, and four bytes of
-    /// padding.
-    Buffer { offset: u32, element: u32, access: Access },
+    /// elements (`U32`, saturated) of `element` bytes, whose addresses are
+    /// multiples of `align`, and four bytes of padding.
+    Buffer { offset: u32, element: u32, align: u32, access: Access },
     /// Plain data of `size` bytes.
-    Data { offset: u32, size: u32 },
+    Data { offset: u32, size: u32, align: u32 },
     /// A `U64` texture or sampler handle.
     Handle { offset: u32, kind: HandleKind },
+}
+
+impl Parameter {
+    /// Where it starts in the argument block.
+    pub fn offset(&self) -> u32 {
+        match *self {
+            Self::Buffer { offset, .. } | Self::Data { offset, .. } | Self::Handle { offset, .. } => offset,
+        }
+    }
+
+    /// Bytes it takes in the argument block.
+    pub fn size(&self) -> u32 {
+        match *self {
+            Self::Buffer { .. } => 16,
+            Self::Data { size, .. } => size,
+            Self::Handle { .. } => 8,
+        }
+    }
+
+    /// The same parameter in an argument block that has `end` bytes already.
+    pub fn after(self, end: u32) -> Self {
+        match self {
+            Self::Buffer { element, align, access, .. } => {
+                Self::Buffer { offset: end.next_multiple_of(8), element, align, access }
+            }
+            Self::Data { size, align, .. } => Self::Data { offset: end.next_multiple_of(align), size, align },
+            Self::Handle { kind, .. } => Self::Handle { offset: end.next_multiple_of(8), kind },
+        }
+    }
 }
 
 /// What a handle leads to.
@@ -843,6 +904,24 @@ impl Kernel {
             }
         }
         let mut out = vec![None; self.values.len()];
+        collect(&self.body, &mut out);
+        out
+    }
+
+    /// Whether the body assigns a value, by value index. Values that were found
+    /// to be of no use are still numbered.
+    pub fn assigned(&self) -> Vec<bool> {
+        fn collect(block: &Block, out: &mut Vec<bool>) {
+            for statement in block {
+                match statement {
+                    Statement::Let(id, _) | Statement::For { index: id, .. } => out[id.0 as usize] = true,
+                    Statement::Texture(ids, _) => ids.iter().for_each(|id| out[id.0 as usize] = true),
+                    _ => {}
+                }
+                statement.blocks().into_iter().flatten().for_each(|b| collect(b, out));
+            }
+        }
+        let mut out = vec![false; self.values.len()];
         collect(&self.body, &mut out);
         out
     }
