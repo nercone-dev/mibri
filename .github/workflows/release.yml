@@ -1,8 +1,8 @@
 name: Release
 
-# Runs for a vX.Y.Z tag that is pushed or a release that is published: the tests, then
-# nercone-dev/workflows' release, which writes the version into the manifest and
-# publishes both crates to crates.io.
+# Runs for a vX.Y.Z tag that is pushed or a release that is published: the Build, the tests of
+# test.yml, then nercone-dev/workflows' release, which commits the version and publishes both
+# crates to crates.io.
 
 on:
   push:
@@ -18,8 +18,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Everything this run tests and releases, with the version of the tag written into it
+  # (nercone-dev/workflows, docs/build.md). Its output skip is "true" when another run handles
+  # the release (the push of a tag whose release is published), or it is a prerelease.
+  build:
+    name: Build
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      version-files: Cargo.toml
+      platforms: x86_64-linux aarch64-linux aarch64-macos x86_64-windows
+      build-rust: true
+      build-rust-docs: true
+      build-rust-crates: true
+      # mibri needs mibri-macros, so both are published, in this order.
+      rust-publish-args: --workspace
+
   test:
     name: Test
+    needs: build
+    if: needs.build.outputs.skip != 'true'
+    # What test.yml's test job asks for (security-events: write is for CodeQL).
     permissions:
       contents: read
       security-events: write
@@ -27,15 +45,13 @@ jobs:
 
   release:
     name: Release
-    needs: test
+    needs: [build, test]
     permissions:
       contents: write
     uses: nercone-dev/workflows/.github/workflows/release.yml@main
     with:
       version: true
-      version-files: Cargo.toml
       publish-rust: true
-      # mibri needs mibri-macros, so both are published, in this order.
       rust-publish-args: --workspace
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}

@@ -10,46 +10,52 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      prebuilt:
+        description: The calling workflow has run the Build, as release.yml does.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
-# github.workflow is the caller's name when this runs from workflow_call;
-# "-test-" keeps this group apart from the caller's.
+# github.workflow is the caller's name when this runs from workflow_call; "-test-" keeps
+# this group apart from the caller's.
 concurrency:
   group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Built once for every platform; the jobs of test, and publish-rust of release.yml,
-  # unpack it and fail without it (nercone-dev/workflows, docs/build.md).
+  # What the tests work on (nercone-dev/workflows, docs/build.md). In a run for a release,
+  # release.yml has built it.
   build:
     name: Build
+    if: ${{ !inputs.prebuilt }}
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64
+      platforms: x86_64-linux aarch64-linux aarch64-macos x86_64-windows
       build-rust: true
-      rust-docs: true
+      build-rust-docs: true
 
   test:
     name: Test
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     # security-events: write is for test-codeql, which uploads to code scanning.
     permissions:
       contents: read
       security-events: write
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64
+      platforms: x86_64-linux aarch64-linux aarch64-macos x86_64-windows
       test-rust: true
       # Backends exclude each other by platform: code for others is checked here.
       rust-target-checks: |
-        linux-x86_64 aarch64-linux-android --lib
-        linux-x86_64 x86_64-unknown-freebsd --lib
-        macos-aarch64 aarch64-apple-ios --lib
+        x86_64-linux aarch64-linux-android --lib
+        x86_64-linux x86_64-unknown-freebsd --lib
+        aarch64-macos aarch64-apple-ios --lib
       test-rust-features: true
       rust-each-feature: true
-      test-rust-docs: true
       test-rust-deny: true
       test-osv: true
       test-codeql: true
