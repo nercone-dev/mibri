@@ -47,4 +47,6 @@ Reductions, scans and sorts take up to 2^31 elements.
 
 Sums of floats depend on the order of the additions, which differs between devices.
 The product of matrices uses the device's matrix units for `f16`, and for `f32` where
-they have it. Units that only add up 16-bit numbers round accordingly.
+they have it. Sums of `f16` products are held as `f32`, except on Vulkan devices whose units
+only add up 16-bit numbers: there long sums stop growing at some thousands, and end at 65504. Give
+such devices `f32`, or divide the inner dimension with `accumulate`.

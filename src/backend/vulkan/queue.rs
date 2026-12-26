@@ -1,12 +1,11 @@
 use super::context::Context;
-use super::{VulkanAllocation, VulkanProgram, VulkanTexture};
-use crate::backend::{Allocation, Command, GroupCount, QueueObject};
-use crate::buffer::MemoryLocation;
+use super::{TextureRemains, VulkanAllocation, VulkanProgram, VulkanTexture};
+use crate::backend::{Allocation, Command, GroupCount, QueueObject, Resource};
 use crate::commands::Fence;
 use crate::device::Lock;
 use crate::error::{Error, Result};
 use crate::render::{Load, RenderPass, Vertices};
-use crate::texture::{TextureKind, TextureMemory, TextureStorage};
+use crate::texture::{TextureKind, TextureMemory, TextureRegion, TextureStorage};
 use ash::vk;
 use std::any::Any;
 use std::collections::VecDeque;
@@ -49,6 +48,8 @@ impl Drop for Recorder {
 struct QueueState {
     running: VecDeque<(u64, Recorder)>,
     idle: Vec<Recorder>,
+    /// Textures that go when a submission is done.
+    leaving: Vec<(u64, TextureRemains)>,
 }
 
 pub struct VulkanQueue {
@@ -68,6 +69,8 @@ pub struct VulkanQueue {
 impl VulkanQueue {
     /// Recorders kept for later submissions.
     const KEPT: usize = 8;
+    /// Pages of arguments that each of them keeps.
+    const PAGES: usize = 16;
 
     pub fn new(context: Arc<Context>, kind: crate::QueueKind, beginner: Option<Arc<Self>>) -> Result<Self> {
         let (queue, family) = context.queue(kind);
@@ -108,20 +111,68 @@ impl VulkanQueue {
     /// the submission that does it. It is one of its own, so that queues can
     /// use different parts of a texture in any order.
     pub fn begin(&self, texture: &VulkanTexture) -> Result<u64> {
-        self.run(&[], &[], |encoder| {
-            let from = ImageUse::any(vk::ImageLayout::UNDEFINED);
-            encoder.transition(&[(texture, texture.range(), from, Encoder::home(texture))]);
+        self.run(&[], 0, &[], |encoder| {
+            let (from, home) = (ImageUse::any(vk::ImageLayout::UNDEFINED), Encoder::home(texture));
+            if texture.owned {
+                encoder.transition(&[(texture, texture.range(), from, ImageUse::COPY_TO)]);
+                encoder.clear(texture);
+                encoder.transition(&[(texture, texture.range(), ImageUse::COPY_TO, home)]);
+            } else {
+                encoder.transition(&[(texture, texture.range(), from, home)]);
+            }
             Ok(())
         })
     }
 
+    /// The last submission that gave a texture of this command its first layout.
+    fn begun(command: &Command) -> u64 {
+        let begun = |texture: &TextureMemory| match &texture.storage {
+            TextureStorage::Object(object) => object.as_any().downcast_ref::<VulkanTexture>().map(VulkanTexture::begun),
+            TextureStorage::Memory { .. } => None,
+        };
+        let resources = match command {
+            Command::CopyToTexture { texture, .. } | Command::CopyFromTexture { texture, .. } => {
+                return begun(texture).unwrap_or(0);
+            }
+            Command::Dispatch { resources, .. } => resources,
+            Command::Render(pass) => &pass.resources,
+            _ => return 0,
+        };
+        let textures = resources.iter().filter_map(|(resource, _)| match resource {
+            Resource::Texture(texture) => begun(texture),
+            _ => None,
+        });
+        textures.max().unwrap_or(0)
+    }
+
+    /// Takes what is left of a texture that this submission may still work on.
+    pub fn leave(&self, submission: u64, remains: TextureRemains) {
+        Lock::get(&self.state).leaving.push((submission, remains));
+        self.release_left();
+    }
+
+    /// Destroys the textures that were left here, as far as work on them is over.
+    pub fn release_left(&self) {
+        let mut state = Lock::get(&self.state);
+        // If the device is lost the work is over, too.
+        let is_over = |entry: &(u64, TextureRemains)| self.is_over(entry.0).unwrap_or(true);
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut state.leaving).into_iter().partition(is_over);
+        state.leaving = left;
+        drop(state);
+        // Destroyed here, without the lock.
+        drop(gone);
+    }
+
     /// Lets go of what finished work used.
     fn reclaim(&self, state: &mut QueueState) -> Result<()> {
+        state.leaving.retain(|(submission, _)| !self.is_over(*submission).unwrap_or(true));
         while let Some((submission, _)) = state.running.front()
             && self.is_over(*submission)?
         {
             let Some((_, mut recorder)) = state.running.pop_front() else { break };
             recorder.waits.clear();
+            // One large submission must not keep its memory for good.
+            recorder.pages.truncate(Self::PAGES);
             if state.idle.len() < Self::KEPT {
                 state.idle.push(recorder);
             }
@@ -159,10 +210,12 @@ impl VulkanQueue {
         }
     }
 
-    /// Records with `record` and submits. `signals` are done with it.
+    /// Records with `record` and submits. `begun` is the last submission that
+    /// gave a texture in use its first layout, and `signals` are done with it.
     pub fn run(
         &self,
         waits: &[Fence],
+        begun: u64,
         signals: &[vk::Semaphore],
         record: impl FnOnce(&mut Encoder<'_>) -> Result<()>,
     ) -> Result<u64> {
@@ -181,16 +234,17 @@ impl VulkanQueue {
                 _ => fence.wait()?,
             }
         }
-        if let Some(beginner) = &self.beginner {
-            let last = beginner.last.load(Ordering::Acquire);
-            if !beginner.is_over(last)? {
-                let info = vk::SemaphoreSubmitInfo::default()
-                    .semaphore(beginner.timeline.semaphore)
-                    .value(last)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-                wait_infos.push(info);
-                timelines.push(beginner.timeline.clone());
-            }
+        // Not for the last texture that was made: that may have to wait for
+        // work this has nothing to do with.
+        if let Some(beginner) = &self.beginner
+            && !beginner.is_over(begun)?
+        {
+            let info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(beginner.timeline.semaphore)
+                .value(begun)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            wait_infos.push(info);
+            timelines.push(beginner.timeline.clone());
         }
         // The images of windows stay while commands with them are submitted.
         let _images = self.context.images.read().unwrap_or_else(PoisonError::into_inner);
@@ -240,7 +294,8 @@ impl VulkanQueue {
 
 impl QueueObject for VulkanQueue {
     unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Result<u64> {
-        self.run(waits, &[], |encoder| commands.iter().try_for_each(|command| encoder.encode(command)))
+        let begun = commands.iter().map(Self::begun).max().unwrap_or(0);
+        self.run(waits, begun, &[], |encoder| commands.iter().try_for_each(|command| encoder.encode(command)))
     }
 
     fn is_done(&self, submission: u64) -> Result<bool> {
@@ -380,6 +435,22 @@ impl Encoder<'_> {
         ImageUse::any(texture.home)
     }
 
+    /// Fills an image that is there to be copied to with zeros.
+    fn clear(&mut self, texture: &VulkanTexture) {
+        let (buffer, layout, ranges) = (self.recorder.buffer, ImageUse::COPY_TO.layout, [texture.range()]);
+        // SAFETY: the command buffer is being recorded, by a queue that can
+        // draw, and the image has this layout.
+        unsafe {
+            if texture.aspect == vk::ImageAspectFlags::DEPTH {
+                let zero = vk::ClearDepthStencilValue::default();
+                self.device().cmd_clear_depth_stencil_image(buffer, texture.image, layout, &zero, &ranges);
+            } else {
+                let zero = vk::ClearColorValue::default();
+                self.device().cmd_clear_color_image(buffer, texture.image, layout, &zero, &ranges);
+            }
+        }
+    }
+
     /// Changes the use of parts of images, from one to another.
     fn transition(&mut self, parts: &[(&VulkanTexture, vk::ImageSubresourceRange, ImageUse, ImageUse)]) {
         let barriers = parts.iter().map(|(texture, range, from, to)| {
@@ -443,48 +514,56 @@ impl Encoder<'_> {
                 }
                 Ok(())
             }
-            Command::CopyToTexture { from, texture, level } => {
-                let region = self.region(texture, *level, from.1)?;
+            Command::CopyToTexture { from, texture, region } => {
+                let level = region.level;
+                let region = self.region(texture, region, from.1)?;
                 let (memory, texture) = (Self::memory(&from.0)?, Self::texture(texture)?);
-                let to = self.start_copy(texture, *level, ImageUse::COPY_TO);
+                let to = self.start_copy(texture, level, ImageUse::COPY_TO);
                 // SAFETY: the frontend checked the size of the buffer.
                 unsafe {
                     self.device().cmd_copy_buffer_to_image(buffer, memory, texture.image, to.layout, &[region]);
                 }
-                self.end_copy(texture, *level, to);
+                self.end_copy(texture, level, to);
                 Ok(())
             }
-            Command::CopyFromTexture { texture, level, to } => {
-                let region = self.region(texture, *level, to.1)?;
+            Command::CopyFromTexture { texture, region, to } => {
+                let level = region.level;
+                let region = self.region(texture, region, to.1)?;
                 let (memory, texture) = (Self::memory(&to.0)?, Self::texture(texture)?);
-                let from = self.start_copy(texture, *level, ImageUse::COPY_FROM);
+                let from = self.start_copy(texture, level, ImageUse::COPY_FROM);
                 // SAFETY: the frontend checked the size of the buffer.
                 unsafe {
                     self.device().cmd_copy_image_to_buffer(buffer, texture.image, from.layout, memory, &[region]);
                 }
-                self.end_copy(texture, *level, from);
+                self.end_copy(texture, level, from);
                 Ok(())
             }
             Command::Render(pass) => self.render(pass),
         }
     }
 
-    /// What a copy of a whole level, packed at an offset, is.
-    fn region(&self, texture: &TextureMemory, level: u32, offset: u64) -> Result<vk::BufferImageCopy> {
+    /// What a copy of a region, packed at an offset, is.
+    fn region(&self, texture: &TextureMemory, region: &TextureRegion, offset: u64) -> Result<vk::BufferImageCopy> {
         let descriptor = &texture.descriptor;
         if descriptor.format.is_depth() && !self.context.is_general(self.family) {
             return Err(Error::Invalid("depth textures are copied on general queues only".to_owned()));
         }
-        let [width, height, depth] = descriptor.extent(level);
-        let (layers, depth) = if descriptor.kind == TextureKind::D3 { (1, depth) } else { (depth, 1) };
+        // Some queues that only copy know nothing but whole levels, or blocks.
+        if *region != descriptor.level(region.level) && !self.context.copies_texels(self.family) {
+            return Err(Error::Invalid("parts of a texture are not copied by this copy queue".to_owned()));
+        }
+        let ([x, y, z], [width, height, depth]) = (region.origin.map(|place| place as i32), region.size);
+        let (layer, layers, z, depth) =
+            if descriptor.kind == TextureKind::D3 { (0, 1, z, depth) } else { (region.origin[2], depth, 0, 1) };
         Ok(vk::BufferImageCopy::default()
             .buffer_offset(offset)
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: Self::texture(texture)?.aspect,
-                mip_level: level,
-                base_array_layer: 0,
+                mip_level: region.level,
+                base_array_layer: layer,
                 layer_count: layers,
             })
+            .image_offset(vk::Offset3D { x, y, z })
             .image_extent(vk::Extent3D { width, height, depth }))
     }
 
@@ -531,7 +610,7 @@ impl Encoder<'_> {
             (recorder.page, recorder.used) = (recorder.page + 1, 0);
         }
         if recorder.page == recorder.pages.len() {
-            let page = VulkanAllocation::new(&recorder.context, size.max(PAGE), MemoryLocation::HostWrite)?;
+            let page = VulkanAllocation::near(&recorder.context, size.max(PAGE))?;
             recorder.pages.push(page);
         }
         let page = &recorder.pages[recorder.page];

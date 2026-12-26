@@ -16,7 +16,7 @@ use crate::memory::MemoryStatus;
 use crate::render::{Blend, Cull, DepthCompare, Load, PipelineState, RenderPass, Topology, Vertices};
 use crate::texture::{
     AddressMode, Filter, SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureFormat, TextureKind,
-    TextureMemory, TextureStorage,
+    TextureMemory, TextureRegion, TextureStorage,
 };
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -178,7 +178,7 @@ struct Context {
     textures: Table,
     samplers: Table,
     /// Fills memory with words; Metal itself fills with bytes.
-    fill: OnceLock<Result<Object<dyn MTLComputePipelineState>>>,
+    fill: OnceLock<Object<dyn MTLComputePipelineState>>,
 }
 
 // SAFETY: devices and pipeline states can be used from any thread.
@@ -202,7 +202,7 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
         options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
         // Equal positions of two pipelines give equal depths.
         options.setPreserveInvariance(true);
-        options.setLanguageVersion(MTLLanguageVersion::Version3_1);
+        options.setLanguageVersion(MTLLanguageVersion::Version3_2);
         self.device.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options)).map_err(|error| {
             Error::Compile { backend: BackendKind::Metal, kernel: name.to_owned(), message: Self::message(&error) }
         })
@@ -227,7 +227,12 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
     }
 
     fn fill(&self) -> Result<&Object<dyn MTLComputePipelineState>> {
-        self.fill.get_or_init(|| self.compute("fill", Self::FILL, "mibri_fill")).as_ref().map_err(Clone::clone)
+        if let Some(fill) = self.fill.get() {
+            return Ok(fill);
+        }
+        // A failure is not kept: there may be room for it the next time.
+        let fill = self.compute("fill", Self::FILL, "mibri_fill")?;
+        Ok(self.fill.get_or_init(|| fill))
     }
 
     fn failed(message: impl Into<String>) -> Error {
@@ -299,7 +304,8 @@ impl MetalBackend {
         autoreleasepool(|_| {
             let device = Self::devices().into_iter().nth(index).filter(|device| Self::is_supported(device));
             let device = device.ok_or_else(|| Error::Unavailable(format!("there is no Metal device {index}")))?;
-            let tile = |a: Scalar| TileShape { rows: 8, inner: 8, columns: 8, a, b: a, accumulator: a };
+            let tile =
+                |a: Scalar, accumulator: Scalar| TileShape { rows: 8, inner: 8, columns: 8, a, b: a, accumulator };
             let target = Target {
                 backend: BackendKind::Metal,
                 checked,
@@ -310,9 +316,14 @@ impl MetalBackend {
                 exact_fma: true,
                 own_reductions: false,
                 float_atomics: true,
-                tiles: vec![tile(Scalar::F32), tile(Scalar::F16)],
+                tiles: vec![
+                    tile(Scalar::F32, Scalar::F32),
+                    tile(Scalar::F16, Scalar::F32),
+                    tile(Scalar::F16, Scalar::F16),
+                ],
                 tile_alignment: 1,
                 max_groups: [u32::MAX; 3],
+                max_invocations: None,
             };
             let info = Self::describe(index, &device);
             let samplers = device.maxArgumentBufferSamplerCount().min(Self::SAMPLERS as usize) as u32;
@@ -466,7 +477,9 @@ impl Backend for MetalBackend {
     }
 
     fn queue(&self, _kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
-        let queue = self.context.device.newCommandQueue();
+        // Submitting waits when there are as many. Metal's own limit is 64.
+        const SUBMISSIONS: usize = 1024;
+        let queue = self.context.device.newCommandQueueWithMaxCommandBufferCount(SUBMISSIONS);
         let event = self.context.device.newSharedEvent();
         let (Some(queue), Some(event)) = (queue, event) else { return Err(Context::failed("no queue could be made")) };
         Ok(Arc::new(MetalQueue { context: self.context.clone(), queue, event, state: Mutex::default() }))
@@ -841,7 +854,7 @@ impl Encoder<'_> {
                 }
                 Ok(())
             }
-            Command::Dispatch { program, arguments, workgroup, groups, resources } => {
+            Command::Dispatch { program, arguments, workgroup, groups, resources, .. } => {
                 let Some(MetalProgram::Compute(pipeline)) = program.as_any().downcast_ref::<MetalProgram>() else {
                     return Err(Context::failed("not a compute program of this backend"));
                 };
@@ -862,10 +875,10 @@ impl Encoder<'_> {
                 Ok(())
             }
             Command::Fill { memory, offset, size, value } => self.fill(memory, *offset, *size, *value),
-            Command::CopyToTexture { from, texture, level } => {
+            Command::CopyToTexture { from, texture, region } => {
                 let encoder = self.blit()?;
                 let descriptor = &texture.descriptor;
-                Self::slices(descriptor, *level, |slice, offset, row, image, size| {
+                Self::slices(descriptor, region, |slice, offset, row, image, size, origin| {
                     // SAFETY: the frontend checked the size of the buffer.
                     unsafe {
                         encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -876,24 +889,24 @@ impl Encoder<'_> {
                             size,
                             Self::texture(texture)?,
                             slice,
-                            *level as usize,
-                            MTLOrigin { x: 0, y: 0, z: 0 },
+                            region.level as usize,
+                            origin,
                         );
                     }
                     Ok(())
                 })
             }
-            Command::CopyFromTexture { texture, level, to } => {
+            Command::CopyFromTexture { texture, region, to } => {
                 let encoder = self.blit()?;
                 let descriptor = &texture.descriptor;
-                Self::slices(descriptor, *level, |slice, offset, row, image, size| {
+                Self::slices(descriptor, region, |slice, offset, row, image, size, origin| {
                     // SAFETY: the frontend checked the size of the buffer.
                     unsafe {
                         encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                             Self::texture(texture)?,
                             slice,
-                            *level as usize,
-                            MTLOrigin { x: 0, y: 0, z: 0 },
+                            region.level as usize,
+                            origin,
                             size,
                             Self::memory(&to.0)?,
                             to.1 as usize + offset,
@@ -908,19 +921,23 @@ impl Encoder<'_> {
         }
     }
 
-    /// Calls `copy` for each slice of a level, with the slice, its offset in
-    /// packed memory, the bytes of a row and of an image, and its extent.
+    /// Calls `copy` for each slice of a region, with the slice, its offset in
+    /// packed memory, the bytes of a row and of an image, its extent, and where
+    /// it starts.
     fn slices(
         texture: &TextureDescriptor,
-        level: u32,
-        mut copy: impl FnMut(usize, usize, usize, usize, MTLSize) -> Result<()>,
+        region: &TextureRegion,
+        mut copy: impl FnMut(usize, usize, usize, usize, MTLSize, MTLOrigin) -> Result<()>,
     ) -> Result<()> {
-        let [width, height, depth] = texture.extent(level);
+        let [width, height, depth] = region.size;
+        let [x, y, z] = region.origin.map(|place| place as usize);
         let row = width as usize * texture.format.size() as usize;
         let image = row * height as usize;
-        let (slices, depth) = if texture.kind == TextureKind::D3 { (1, depth) } else { (depth, 1) };
-        for slice in 0..slices as usize {
-            copy(slice, slice * image, row, image, Self::size([width, height, depth]))?;
+        if texture.kind == TextureKind::D3 {
+            return copy(0, 0, row, image, Self::size(region.size), MTLOrigin { x, y, z });
+        }
+        for slice in 0..depth as usize {
+            copy(z + slice, slice * image, row, image, Self::size([width, height, 1]), MTLOrigin { x, y, z: 0 })?;
         }
         Ok(())
     }

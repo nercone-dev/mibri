@@ -48,7 +48,12 @@ Decisions:
   edges moved by pixels when corners were a hundred thousand screens away.
 - **Both triangles at an edge get exactly opposite factors**, because exchanging the products
   only changes the sign, and a tie rule gives the pixel to one of them. No pixel at a shared
-  edge is drawn twice or left out.
+  edge is drawn twice or left out. Each side is still rounded by itself, so this ends with triangles
+  thinner than about a thousandth of a pixel, where the three no longer fit together. Hardware avoids
+  that by moving corners to a grid of 1/256 of a pixel.
+- **Depth and varyings are measured from one corner.** As weighted sums of all three, a flat triangle
+  had depths that differed in the last digit, and a layer drawn over another one at the same depth
+  lost a quarter of its pixels.
 - **Bit masks instead of lists**: their size is known before, so a batch never overflows. Lists
   would need a second try when they do not fit.
 - **Masks of columns and rows instead of tiles.** What a triangle may touch is a rectangle of tiles,
@@ -56,6 +61,11 @@ Decisions:
   With one for each tile, a batch of 32 MiB had room for 7,000 triangles, so that large draws went
   over all pixels again and again. And triangles of more than 64 tiles had to be looked at by every
   tile: 10,000 of middle size took a hundred times as long as now.
+- **Processors only fill the tiles between the outermost marks** (`Rasterizer::measure`). A draw had
+  a workgroup for each tile of the target, 32,400 of them, also if it was a letter: 200 draws of
+  one small rectangle took 940 ms on an M5, now 2. The number of tiles is known when setup is done,
+  so the dispatch is indirect. That is free on a processor. CUDA and HIP have no such dispatch, and
+  would have to wait for every draw; there all tiles look at their masks.
 - **`may_touch` needs no margin.** It computes the side of the farthest sample place in the same way
   as `shade_pixel` does for each sample. Rounding keeps the order of numbers, so no sample gets
   more. Change both together.

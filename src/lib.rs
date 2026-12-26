@@ -40,7 +40,7 @@ pub use program::{Invocation, ProgramKey, WorkgroupSize};
 pub use surface::{Frame, Surface};
 pub use texture::{
     AddressMode, Filter, Sampler, SamplerDescriptor, SamplerStorage, Texture, TextureDescriptor, TextureFormat,
-    TextureKind, TextureMemory, TextureStorage, TextureUsage,
+    TextureKind, TextureMemory, TextureRegion, TextureStorage, TextureUsage,
 };
 
 /// Everything a program that writes and runs kernels needs.
@@ -49,7 +49,7 @@ pub mod prelude {
     pub use crate::render::{Blend, ColorTarget, Cull, DepthCompare, DepthTest, DrawState, Load, Targets, Topology};
     pub use crate::{
         BackendKind, Buffer, Commands, Device, Dispatch, Invocation, KernelType, SamplerDescriptor, Texture,
-        TextureDescriptor, TextureFormat, fragment, function, half::f16, kernel, vertex,
+        TextureDescriptor, TextureFormat, TextureRegion, fragment, function, half::f16, kernel, vertex,
     };
 }
 
@@ -176,6 +176,20 @@ mod documentation {
     ///     let f = move |x: Expr<u32>| x + y;
     ///     y = 5;
     ///     out[0] = f(1u32.constant());
+    /// }
+    /// ```
+    ///
+    /// Places are made by Mibri only: one put together of others could reach
+    /// beyond them.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[derive(Clone, Copy, KernelType)]
+    /// #[repr(C)]
+    /// struct Pair { a: u32, b: u32 }
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     let last = host!(out.at(out.len() - 1));
+    ///     host!(PairPlace { a: last, b: last, __base: last.base() }.set(PairValue { a: last.get(), b: last.get() }));
     /// }
     /// ```
     ///

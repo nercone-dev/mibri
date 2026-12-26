@@ -112,6 +112,25 @@ assert!((red - 100.0 / 255.0).abs() < 0.01);
 and vertex shaders use `sample_level`. `load` reads a texel without a sampler; outside
 of the texture it gives zero.
 
+`Texture::write` replaces a whole level. For a part of one, as when a letter joins an atlas or a
+tile of a large picture arrives, `Texture::write_region` takes a `TextureRegion` and only sends
+that. `read_region` is its counterpart, and `Commands` has both, also from and to buffers:
+
+```rust
+use mibri::prelude::*;
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let atlas = device.texture(TextureDescriptor::new(TextureFormat::R8Unorm, 2048, 2048))?;
+let letter = [255u8; 12 * 16];
+atlas.write_region(TextureRegion::new(100, 40, 12, 16), &letter)?;
+assert_eq!(atlas.read_region(TextureRegion::new(99, 40, 2, 1))?, [0, 255]);
+# Ok(())
+# }
+```
+
+A new texture holds zeros. (A new buffer holds anything, also what this program had there before.)
+
 Storage textures have the formats `RGBA8Unorm`, `R16Float`, `RGBA16Float`, `R32Float`
 or `RGBA32Float`. A kernel can read a texel and then write it, but what it reads after a
 write, its own or another invocation's, is undefined until the kernel has ended: GPUs

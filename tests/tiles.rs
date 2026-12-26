@@ -188,7 +188,8 @@ fn tiles_of_different_products_are_refused() {
             assert!(device.run(mixed::<i8, i8, i32>(&out, bytes, bytes, lanes), lanes).is_ok());
         }
         if let (Some(floats), Some(halves)) = (find(Scalar::F32, Scalar::F32), find(Scalar::F16, Scalar::F16)) {
-            assert!(device.run(mixed::<f16, f16, f32>(&out, halves, floats, lanes), lanes).is_err());
+            // No unit adds products of floats up in halves.
+            assert!(device.run(mixed::<f32, f32, f16>(&out, floats, halves, lanes), lanes).is_err());
         }
     });
 }

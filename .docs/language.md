@@ -50,7 +50,8 @@ Every operation has one meaning, which translators have to reach on their target
 | `Fma` | Rounds once. Contraction of `a * b + c` happens in the builder and nowhere else; translators turn the target's own contraction off |
 | `Language::precise` | Its products are never part of an `Fma`, not even with a sum outside of it |
 | Private arrays | Undefined contents: the kernel language fills every one it makes, so targets need not |
-| `f16` | Rounded when stored, converted or reinterpreted. In between a target without `f16` keeps the precision of `f32` |
+| `f16` | Rounded when it goes to memory, is converted or reinterpreted. In between, also in variables, a target without `f16` keeps the precision of `f32` |
+| Order of `bool` | `false` is less. The builder makes it of `Not`, `And` and `Or`, because no target compares them |
 | Subgroup operations | All lanes that exist take part |
 | `Discard` | The pixel is not written, but the invocation goes on, so that derivatives of its neighbours stay right |
 

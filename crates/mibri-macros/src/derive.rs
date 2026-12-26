@@ -68,7 +68,7 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
         #visibility struct #place {
             #(#field_visibilities #field_names: <#types as ::mibri::kernel::KernelType>::Place,)*
             #[doc(hidden)]
-            __base: ::mibri::kernel::PlaceBase,
+            __base: ::mibri::kernel::BaseOf<#name>,
         }
 
         #[allow(dead_code)]
@@ -149,6 +149,8 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
                     __leaf += <#types as ::mibri::kernel::KernelType>::leaf_count();
                 )*
                 let _ = __leaf;
+                // SAFETY: passed on to the caller.
+                let __base = unsafe { ::mibri::kernel::BaseOf::new(__base) };
                 #place { #(#field_names: #converters,)* __base }
             }
 
@@ -162,7 +164,7 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
             type Type = #name;
 
             fn base(&self) -> ::mibri::kernel::PlaceBase {
-                self.__base
+                self.__base.get()
             }
         }
 

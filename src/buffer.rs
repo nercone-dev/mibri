@@ -162,7 +162,9 @@ impl<T: Element> Buffer<T> {
             // SAFETY: the elements lie in the allocation, and while the device
             // is idle nothing else uses them.
             let copy = || unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.as_ptr(), data.len()) };
-            if self.device.activity().while_idle(copy).is_some() {
+            if self.device.activity().while_idle(&self.memory, copy).is_some() {
+                let end = self.offset + size_of_val(data) as u64;
+                self.device.activity().written(&self.memory, self.offset, end);
                 return Ok(());
             }
         }
@@ -172,19 +174,28 @@ impl<T: Element> Buffer<T> {
             return commands.submit_upload();
         }
         // In one turn: nothing else is done between the pieces.
-        let mut last = Lock::get(self.device.last_upload());
         let turn = self.device.own_queue().turn();
-        for (number, piece) in data.chunks(Self::PIECE_LENGTH).enumerate() {
+        let mut last = None;
+        let result = data.chunks(Self::PIECE_LENGTH).enumerate().try_for_each(|(number, piece)| {
             let mut commands = self.device.commands();
             commands.write(&self.slice(number * Self::PIECE_LENGTH..), piece)?;
-            *last = Some(commands.submit_in(&turn)?);
+            last = Some(commands.submit_in(&turn)?);
+            Ok(())
+        });
+        // Only now: other queues can submit between the pieces, and need not wait
+        // for a write that has not returned.
+        if last.is_some() {
+            *Lock::get(self.device.last_upload()) = last;
         }
-        Ok(())
+        result
     }
 
     /// Waits for everything submitted to the device's own queue, then copies
     /// the elements. A buffer that another queue works on needs that queue's
     /// fence to be waited for first.
+    ///
+    /// Gives the error of the last work that should have written them, if it
+    /// failed. Reading them once more gives whatever is there.
     pub fn read(&self) -> Result<Vec<T>> {
         let mut out = Vec::with_capacity(self.length);
         // SAFETY: the vector has room for all elements, and all are there once
@@ -220,10 +231,14 @@ impl<T: Element> Buffer<T> {
         let copy = |from: NonNull<T>, start: usize, length: usize| unsafe {
             std::ptr::copy_nonoverlapping(from.as_ptr(), out.add(start), length);
         };
-        self.device.wait()?;
+        // Failures are for those who read what was to be written, or ask the
+        // device or the fence.
+        let _ = self.device.own_queue().settle();
+        let end = self.offset + (length * size_of::<T>()) as u64;
+        self.device.activity().check(&self.memory, self.offset, end)?;
         if let Some(mapped) = self.mapped()
             && self.memory.location() != MemoryLocation::HostWrite
-            && self.device.activity().while_idle(|| copy(mapped, 0, length)).is_some()
+            && self.device.activity().while_idle(&self.memory, || copy(mapped, 0, length)).is_some()
         {
             return Ok(());
         }
@@ -248,7 +263,7 @@ impl<T: Element> Buffer<T> {
                 break;
             }
             drop(turn);
-            self.device.wait()?;
+            let _ = queue.settle();
             turn = queue.turn();
         }
         let mut before = None;

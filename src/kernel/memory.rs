@@ -76,6 +76,36 @@ impl PlaceBase {
     }
 }
 
+/// The base of a place that holds a `T`, as structures keep it.
+pub struct BaseOf<T> {
+    base: PlaceBase,
+    of: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for BaseOf<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for BaseOf<T> {}
+
+impl<T: KernelType> BaseOf<T> {
+    /// # Safety
+    ///
+    /// All leaves of the type must exist at `base`. (The fields of a derived
+    /// place can be named in the module of its structure, so that anyone there
+    /// could put one together; with a base of something smaller it would reach
+    /// what comes behind.)
+    pub unsafe fn new(base: PlaceBase) -> Self {
+        Self { base, of: PhantomData }
+    }
+
+    pub fn get(self) -> PlaceBase {
+        self.base
+    }
+}
+
 /// A place that values of one type are read from and written to.
 ///
 /// # Safety

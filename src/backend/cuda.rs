@@ -1,7 +1,7 @@
 //! NVIDIA's GPUs, through nothing but their driver.
 
 use super::Backend;
-use super::stream::{StreamBackend, StreamCompiler, StreamDriver};
+use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
 use crate::compile::ptx::PTXWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock};
 use crate::error::{Error, Result};
@@ -17,11 +17,15 @@ struct CUDACompiler {
 }
 
 impl StreamCompiler for CUDACompiler {
-    fn compile(&self, kernel: &Kernel, _fresh: bool) -> Result<Vec<u8>> {
-        let mut code = PTXWriter::write(kernel, self.architecture).into_bytes();
+    fn compile(&self, kernel: &Kernel, _fresh: bool) -> Result<ModuleCode> {
+        if kernel.argument_size > PTXWriter::MOST_ARGUMENTS {
+            let (name, size, most) = (&kernel.name, kernel.argument_size, PTXWriter::MOST_ARGUMENTS);
+            return Err(Error::Kernel(format!("{name}: arguments of {size} bytes; CUDA allows {most}")));
+        }
+        let mut bytes = PTXWriter::write(kernel, self.architecture).into_bytes();
         // The driver tells text from binaries by itself and reads up to here.
-        code.push(0);
-        Ok(code)
+        bytes.push(0);
+        Ok(ModuleCode { bytes, kept: false })
     }
 
     fn entry(&self) -> &'static str {
@@ -154,6 +158,7 @@ impl CUDABackend {
             // Neighbours are read a word at a time.
             tile_alignment: 4,
             max_groups: Self::attributes(driver, index, Self::MAX_GROUPS)?,
+            max_invocations: None,
         };
         let max_workgroup = Self::attributes(driver, index, Self::MAX_WORKGROUP)?;
         let context = Self::context(driver, index)?;

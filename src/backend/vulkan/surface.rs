@@ -33,6 +33,13 @@ pub(super) struct VulkanSurface {
     /// Signalled when the acquired image can be drawn to.
     free: vk::Fence,
     current: Option<(u32, Arc<VulkanTexture>)>,
+    /// What the images were made for, while they can be used.
+    made: Option<(u32, u32, bool)>,
+    /// Whether others would suit the window better. They are made when the
+    /// program asks for any, not by themselves: some systems always say so.
+    stale: bool,
+    /// Whether the window has another size than was asked for.
+    misfits: bool,
 }
 
 impl VulkanSurface {
@@ -94,6 +101,9 @@ impl VulkanSurface {
             images: Vec::new(),
             free: vk::Fence::null(),
             current: None,
+            made: None,
+            stale: false,
+            misfits: false,
         };
         let (_, family) = context.queue(QueueKind::General);
         // SAFETY: surface and device are valid.
@@ -134,6 +144,7 @@ impl VulkanSurface {
     /// Destroys the swapchain's images and gives the swapchain, which has to
     /// be destroyed after its successor was made.
     fn retire(&mut self) -> vk::SwapchainKHR {
+        self.made = None;
         self.release();
         self.context.wait_idle();
         for image in self.images.drain(..) {
@@ -172,26 +183,30 @@ impl SurfaceObject for VulkanSurface {
     }
 
     fn configure(&mut self, width: u32, height: u32, vsync: bool) -> Result<()> {
-        let old = self.retire();
         let physical = self.context.physical;
+        // SAFETY: the surface is valid.
+        let limits = unsafe { self.functions.get_physical_device_surface_capabilities(physical, self.surface) };
+        let limits = limits.map_err(Context::error)?;
+        let (least, most) = (limits.min_image_extent, limits.max_image_extent);
+        // Systems whose windows have a size of their own insist on it; the
+        // frontend asks for that size again after a resize. Until then there are
+        // no images, and nothing has to stop for that.
+        let extent = vk::Extent2D {
+            width: width.clamp(least.width, most.width.max(least.width)),
+            height: height.clamp(least.height, most.height.max(least.height)),
+        };
+        self.misfits = extent != (vk::Extent2D { width, height });
+        if self.misfits || (self.made == Some((width, height, vsync)) && !self.stale) {
+            return Ok(());
+        }
+        let old = self.retire();
         // SAFETY: the surface is valid; the structures live until after each
         // call; the old swapchain is not used any more.
         unsafe {
             let result = (|| {
-                let limits = self.functions.get_physical_device_surface_capabilities(physical, self.surface)?;
                 let modes = self.functions.get_physical_device_surface_present_modes(physical, self.surface)?;
                 let fast = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE];
                 let fast = fast.into_iter().find(|mode| !vsync && modes.contains(mode));
-                let (least, most) = (limits.min_image_extent, limits.max_image_extent);
-                // Systems whose windows have a size of their own insist on it;
-                // the frontend asks for that size again after a resize.
-                let extent = vk::Extent2D {
-                    width: width.clamp(least.width, most.width.max(least.width)),
-                    height: height.clamp(least.height, most.height.max(least.height)),
-                };
-                if extent != (vk::Extent2D { width, height }) {
-                    return Ok(vk::SwapchainKHR::null());
-                }
                 let ceiling = if limits.max_image_count == 0 { u32::MAX } else { limits.max_image_count };
                 let wanted = vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_SRC
@@ -231,9 +246,6 @@ impl SurfaceObject for VulkanSurface {
             })();
             self.swapchains.destroy_swapchain(old, None);
             self.swapchain = result.map_err(Context::error)?;
-            if self.swapchain == vk::SwapchainKHR::null() {
-                return Ok(());
-            }
             let images = self.swapchains.get_swapchain_images(self.swapchain).map_err(Context::error)?;
             for image in images {
                 let info = vk::SemaphoreCreateInfo::default();
@@ -241,13 +253,15 @@ impl SurfaceObject for VulkanSurface {
                 self.images.push(Image { image, drawn });
             }
         }
+        self.made = Some((width, height, vsync));
+        self.stale = false;
         Ok(())
     }
 
     fn acquire(&mut self) -> Result<Option<Arc<dyn TextureObject>>> {
         /// Some systems have no images for windows that nobody sees.
         const PATIENCE: Duration = Duration::from_secs(1);
-        if self.swapchain == vk::SwapchainKHR::null() {
+        if self.misfits || self.made.is_none() {
             return Ok(None);
         }
         if let Some((_, texture)) = &self.current {
@@ -260,8 +274,14 @@ impl SurfaceObject for VulkanSurface {
             let acquired =
                 self.swapchains.acquire_next_image(self.swapchain, patience, vk::Semaphore::null(), self.free);
             let index = match acquired {
-                Ok((index, _)) => index,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(None),
+                Ok((index, is_suboptimal)) => {
+                    self.stale |= is_suboptimal;
+                    index
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.made = None;
+                    return Ok(None);
+                }
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Err(Error::Timeout),
                 Err(error) => return Err(Context::error(error)),
             };
@@ -290,7 +310,7 @@ impl SurfaceObject for VulkanSurface {
             return Err(Context::failed("a queue of another device"));
         }
         let drawn = [self.images[index as usize].drawn];
-        let handed = queue.run(&[], &drawn, |encoder| {
+        let handed = queue.run(&[], texture.begun(), &drawn, |encoder| {
             encoder.hand_over(&texture);
             Ok(())
         });
@@ -307,8 +327,17 @@ impl SurfaceObject for VulkanSurface {
         // call.
         match unsafe { self.swapchains.queue_present(*queue, &info) } {
             // The next `acquire` asks for new images if they are needed.
-            Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(()),
-            Err(error) => Err(Context::error(error)),
+            Ok(is_suboptimal) => {
+                self.stale |= is_suboptimal;
+                Ok(())
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(()),
+            Err(error) => {
+                // The image may not be the window's again.
+                drop(queue);
+                self.give_up();
+                Err(Context::error(error))
+            }
         }
     }
 }

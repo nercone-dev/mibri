@@ -91,14 +91,16 @@ impl Surface {
     /// Has to be called when the window changed its size. A size of zero, as
     /// of a minimized window, is remembered but gives no frames.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        self.size = [width, height];
-        self.canvas = None;
         self.current = None;
-        if width == 0 || height == 0 {
-            return Ok(());
+        if self.size != [width, height] {
+            self.canvas = None;
         }
-        self.presenter.wait()?;
-        self.object.configure(width, height, self.vsync)
+        if width != 0 && height != 0 {
+            self.object.configure(width, height, self.vsync)?;
+        }
+        // Only now: frames are described with the size their images have.
+        self.size = [width, height];
+        Ok(())
     }
 
     /// Whether frames wait for the display, which they do at first.

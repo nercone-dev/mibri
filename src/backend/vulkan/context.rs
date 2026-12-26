@@ -1,5 +1,4 @@
 use crate::backend::Slots;
-use crate::buffer::MemoryLocation;
 use crate::compile::spirv::{SPIRVOptions, SPIRVWriter};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, Lock, QueueKind};
 use crate::error::{Error, Result};
@@ -342,6 +341,7 @@ impl Abilities {
                 tiles,
                 tile_alignment: SPIRVWriter::TILE_ALIGNMENT,
                 max_groups: limits.max_compute_work_group_count,
+                max_invocations: None,
             };
             let share = floats.max_per_stage_update_after_bind_resources;
             let images = [
@@ -447,6 +447,7 @@ struct Family {
     index: u32,
     queues: Vec<Arc<Mutex<vk::Queue>>>,
     next: AtomicUsize,
+    copies_texels: bool,
 }
 
 /// An open device.
@@ -487,7 +488,16 @@ impl Context {
     const FIRST_BLOCK: u64 = 16 << 20;
 
     pub fn error(result: vk::Result) -> Error {
-        Self::failed(format!("{result}"))
+        match result {
+            // The frontend makes room, and tries again.
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
+                Error::OutOfMemory { bytes: 0 }
+            }
+            vk::Result::ERROR_DEVICE_LOST => {
+                Error::DeviceLost { backend: BackendKind::Vulkan, message: result.to_string() }
+            }
+            _ => Self::failed(result.to_string()),
+        }
     }
 
     pub fn failed(message: impl Into<String>) -> Error {
@@ -523,6 +533,7 @@ impl Context {
     ) -> Result<Arc<Self>> {
         /// Queues of a family that are used at the same time.
         const QUEUES: u32 = 4;
+        const TEXEL: vk::Extent3D = vk::Extent3D { width: 1, height: 1, depth: 1 };
         let functions = &instance.instance;
         // SAFETY: the pointers in the structures live until after each call,
         // and only features and extensions the device has are asked for.
@@ -619,6 +630,7 @@ impl Context {
                     .map(|i| Arc::new(Mutex::new(device.get_device_queue(*family, i))))
                     .collect(),
                 next: AtomicUsize::new(0),
+                copies_texels: properties[*family as usize].min_image_transfer_granularity == TEXEL,
             });
             let families: Vec<_> = families.collect();
             // From here on dropping the context cleans up.
@@ -775,6 +787,11 @@ impl Context {
         self.is_general(family) || self.families[self.kinds[1]].index == family
     }
 
+    /// Whether queues of a family copy any part of a texture.
+    pub fn copies_texels(&self, family: u32) -> bool {
+        self.families.iter().any(|f| f.index == family && f.copies_texels)
+    }
+
     /// Every queue, so that nothing is submitted while they are held.
     #[cfg(feature = "surface")]
     fn all_queues(&self) -> Vec<std::sync::MutexGuard<'_, vk::Queue>> {
@@ -794,7 +811,7 @@ impl Context {
     pub fn allocate(
         &self,
         requirements: vk::MemoryRequirements,
-        location: MemoryLocation,
+        location: gpu_allocator::MemoryLocation,
         resident: Resident,
     ) -> Result<gpu_allocator::vulkan::Allocation> {
         use gpu_allocator::vulkan::AllocationScheme as Scheme;
@@ -808,11 +825,7 @@ impl Context {
             allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
                 name: "mibri",
                 requirements,
-                location: match location {
-                    MemoryLocation::Device => gpu_allocator::MemoryLocation::GpuOnly,
-                    MemoryLocation::HostWrite => gpu_allocator::MemoryLocation::CpuToGpu,
-                    MemoryLocation::HostRead => gpu_allocator::MemoryLocation::GpuToCpu,
-                },
+                location,
                 linear: matches!(resident, Resident::Buffer(_)),
                 allocation_scheme,
             })

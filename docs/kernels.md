@@ -91,7 +91,7 @@ each round. Its range must be known by then.
 | Type | |
 |---|---|
 | `u8 u16 u32 u64 i8 i16 i32 i64` | On every device |
-| `f32`, `f16` | On every device; `f16` is computed as `f32` where the hardware has none |
+| `f32`, `f16` | On every device; `f16` is computed as `f32` where the hardware has none, and keeps those digits until it goes to memory |
 | `f64` | Where `DeviceInfo::float64` is true: not on Apple GPUs |
 | `bool` | In kernels, not in buffers |
 | `Float2..4`, `Int2..4`, `UInt2..4`, `Vector<T, N>` | Vectors without padding: a `Float3` takes 12 bytes |

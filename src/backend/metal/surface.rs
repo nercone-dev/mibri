@@ -82,10 +82,11 @@ impl SurfaceObject for MetalSurface {
 
     fn acquire(&mut self) -> Result<Option<Arc<dyn TextureObject>>> {
         autoreleasepool(|_| {
-            self.drawable = self.layer.nextDrawable();
-            let texture = self.drawable.as_ref().map(|drawable| drawable.texture());
-            Ok(texture
-                .map(|texture| Arc::new(MetalTexture { texture, _view: None, place: None }) as Arc<dyn TextureObject>))
+            // It waits for a second at most. Making the layer anew would not
+            // help: nobody sees the window.
+            let drawable = self.drawable.insert(self.layer.nextDrawable().ok_or(Error::Timeout)?);
+            let texture = drawable.texture();
+            Ok(Some(Arc::new(MetalTexture { texture, _view: None, place: None }) as Arc<dyn TextureObject>))
         })
     }
 

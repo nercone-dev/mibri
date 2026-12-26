@@ -1089,3 +1089,129 @@ fn endless_draws_are_refused() {
         assert!(result.is_err());
     });
 }
+
+/// What a page of text and boxes is made of: many small draws in one pass, on
+/// top of each other, each with its own scissor.
+#[test]
+fn many_draws_each_touch_their_own_pixels() {
+    Devices::each(|device| {
+        let size = [203u32, 117];
+        let target =
+            device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, size[0], size[1]).target()).unwrap();
+        let mut expected = vec![[0u8; 4]; (size[0] * size[1]) as usize];
+        let mut commands = device.commands();
+        commands
+            .render(&Targets::new(&target, Load::Clear([0.0; 4])), |pass| {
+                for i in 0..60u32 {
+                    let [x, y] = [i * 53 % size[0], i * 31 % size[1]];
+                    let [w, h] = [1 + i * 7 % 40, 1 + i * 5 % 23];
+                    let (right, bottom) = ((x + w).min(size[0]), (y + h).min(size[1]));
+                    // Every third is cut, and some of these are gone.
+                    let cut = if i % 3 == 0 { [x + 2, y + 1, 9, 9] } else { [0, 0, size[0], size[1]] };
+                    let [l, t, r, b] = [x, y, right, bottom].map(|n| n as f32);
+                    let places = [[l, t], [r, t], [l, b], [l, b], [r, t], [r, b]];
+                    let corners = device.buffer_from(&corners(size, &places, 0.5, 1.0))?;
+                    let color = [i as u8 + 1, 255 - i as u8, 7, 255];
+                    pass.scissor(cut[0], cut[1], cut[2], cut[3]);
+                    let tint = Vector(color.map(|c| c as f32 / 255.0));
+                    pass.draw(plain(&corners), fill(tint), DrawState::default(), 0..6, 0..1)?;
+                    for py in y.max(cut[1])..bottom.min(cut[1] + cut[3]) {
+                        for px in x.max(cut[0])..right.min(cut[0] + cut[2]) {
+                            expected[(py * size[0] + px) as usize] = color;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        commands.submit().unwrap();
+        assert_eq!(target.read(0).unwrap(), expected.concat());
+    });
+}
+
+/// Layers of a page, and passes of a game, are drawn over what has the same
+/// depth.
+#[test]
+fn flat_triangles_have_one_depth() {
+    Devices::each(|device| {
+        let size = [128u32, 128];
+        let target = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, size[0], size[1]).target());
+        let target = target.unwrap();
+        let depth = TextureDescriptor::new(TextureFormat::Depth32Float, size[0], size[1]).target();
+        let depth = device.texture(depth).unwrap();
+        for (i, compare) in
+            [DepthCompare::LessOrEqual, DepthCompare::Equal, DepthCompare::GreaterOrEqual].into_iter().enumerate()
+        {
+            for z in [0.1f32, 0.3, 0.7123, 0.9] {
+                // The same plane, of triangles that have nothing else in common.
+                let first = corners(size, &[[-9.0, -5.0], [400.0, 3.0], [-20.0, 390.0]], z, 1.0);
+                let second = corners(size, &[[131.0, 140.0], [-300.0, 129.0], [129.0, -333.0]], z, 1.0);
+                let (first, second) = (device.buffer_from(&first).unwrap(), device.buffer_from(&second).unwrap());
+                let state = |compare| DrawState {
+                    depth: Some(mibri::render::DepthTest { compare, write: true }),
+                    ..DrawState::default()
+                };
+                let mut commands = device.commands();
+                let targets = Targets::new(&target, BLACK).depth(&depth, Load::Clear(0.5));
+                commands
+                    .render(&targets, |pass| {
+                        let red = Vector([1.0, 0.0, 0.0, 1.0]);
+                        pass.draw(plain(&first), fill(red), state(DepthCompare::Always), 0..3, 0..1)?;
+                        let green = Vector([0.0, 1.0, 0.0, 1.0]);
+                        pass.draw(plain(&second), fill(green), state(compare), 0..3, 0..1)
+                    })
+                    .unwrap();
+                commands.submit().unwrap();
+                let texels = target.read(0).unwrap();
+                let depths = depth.read(0).unwrap();
+                // Inside of both, away from their edges.
+                for y in 100..128usize {
+                    for x in 100..128usize {
+                        let at = (y * 128 + x) * 4;
+                        assert_eq!(texels[at..at + 2], [0, 255], "{i} {z} {x} {y}");
+                    }
+                }
+                let depths: &[f32] = mibri::bytemuck::cast_slice(&depths);
+                assert!((depths[127 * 128 + 127] - z).abs() < 1e-6);
+            }
+        }
+    });
+}
+
+#[vertex]
+fn with_number(corners: &[Float4]) -> (Float4, f32) {
+    (corners[Vertex::index()], 7.0f32.constant())
+}
+
+#[fragment]
+fn is_seven(#[input] number: f32) -> Float4 {
+    if number == 7.0 { float4(1.0, 1.0, 1.0, 1.0) } else { float4(0.0, 0.0, 0.0, 1.0) }
+}
+
+/// An index of a material that is passed on as a float is still that index.
+#[test]
+fn what_all_corners_agree_on_is_not_changed() {
+    Devices::each(|device| {
+        if matches!(device.info().backend, BackendKind::Vulkan) {
+            // The specification lets hardware be wrong in the last digits.
+            return;
+        }
+        let size = [97u32, 61];
+        let target = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, size[0], size[1]).target());
+        let target = target.unwrap();
+        let mut places = corners(size, &[[-50.0, -40.0], [300.0, 10.0], [7.0, 400.0]], 0.5, 1.0);
+        // With perspective.
+        places[1] = Vector(places[1].0.map(|c| c * 3.7));
+        let places = device.buffer_from(&places).unwrap();
+        let mut commands = device.commands();
+        commands
+            .render(&Targets::new(&target, BLACK), |pass| {
+                pass.draw(with_number(&places), is_seven(), DrawState::default(), 0..3, 0..1)
+            })
+            .unwrap();
+        commands.submit().unwrap();
+        let texels = target.read(0).unwrap();
+        let covered = texels.chunks(4).filter(|texel| texel[3] == 255 && texel[0] == 0).count();
+        assert_eq!(covered, 0);
+    });
+}

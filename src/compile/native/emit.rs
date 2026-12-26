@@ -717,6 +717,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let rest = self.b.create_block();
         let end = self.ends.last().copied().unwrap_or(self.end);
         self.b.ins().brif(any, rest, &[], end, &[]);
+        self.b.seal_block(rest);
         self.b.switch_to_block(rest);
         Next::Statement
     }
@@ -741,6 +742,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
         if let Some(condition) = self.uniform(condition) {
             let (first, second) = (self.b.create_block(), self.b.create_block());
             self.b.ins().brif(condition, first, &[], second, &[]);
+            self.b.seal_block(first);
+            self.b.seal_block(second);
             self.b.switch_to_block(first);
             let active = self.active.clone();
             let then = self.nested(then, active.clone(), merge);
@@ -765,14 +768,17 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let any = self.any(&yes);
             let (first, second) = (self.b.create_block(), self.b.create_block());
             self.b.ins().brif(any, first, &[], second, &[]);
+            self.b.seal_block(first);
             self.b.switch_to_block(first);
             self.nested(then, Some(yes_variables), second);
+            self.b.seal_block(second);
             self.b.switch_to_block(second);
             if let Some(no) = no {
                 let mask = self.read(&no);
                 let any = self.any(&mask);
                 let third = self.b.create_block();
                 self.b.ins().brif(any, third, &[], merge, &[]);
+                self.b.seal_block(third);
                 self.b.switch_to_block(third);
                 self.nested(otherwise, Some(no), merge);
             } else {
@@ -780,6 +786,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
         }
         self.scope.truncate(scope);
+        self.b.seal_block(merge);
         self.b.switch_to_block(merge);
         reached
     }
@@ -824,10 +831,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
         };
         self.b.ins().brif(go_on, round, &[], exit, &[]);
+        self.b.seal_block(round);
         self.b.switch_to_block(round);
         self.loops.push(Loop { next, exit, masks });
         self.nested(body, active, next);
         self.loops.pop();
+        self.b.seal_block(next);
         self.b.switch_to_block(next);
         for variable in &variables {
             let value = self.b.use_var(*variable);
@@ -842,6 +851,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             self.b.def_var(*variable, raised);
         }
         self.b.ins().jump(head, &[]);
+        self.b.seal_block(head);
+        self.b.seal_block(exit);
         self.scope.truncate(scope);
         self.b.switch_to_block(exit);
     }
@@ -910,6 +921,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.loops.pop();
         self.b.switch_to_block(next);
         self.b.ins().jump(start, &[]);
+        self.b.seal_block(start);
+        self.b.seal_block(exit);
+        self.b.seal_block(next);
         self.scope.truncate(scope);
         self.b.switch_to_block(exit);
     }
@@ -1276,6 +1290,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let [quick, careful, merge] = std::array::from_fn(|_| self.b.create_block());
         self.b.set_cold_block(careful);
         self.b.ins().brif(condition, quick, &[], careful, &[]);
+        self.b.seal_block(quick);
+        self.b.seal_block(careful);
         self.b.switch_to_block(quick);
         let values = fast(self);
         let results: Vec<_> = values
@@ -1291,6 +1307,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let values = slow(self);
         let arguments: Vec<_> = values.iter().map(|v| (*v).into()).collect();
         self.b.ins().jump(merge, &arguments);
+        self.b.seal_block(merge);
         self.b.switch_to_block(merge);
         results
     }

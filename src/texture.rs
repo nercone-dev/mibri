@@ -194,6 +194,34 @@ impl TextureDescriptor {
         width as u64 * height as u64 * depth as u64 * self.format.size() as u64 * self.samples as u64
     }
 
+    /// All of a level.
+    pub fn level(&self, level: u32) -> TextureRegion {
+        TextureRegion { level, origin: [0; 3], size: self.extent(level) }
+    }
+
+    /// Whether a region can be copied.
+    pub(crate) fn check_region(&self, region: &TextureRegion) -> Result<()> {
+        let TextureRegion { level, origin, size } = *region;
+        if level >= self.levels {
+            return Err(Error::Invalid(format!("the texture has no level {level}")));
+        }
+        if self.samples > 1 {
+            return Err(Error::Invalid("a multisampled texture cannot be copied; resolve it".to_owned()));
+        }
+        let extent = self.extent(level);
+        let fits = |axis: usize| size[axis] > 0 && origin[axis] as u64 + size[axis] as u64 <= extent[axis] as u64;
+        if !(0..3).all(fits) {
+            return Err(Error::Invalid(format!("no region of {size:?} texels from {origin:?} on in {extent:?}")));
+        }
+        Ok(())
+    }
+
+    /// Bytes of a region, packed.
+    pub fn region_size(&self, region: &TextureRegion) -> u64 {
+        let texels = region.size.iter().fold(1u64, |product, size| product.saturating_mul(*size as u64));
+        texels.saturating_mul(self.format.size() as u64 * self.samples as u64)
+    }
+
     fn check(&self) -> Result<()> {
         let fail = |message: &str| Err(Error::Invalid(format!("texture: {message}")));
         if self.width == 0 || self.height == 0 || self.depth == 0 || self.levels == 0 {
@@ -233,6 +261,34 @@ impl TextureDescriptor {
             return fail("storage textures are 2D, with the formats of `TextureFormat::is_storage`");
         }
         Ok(())
+    }
+}
+
+/// A box of texels in a level of a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureRegion {
+    pub level: u32,
+    /// The first texel: x, y, and z or the layer.
+    pub origin: [u32; 3],
+    /// Width, height, and depth or the number of layers.
+    pub size: [u32; 3],
+}
+
+impl TextureRegion {
+    /// A rectangle in the first layer of the first level.
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self { level: 0, origin: [x, y, 0], size: [width, height, 1] }
+    }
+
+    /// The same in another level.
+    pub const fn level(self, level: u32) -> Self {
+        Self { level, ..self }
+    }
+
+    /// The same in `count` layers, or planes of a 3D texture, from `first` on.
+    pub const fn layers(self, first: u32, count: u32) -> Self {
+        let ([x, y, _], [width, height, _]) = (self.origin, self.size);
+        Self { origin: [x, y, first], size: [width, height, count], ..self }
     }
 }
 
@@ -397,22 +453,29 @@ impl Texture {
 
     /// Replaces a level, rows from the top, layer after layer, packed.
     pub fn write(&self, level: u32, texels: &[u8]) -> Result<()> {
+        self.write_region(self.descriptor().level(level), texels)
+    }
+
+    /// Replaces a part of a level, packed in the same way.
+    pub fn write_region(&self, region: TextureRegion, texels: &[u8]) -> Result<()> {
         let mut commands = self.device.commands();
-        commands.write_texture(self, level, texels)?;
+        commands.write_texture_region(self, region, texels)?;
         commands.submit_upload()
     }
 
     /// The texels of a level, as `write` takes them, after everything
     /// submitted to the device's own queue so far.
     pub fn read(&self, level: u32) -> Result<Vec<u8>> {
-        if level >= self.descriptor().levels {
-            return Err(Error::Invalid(format!("the texture has no level {level}")));
-        }
-        let buffer = self
-            .device
-            .buffer_in::<u8>(self.descriptor().level_size(level) as usize, crate::MemoryLocation::HostRead)?;
+        self.read_region(self.descriptor().level(level))
+    }
+
+    /// The texels of a part of a level, packed in the same way.
+    pub fn read_region(&self, region: TextureRegion) -> Result<Vec<u8>> {
+        self.descriptor().check_region(&region)?;
+        let size = self.descriptor().region_size(&region) as usize;
+        let buffer = self.device.buffer_in::<u8>(size, crate::MemoryLocation::HostRead)?;
         let mut commands = self.device.commands();
-        commands.copy_texture_to_buffer(self, level, &buffer)?;
+        commands.copy_region_to_buffer(self, region, &buffer)?;
         commands.submit()?;
         buffer.read()
     }

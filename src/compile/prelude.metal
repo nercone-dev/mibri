@@ -47,6 +47,16 @@ inline uint mibri_dot4_unsigned(uint a, uint b) {
   return products.x + products.y + products.z + products.w;
 }
 
+// The compiler's own division is right for numbers below 2^31.
+inline uint mibri_divide(uint a, uint b) {
+  const uint q = ((a >> 1) / b) << 1;
+  return q + uint(a - q * b >= b);
+}
+
+inline uint mibri_remainder(uint a, uint b) {
+  return a - mibri_divide(a, b) * b;
+}
+
 // Metal's exchange may fail for no reason; ours fails only for another value.
 template <typename P, typename T>
 inline T mibri_compare_exchange(P place, T expected, T value) {

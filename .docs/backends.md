@@ -61,6 +61,16 @@ its vector (`lane_addresses`).
   implementation and gives samplers without their mip filter and address mode.
 - Kernels are compiled with the math mode `Safe`: the others may assume that there are no
   NaNs and may reorder sums.
+- C++ lets a compiler assume that loops end unless they contain atomic operations, fences or the
+  like. After `while i >= x.len() {}` it may believe `i < x.len()`, and drop the check of `x[i]`.
+  With HIP this wrote outside of buffers from safe code (see below); MSL is C++, too. There is no
+  option against it, so each `while` contains a relaxed fence of the thread alone. It costs nothing
+  that could be measured, where a counter of 64 bits took 40 to 100 % more time in short loops and
+  a `volatile` variable 90 %. That the fence is still there after compiling shows in empty loops,
+  which take twice as long. Do not test it with an endless loop: it stops the screen.
+- A queue may have 1024 submissions under way. Metal's own limit of 64 made the next one wait.
+- Products of `f16` are added up as `f32` (`simdgroup_multiply_accumulate` takes a mixture). Sums of
+  `f16` were as fast, but 5000 ones made 2048.
 - A storage texture cannot be read reliably after a write in the same kernel, not even by the
   same invocation: with `fence()`, and with `memory_coherence_device`, tests on an M5 still
   read old texels where other threadgroups write next to them. The documentation calls it
@@ -82,13 +92,18 @@ its vector (`lane_addresses`).
 - The elements of integer matrices are of a signed type if they have a sign, as drivers
   list them. All other integers are unsigned types.
 - Validation: `DeviceOptions::validation`. The tests turn it on.
+- `MemoryLocation::HostWrite` is memory of the host. gpu-allocator's `CpuToGpu` takes memory of the
+  card that the host can write to, if there is any, which fills the card with what was meant to stay
+  outside. Only arguments go there.
 - Waiting uses `vkWaitSemaphores`, at once. Asking for the semaphore's value again and
   again first was measured: it takes a wait on an RX 9060 XT from 31 to 26 microseconds
   and a processor meanwhile. A `VkEvent` that the host looks at takes 20, but the
   specification does not say that the host may read results once it is set.
 
 - Textures get their first layout from a queue of its own (`VulkanBackend::beginner`) when they
-  are made, and every submission waits for it until it is done. At first whichever submission
+  are made, along with zeros, because the memory may hold what another texture left. A submission
+  waits for that only if it uses the texture. When it waited for the last one of all, making any
+  texture tied work on every queue to that of the general one. At first whichever submission
   used a texture first did it. With two queues that fill different levels of a new texture, the
   later transition could throw away what the other had written.
 - Only a lost device ends work with an error. A driver that has no memory to answer whether work
@@ -121,12 +136,26 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
   assembly would mean a compiler backend for each generation of GPUs.
 - Matrix units: WMMA on `gfx1200` and `gfx1201`, `mma.sync` from `sm_80` on. Both spread a
   tile over the lanes in a fixed way (see `prelude.hip`, and `PTXWriter::parts`).
-- There is no indirect dispatch: the submitting thread waits and reads the size.
+- There is no indirect dispatch: the submitting thread waits and reads the size. Others can still
+  ask for progress, and use other queues.
 - Waiting asks for the event and sleeps in between (`Event::wait`). `hipEventSynchronize` keeps a
   processor busy to the end, also for events made with `hipEventBlockingSync` (ROCm 7.2 waits with
   `BusyWaitSignal`), and a second thread of the runtime with it. The first 500 microseconds are
   spent awake, so that short work is noticed at once; later the sleeps are a sixteenth of the time
   that has passed, and a millisecond at most.
+- `hipFree` waits for all streams, and stops other threads that allocate meanwhile; `cuMemFree` may
+  do so, too. Freeing on another thread was tried: with work always under way, one frame still took
+  as long as all of the work. So a `Reclaimer` frees when nothing runs, and gives the memory to new
+  buffers of the same size until then. A thread looks for such a moment only while there is something
+  to free and work goes on, and `Device::wait` frees what is left (`Backend::settle`): one that
+  freed while the program ended crashed now and then, in what the driver had taken down already. If more than an eighth of the device's memory waits, it is
+  freed at once. Memory pools of the drivers (`hipFreeAsync`) would do this as well, but not for
+  memory of the host.
+- HIP's driver multiplies groups by their size with 32 bits, and starts what is left of that
+  (`Target::max_invocations`).
+- HIP's compiler is told `-fno-finite-loops` (see Metal).
+- The thread that calls Mibri has this device as its current one afterwards. Programs that use CUDA or
+  HIP themselves set theirs again.
 - Textures live in plain memory in packed rows, and sampling is code (`texels.rs`). CUDA's
   texture units have no half-pixel exactness, and arrays could not be written by the
   rasterizer in the same way on both.

@@ -828,3 +828,71 @@ fn precise_products_are_rounded() {
         assert_eq!(out.read().unwrap(), [a * b - 1.0000002, -1.0000002 - a * b]);
     });
 }
+
+#[kernel]
+fn order_of_bools(values: &[u32], out: &mut [u32]) {
+    let i = Global::id().x;
+    let (a, b) = (values[i / 2] != 0, values[i % 2] != 0);
+    let bit = |is: Expr<bool>, place: u32| is.select::<u32>(1 << place, 0);
+    out[i] = bit(a < b, 0) | bit(a <= b, 1) | bit(a > b, 2) | bit(a >= b, 3);
+}
+
+/// `false` is less than `true`, as in Rust.
+#[test]
+fn bools_have_an_order() {
+    Devices::each(|device| {
+        let values = device.buffer_from(&[0u32, 1]).unwrap();
+        let out = device.buffer::<u32>(4).unwrap();
+        device.run(order_of_bools(&values, &out), 4).unwrap();
+        // `<`, `<=`, `>` and `>=` from the lowest bit on, for (false, false),
+        // (false, true), (true, false) and (true, true).
+        let expected = [0b1010, 0b0011, 0b1100, 0b1010];
+        assert_eq!(out.read().unwrap(), expected);
+    });
+}
+
+#[kernel]
+fn divide_large(#[constant] large: u32, out: &mut [u32]) {
+    let i = Global::id().x;
+    let mut hidden = [0u32; 1];
+    hidden[0] = large;
+    out[i * 4] = large / i;
+    out[i * 4 + 1] = large % i;
+    out[i * 4 + 2] = hidden[i / 1000] / i;
+    out[i * 4 + 3] = hidden[i / 1000] % i;
+}
+
+/// Metal's compiler divides some numbers wrongly when it knows them.
+#[test]
+fn large_constants_are_divided_exactly() {
+    const COUNT: u32 = 70;
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(COUNT as usize * 4).unwrap();
+        for large in [1 << 31, u32::MAX - 128, u32::MAX - 127, u32::MAX - 5, u32::MAX - 1, u32::MAX] {
+            device.run(divide_large(large, &out), COUNT).unwrap();
+            for (i, found) in (0u32..).zip(out.read().unwrap().chunks(4)) {
+                let [quotient, rest] = [large.checked_div(i), large.checked_rem(i)].map(Option::unwrap_or_default);
+                assert_eq!(found, [quotient, rest, quotient, rest], "{large} / {i}");
+            }
+        }
+    });
+}
+
+#[kernel(workgroup = 32)]
+fn index_by_remainder(#[constant] large: u32, out: &mut [u32]) {
+    let mut private = [7u32; 32];
+    let place = large % Local::index();
+    private[place] = 1;
+    out[Global::id().x] = private[place] * 100 + place;
+}
+
+/// What the builder knows of a remainder has to hold, as it leaves out checks.
+#[test]
+fn remainders_are_as_small_as_they_should_be() {
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(32).unwrap();
+        device.run(index_by_remainder(u32::MAX - 127, &out), 32).unwrap();
+        let expected = |i: u32| 100 + (u32::MAX - 127).checked_rem(i).unwrap_or(0);
+        assert_eq!(out.read().unwrap(), (0..32).map(expected).collect::<Vec<_>>());
+    });
+}

@@ -25,6 +25,8 @@ of them. What decides is mostly how a kernel uses memory.
   again.
 - **Use the algorithms.** `MatMul` uses the matrix units of the device. `Tile` gives
   kernels of your own the same units.
+- **Keep textures in one atlas or array, and draws in one call,** where nothing changes between
+  them: instances cost next to nothing, a draw of its own about a microsecond.
 - **Measure after a second of work.** Graphics cards raise their clocks under load, and
   how soon depends on the driver: the same card and kernel ran at 1.8 GHz through Vulkan
   and at 3 GHz through HIP for the first half second.
@@ -96,7 +98,9 @@ memory that each lane reads from another place.
 
 Metal and Vulkan draw with the rendering hardware. On CPU, CUDA and HIP a rasterizer
 written as kernels does the work. It is made for correct pictures on every device and
-is well suited to offline pictures and tests; for a game choose Metal or Vulkan. A draw
+is well suited to offline pictures, pages and tests; for a game choose Metal or Vulkan. On the CPU a
+draw costs what it covers. On CUDA and HIP each draw also looks at every tile inside of its scissor,
+so narrow scissors help there. A draw
 with many triangles needs memory for them, and takes several steps when
 `DeviceOptions::raster_memory` is not enough.
 

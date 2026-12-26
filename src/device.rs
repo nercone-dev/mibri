@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::Hash;
 use std::ptr::NonNull;
+use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// What runs the kernels.
@@ -110,6 +111,11 @@ pub struct DeviceOptions {
     /// hardware leave for the next ones, at most. What one needs beyond that is
     /// allocated each time.
     pub kept_memory: u64,
+    /// Compiled kernels, and pairs of shaders, that are kept, at most. Beyond
+    /// that the one that was not used the longest is let go, and compiled again
+    /// when it is needed: so a program that makes ever new ones, as with a
+    /// `#[constant]` of many values, does not take ever more memory.
+    pub kept_programs: usize,
     /// Bytes that are taken from the driver at once, at most, where Mibri
     /// divides memory itself: with Vulkan, whose drivers allow only some
     /// thousands of allocations. The first blocks are smaller, so that little
@@ -139,6 +145,7 @@ impl Default for DeviceOptions {
             validation: false,
             raster_memory: 32 << 20,
             kept_memory: 64 << 20,
+            kept_programs: 4096,
             memory_block: 256 << 20,
             program_cache: None,
         }
@@ -156,25 +163,48 @@ pub enum QueueKind {
     Copy,
 }
 
-/// Values that are made once for each key and kept.
-struct Known<K, V>(Mutex<HashMap<K, V>>);
-
-impl<K, V> Default for Known<K, V> {
-    fn default() -> Self {
-        Self(Mutex::default())
-    }
+/// Values that are made once for each key and kept, up to a number of them.
+struct Known<K, V> {
+    /// With the time each was last asked for.
+    values: Mutex<(u64, HashMap<K, (u64, V)>)>,
+    most: usize,
 }
 
 impl<K: Clone + Eq + Hash, V: Clone> Known<K, V> {
+    fn new(most: usize) -> Self {
+        Self { values: Mutex::new((0, HashMap::new())), most: most.max(1) }
+    }
+
+    fn find(&self, key: &K) -> Option<V> {
+        let (now, values) = &mut *Lock::get(&self.values);
+        *now += 1;
+        let (used, value) = values.get_mut(key)?;
+        *used = *now;
+        Some(value.clone())
+    }
+
+    /// Keeps a value, in place of the one that nobody asked for the longest if
+    /// there are too many. Work that uses that one still has it.
+    fn keep(&self, key: K, value: V) {
+        let mut values = Lock::get(&self.values);
+        let (now, known) = &mut *values;
+        let oldest = || known.iter().min_by_key(|(_, (used, _))| *used).map(|(key, _)| key.clone());
+        let gone = if known.len() >= self.most && !known.contains_key(&key) { oldest() } else { None };
+        let gone = gone.and_then(|key| known.remove(&key));
+        known.insert(key, (*now, value));
+        drop(values);
+        // Drivers may take a while to free it.
+        drop(gone);
+    }
+
     /// Made without the lock: two threads may do the same work once, but none
     /// waits for the work of another key.
     fn get_or_make(&self, key: &K, make: impl FnOnce() -> Result<V>) -> Result<V> {
-        let known = Lock::get(&self.0).get(key).cloned();
-        if let Some(value) = known {
+        if let Some(value) = self.find(key) {
             return Ok(value);
         }
         let value = make()?;
-        Lock::get(&self.0).insert(key.clone(), value.clone());
+        self.keep(key.clone(), value.clone());
         Ok(value)
     }
 }
@@ -191,7 +221,7 @@ struct Pool {
 
 impl Pool {
     /// Most allocations that are kept.
-    const COUNT: usize = 16;
+    const COUNT: usize = 64;
     /// How many times as large as asked for free memory may be. Something small
     /// must not take what something large will need.
     const WASTE: u64 = 4;
@@ -207,15 +237,21 @@ impl Pool {
         size.next_multiple_of(((1 << size.ilog2()) / 8).max(1))
     }
 
+    /// Whether only the pool has it. (Not `Arc::get_mut`: that a failure is
+    /// remembered with it, by a `Weak` that nobody upgrades, is no use.)
+    fn is_free(memory: &Arc<dyn Allocation>) -> bool {
+        let is_free = Arc::strong_count(memory) == 1;
+        // Together with the last user's letting go, so that what it did is seen.
+        fence(Ordering::Acquire);
+        is_free
+    }
+
     /// The smallest free memory that is large enough.
     fn find(&self, size: u64) -> Option<Arc<dyn Allocation>> {
         let most = size.saturating_mul(Self::WASTE);
-        let mut pool = Lock::get(&self.memory);
-        // `get_mut` also sees what the last user wrote before letting go.
-        let free = pool
-            .iter_mut()
-            .filter_map(|m| ((size..=most).contains(&m.size()) && Arc::get_mut(m).is_some()).then_some(m));
-        free.min_by_key(|memory| memory.size()).map(|memory| memory.clone())
+        let pool = Lock::get(&self.memory);
+        let free = pool.iter().filter(|m| (size..=most).contains(&m.size()) && Self::is_free(m));
+        free.min_by_key(|memory| memory.size()).cloned()
     }
 
     /// Keeps memory for later, in place of the oldest if there is too much.
@@ -396,17 +432,17 @@ impl Device {
     /// touches its resources.
     pub unsafe fn from_backend(backend: Arc<dyn Backend>, options: &DeviceOptions) -> Result<Self> {
         let activity = Arc::new(Activity::default());
-        let queue = Queue::new(backend.queue(QueueKind::General)?, &activity);
+        let queue = Queue::new(backend.queue(QueueKind::General)?, QueueKind::General, &activity);
         Ok(Self(Arc::new(Inner {
             backend,
             activity,
             queue,
-            programs: Known::default(),
-            pipelines: Known::default(),
-            staging: Pool::new(MemoryLocation::HostWrite, 1 << 20, Buffer::<u8>::PIECE * 4),
+            programs: Known::new(options.kept_programs),
+            pipelines: Known::new(options.kept_programs),
+            staging: Pool::new(MemoryLocation::HostWrite, 1 << 14, Buffer::<u8>::PIECE * 4),
             results: Pool::new(MemoryLocation::HostRead, 1 << 16, Buffer::<u8>::PIECE * 2),
             scratch: Pool::new(MemoryLocation::Device, 1 << 12, options.kept_memory),
-            varyings: Known::default(),
+            varyings: Known::new(options.kept_programs),
             raster_memory: options.raster_memory,
             last_upload: Mutex::default(),
         })))
@@ -506,7 +542,10 @@ impl Device {
     /// Opens another queue. Work on different queues runs in any order unless
     /// one waits for a fence of the other.
     pub fn queue(&self, kind: QueueKind) -> Result<DeviceQueue> {
-        Ok(DeviceQueue { device: self.clone(), queue: Queue::new(self.0.backend.queue(kind)?, &self.0.activity) })
+        Ok(DeviceQueue {
+            device: self.clone(),
+            queue: Queue::new(self.with_room(|| self.0.backend.queue(kind))?, kind, &self.0.activity),
+        })
     }
 
     /// Starts a list of commands for the device's own queue.
@@ -525,7 +564,9 @@ impl Device {
 
     /// Waits for everything submitted to the device's own queue.
     pub fn wait(&self) -> Result<()> {
-        self.0.queue.wait_all()
+        let result = self.0.queue.wait_all();
+        self.0.backend.settle();
+        result
     }
 
     /// Compiles the kernel of an invocation now instead of at its first use.
@@ -540,7 +581,7 @@ impl Device {
             let kernel = invocation.build(self.0.backend.target())?;
             self.check_kernel(&kernel)?;
             Ok(Compiled {
-                program: self.0.backend.compile(&kernel)?,
+                program: self.with_room(|| self.0.backend.compile(&kernel))?,
                 collective: kernel.collective,
                 parameters: kernel.parameters.into(),
             })
@@ -597,7 +638,7 @@ impl Device {
         state: &PipelineState,
     ) -> Result<Arc<dyn Program>> {
         self.pair(&self.0.pipelines, vertex, fragment, state, |vertex, fragment| {
-            self.0.backend.pipeline(vertex, fragment, state)
+            self.with_room(|| self.0.backend.pipeline(vertex, fragment, state))
         })
     }
 
@@ -652,6 +693,7 @@ impl Device {
                 self.0.staging.clear();
                 self.0.results.clear();
                 self.0.scratch.clear();
+                self.0.backend.settle();
                 make()
             }
             result => result,
@@ -688,7 +730,9 @@ impl DeviceQueue {
 
     /// Waits for everything submitted to this queue.
     pub fn wait(&self) -> Result<()> {
-        self.queue.wait_all()
+        let result = self.queue.wait_all();
+        self.device.0.backend.settle();
+        result
     }
 
     pub fn object(&self) -> &Arc<dyn QueueObject> {

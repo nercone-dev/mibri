@@ -396,12 +396,12 @@ impl Texels {
         let half = |value: Expr<f32>| {
             // Leaves the 11 digits of a half ("A floating-point technique for
             // extending the available precision", Dekker 1971). What is too
-            // large for one stays as it is until it is written.
+            // large for one becomes infinite, as it does in memory.
             let rounded = Language::precise(|| {
                 let large = value * 8193.0;
                 large - (large - value)
             });
-            value.abs().compare(CompareOp::Lt, 65520.0).select::<f32>(rounded, value)
+            value.abs().compare(CompareOp::Lt, 65520.0).select::<f32>(rounded, value * f32::INFINITY)
         };
         match format {
             _ if format.is_srgb() => color.xyz().map(Self::round_srgb).extend(step(color.w())),
@@ -462,7 +462,9 @@ impl Texels {
                 weight *= (k == 0).select::<f32>(1.0 - part.z, part.z);
             }
             let weight = linear.select::<f32>(weight, 1.0);
-            color += Texels::decode(descriptor, Texels::offset(descriptor, x, y, z, level)) * weight;
+            // Without a weight an infinite texel counts for nothing, too.
+            let share = Texels::decode(descriptor, Texels::offset(descriptor, x, y, z, level)) * weight;
+            color += (weight != 0.0).select::<Float4>(share, float4(0.0, 0.0, 0.0, 0.0));
         }
         color
     }
@@ -487,6 +489,19 @@ impl Texels {
         (texel.x, texel.y, texel.z)
     }
 
+    /// How a change `d` of a direction moves it along the two axes of the face
+    /// that `v` goes through, and out of it.
+    #[function]
+    fn cube_axes(v: Float3, d: Float3) -> Float3 {
+        let a = v.abs();
+        let is_z = a.z >= a.x && a.z >= a.y;
+        let is_y = !is_z & (a.y >= a.x);
+        let along_z = (v.z < 0.0).select::<Float3>(float3(-d.x, -d.y, -d.z), float3(d.x, -d.y, d.z));
+        let along_y = (v.y < 0.0).select::<Float3>(float3(d.x, -d.z, -d.y), float3(d.x, d.z, d.y));
+        let along_x = (v.x < 0.0).select::<Float3>(float3(d.z, -d.y, -d.x), float3(-d.z, -d.y, d.x));
+        is_z.select::<Float3>(along_z, is_y.select::<Float3>(along_y, along_x))
+    }
+
     /// The face of a cube a direction goes through, where on it, and the size
     /// of the direction's largest component.
     #[function]
@@ -494,11 +509,8 @@ impl Texels {
         let a = v.abs();
         let is_z = a.z >= a.x && a.z >= a.y;
         let is_y = !is_z & (a.y >= a.x);
-        let largest = is_z.select::<f32>(a.z, is_y.select::<f32>(a.y, a.x));
-        let along_z = (v.z < 0.0).select::<Float2>(float2(-v.x, -v.y), float2(v.x, -v.y));
-        let along_y = (v.y < 0.0).select::<Float2>(float2(v.x, -v.z), float2(v.x, v.z));
-        let along_x = (v.x < 0.0).select::<Float2>(float2(v.z, -v.y), float2(-v.z, -v.y));
-        let st = is_z.select::<Float2>(along_z, is_y.select::<Float2>(along_y, along_x));
+        let place = Texels::cube_axes(v, v);
+        let (st, largest) = (place.xy, place.z);
         let main = is_z.select::<f32>(v.z, is_y.select::<f32>(v.y, v.x));
         let axis = is_z.select::<u32>(4, is_y.select::<u32>(2, 0));
         let face = axis + (main < 0.0).select::<u32>(1, 0);
@@ -525,8 +537,13 @@ impl Texels {
         let level = level.unwrap_or_else(|| {
             let extent = |d: Value<Float3>| {
                 let texels = match (shape, largest) {
-                    // Across the face, which spans two units of direction.
-                    (TextureShape::Cube, Some(largest)) => d / largest * (size.x() * 0.5),
+                    // Across the face, which spans two units. A change of the
+                    // direction's length alone moves nothing.
+                    (TextureShape::Cube, Some(largest)) => {
+                        let (from, change) = (Self::cube_axes(at, at), Self::cube_axes(at, d));
+                        let moved = change.xy() - from.xy() * (change.z() / largest);
+                        (moved * (size.x() * 0.5 / largest)).extend(0.0)
+                    }
                     (TextureShape::D3, _) => d * size,
                     _ => Vector([d.x() * size.x(), d.y() * size.y(), 0.0f32.into_value()]),
                 };

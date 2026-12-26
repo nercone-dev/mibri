@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Target};
 use crate::memory::MemoryStatus;
 use crate::render::{PipelineState, RenderPass};
-use crate::texture::{SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureMemory};
+use crate::texture::{SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureMemory, TextureRegion};
 use std::any::Any;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -84,6 +84,8 @@ pub enum Command {
         workgroup: [u32; 3],
         groups: GroupCount,
         resources: Vec<(Resource, Access)>,
+        /// Whether what it writes is just what it reads. Of no use to a backend.
+        copies: bool,
     },
     /// Offsets and size in bytes.
     Copy {
@@ -98,15 +100,15 @@ pub enum Command {
         size: u64,
         value: u32,
     },
-    /// A whole level, packed.
+    /// The texels in memory are packed.
     CopyToTexture {
         from: (Arc<dyn Allocation>, u64),
         texture: TextureMemory,
-        level: u32,
+        region: TextureRegion,
     },
     CopyFromTexture {
         texture: TextureMemory,
-        level: u32,
+        region: TextureRegion,
         to: (Arc<dyn Allocation>, u64),
     },
     Render(RenderPass),
@@ -140,7 +142,8 @@ pub trait QueueObject: Send + Sync {
 #[cfg(feature = "surface")]
 pub trait SurfaceObject: Send {
     fn format(&self) -> crate::TextureFormat;
-    /// Makes the images this large.
+    /// Makes the images this large, once work on the present ones is done.
+    /// Asked for what they are already, it does nothing.
     fn configure(&mut self, width: u32, height: u32, vsync: bool) -> Result<()>;
     /// The next image to draw to. `None` if the surface has to be configured
     /// again first, and [`Error::Timeout`] if the window has no image to give
@@ -169,6 +172,11 @@ pub trait Backend: Send + Sync {
     unsafe fn import(&self, _pointer: NonNull<u8>, _size: u64) -> Result<Arc<dyn Allocation>> {
         Err(self.unsupported("memory of the host"))
     }
+
+    /// The program waited for the device, perhaps because it is about to end, or
+    /// memory ran out. What waits to be freed is freed if nothing uses it. If no
+    /// work is left, nothing may go on by itself after this.
+    fn settle(&self) {}
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>>;
     fn queue(&self, kind: QueueKind) -> Result<Arc<dyn QueueObject>>;

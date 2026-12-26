@@ -32,6 +32,8 @@ struct TilePart {
 impl<'a> PTXWriter<'a> {
     /// The name every program's entry point has.
     pub const ENTRY: &'static str = "mibri_main";
+    /// Bytes of arguments a kernel can have, by the specification of PTX.
+    pub const MOST_ARGUMENTS: u32 = 32764;
     /// Lanes in a warp.
     pub const LANES: u32 = 32;
 
@@ -49,7 +51,9 @@ impl<'a> PTXWriter<'a> {
         writer.declarations();
         writer.block(&kernel.body);
         writer.line("ret;");
-        let mut module = format!(".version 7.0\n.target sm_{architecture}\n.address_size 64\n");
+        // Later versions allow longer blocks, but fewer drivers know them.
+        let version = if kernel.argument_size > 4352 { "8.1" } else { "7.0" };
+        let mut module = format!(".version {version}\n.target sm_{architecture}\n.address_size 64\n");
         let entry = Self::ENTRY;
         let [x, y, z] = kernel.workgroup;
         // Writing to a string cannot fail.

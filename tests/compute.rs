@@ -456,3 +456,47 @@ fn waiting_has_a_limit() {
         assert!(in_time, "no wait of 0.9 ms saw the end of a small kernel");
     });
 }
+
+/// Queues that only copy exist on some devices, and are refused alike on all.
+#[test]
+fn copy_queues_only_copy() {
+    Devices::each(|device| {
+        let queue = device.queue(mibri::QueueKind::Copy).unwrap();
+        let (from, to) = (device.buffer_from(&[5u32; 8]).unwrap(), device.buffer::<u32>(8).unwrap());
+        let mut commands = queue.commands();
+        assert!(commands.dispatch(mistaken(&to), 8).is_err());
+        commands.copy(&from, &to).unwrap();
+        commands.submit().unwrap().wait().unwrap();
+        assert_eq!(to.read().unwrap(), [5; 8]);
+    });
+}
+
+#[kernel]
+fn mistaken(out: &mut [u32]) {
+    out[Global::id().x] = 1;
+}
+
+/// The host copies to one buffer while threads submit work on others, and all of
+/// it arrives.
+#[test]
+fn hosts_and_queues_work_at_the_same_time() {
+    Devices::each(|device| {
+        std::thread::scope(|scope| {
+            for thread in 0..4u32 {
+                scope.spawn(move || {
+                    let queue = device.queue(mibri::QueueKind::Compute).unwrap();
+                    let own = device.buffer::<u32>(3000).unwrap();
+                    let out = device.buffer::<u32>(3000).unwrap();
+                    for round in 0..40u32 {
+                        let data: Vec<u32> = (0..3000).map(|i| i * 7 + round * 1000 + thread).collect();
+                        own.write(&data).unwrap();
+                        let mut commands = if round % 2 == 0 { queue.commands() } else { device.commands() };
+                        commands.copy(&own, &out).unwrap();
+                        commands.submit().unwrap().wait().unwrap();
+                        assert!(out.read().unwrap() == data, "thread {thread}, round {round}");
+                    }
+                });
+            }
+        });
+    });
+}

@@ -47,6 +47,8 @@ unsafe impl Send for VulkanAllocation {}
 unsafe impl Sync for VulkanAllocation {}
 
 impl VulkanAllocation {
+    /// What the size of a buffer is a multiple of.
+    const WORDS: u64 = 16;
     const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
         vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
             | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
@@ -66,8 +68,26 @@ impl VulkanAllocation {
     }
 
     fn new(context: &Arc<Context>, size: u64, location: MemoryLocation) -> Result<Self> {
+        use gpu_allocator::MemoryLocation as Kind;
+        let kind = if location == MemoryLocation::Device { Kind::GpuOnly } else { Kind::GpuToCpu };
+        Self::of_kind(context, size, location, kind)
+    }
+
+    /// Memory of the device that the host can write to, where there is some:
+    /// for what is read for every draw. There may be little of it, so it is
+    /// not what [`MemoryLocation::HostWrite`] stands for.
+    fn near(context: &Arc<Context>, size: u64) -> Result<Self> {
+        Self::of_kind(context, size, MemoryLocation::HostWrite, gpu_allocator::MemoryLocation::CpuToGpu)
+    }
+
+    fn of_kind(
+        context: &Arc<Context>,
+        size: u64,
+        location: MemoryLocation,
+        kind: gpu_allocator::MemoryLocation,
+    ) -> Result<Self> {
         // Kernels read small elements as part of whole words.
-        let bytes = size.max(1).next_multiple_of(16);
+        let bytes = size.max(1).next_multiple_of(Self::WORDS);
         let device = &context.device;
         // SAFETY: the structures live until after each call; what was made is
         // destroyed when `allocation` is dropped.
@@ -83,7 +103,7 @@ impl VulkanAllocation {
                 size,
             };
             let requirements = device.get_buffer_memory_requirements(buffer);
-            let memory = context.allocate(requirements, location, Resident::Buffer(buffer))?;
+            let memory = context.allocate(requirements, kind, Resident::Buffer(buffer))?;
             // Memory of a discrete GPU may be mapped, but reading it is slow.
             let coherent = memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT);
             if coherent && (location != MemoryLocation::Device || context.abilities.info.unified_memory) {
@@ -255,7 +275,13 @@ impl VulkanTexture {
         }
     }
 
-    /// Gives the image its first layout, before anyone uses it.
+    /// The submission that has to be over before anyone uses the texture.
+    fn begun(&self) -> u64 {
+        self.begun.as_ref().map_or(0, |(_, submission)| *submission)
+    }
+
+    /// Gives the image its first layout, before anyone uses it, and zeros if it
+    /// is a texture's: its memory may hold what another one left.
     fn begin(&mut self, beginner: &Arc<VulkanQueue>) -> Result<()> {
         self.begun = Some((beginner.clone(), beginner.begin(self)?));
         Ok(())
@@ -300,31 +326,62 @@ impl VulkanTexture {
     }
 }
 
-impl Drop for VulkanTexture {
+/// What is left to destroy of a texture that nobody has any more.
+struct TextureRemains {
+    context: Arc<Context>,
+    /// `None` for the images of a window, which belong to it.
+    image: Option<vk::Image>,
+    memory: Option<gpu_allocator::vulkan::Allocation>,
+    views: Vec<vk::ImageView>,
+    sampled: Vec<u32>,
+    storage: Option<u32>,
+}
+
+impl Drop for TextureRemains {
     fn drop(&mut self) {
-        if let Some((beginner, submission)) = self.begun.take() {
-            // Done long ago, unless nobody used the texture. If the device is
-            // lost, the work is over, too.
-            let _ = beginner.wait(submission, None);
-        }
         for slot in &self.sampled {
             self.context.unbind(SPIRVWriter::TEXTURES, *slot);
         }
         if let Some(slot) = self.storage {
             self.context.unbind(SPIRVWriter::STORAGE, slot);
         }
-        let targets = std::mem::take(&mut *Lock::get(&self.targets));
-        // SAFETY: running work keeps its textures, so nothing uses this one.
+        // SAFETY: running work keeps its textures, and what gave this one its
+        // first layout is done, so nothing uses it.
         unsafe {
-            for view in self.views.iter().chain(targets.values()) {
+            for view in &self.views {
                 self.context.device.destroy_image_view(*view, None);
             }
-            if self.owned {
-                self.context.device.destroy_image(self.image, None);
+            if let Some(image) = self.image {
+                self.context.device.destroy_image(image, None);
             }
         }
         if let Some(memory) = self.memory.take() {
             self.context.free(memory);
+        }
+    }
+}
+
+impl Drop for VulkanTexture {
+    fn drop(&mut self) {
+        let mut views = std::mem::take(&mut self.views);
+        views.extend(std::mem::take(&mut *Lock::get(&self.targets)).into_values());
+        let remains = TextureRemains {
+            context: self.context.clone(),
+            image: self.owned.then_some(self.image),
+            memory: self.memory.take(),
+            views,
+            sampled: std::mem::take(&mut self.sampled),
+            storage: self.storage.take(),
+        };
+        // Its first layout was given long ago, unless nobody used it.
+        match self.begun.take() {
+            Some((beginner, submission)) if self.owned => beginner.leave(submission, remains),
+            Some((beginner, submission)) => {
+                // The window may take its image back right after this. If the
+                // device is lost, the work is over, too.
+                let _ = beginner.wait(submission, None);
+            }
+            None => {}
         }
     }
 }
@@ -438,10 +495,11 @@ impl VulkanBackend {
     }
 
     fn refused(name: &str, error: vk::Result) -> Error {
-        if error == vk::Result::ERROR_DEVICE_LOST {
-            return Context::error(error);
+        match Context::error(error) {
+            Error::Driver { backend, message } => Error::Compile { backend, kernel: name.to_owned(), message },
+            // No fault of the kernel.
+            error => error,
         }
-        Error::Compile { backend: BackendKind::Vulkan, kernel: name.to_owned(), message: error.to_string() }
     }
 
     fn format(format: TextureFormat) -> vk::Format {
@@ -491,7 +549,7 @@ impl Backend for VulkanBackend {
     }
 
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
-        if size > self.info().max_allocation {
+        if size.checked_next_multiple_of(VulkanAllocation::WORDS).is_none_or(|size| size > self.info().max_allocation) {
             return Err(Error::OutOfMemory { bytes: size });
         }
         Ok(Arc::new(VulkanAllocation::new(&self.context, size, location)?))
@@ -504,6 +562,10 @@ impl Backend for VulkanBackend {
 
     fn memory(&self) -> Result<MemoryStatus> {
         Ok(self.context.memory())
+    }
+
+    fn settle(&self) {
+        self.beginner.release_left();
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
@@ -549,10 +611,9 @@ impl Backend for VulkanBackend {
 
     fn texture(&self, texture: &TextureDescriptor) -> Result<Arc<dyn TextureObject>> {
         let context = &self.context;
-        let mut usage = vk::ImageUsageFlags::empty();
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
         if texture.samples == 1 {
-            usage |=
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            usage |= vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
         }
         if texture.usage.target {
             usage |= if texture.format.is_depth() {
@@ -599,6 +660,10 @@ impl Backend for VulkanBackend {
                 info.usage,
                 info.flags,
             );
+            let bytes = (0..texture.levels).map(|level| texture.level_size(level)).sum();
+            if limits.is_ok_and(|limits| limits.max_resource_size < bytes) {
+                return Err(Error::OutOfMemory { bytes });
+            }
             let fits = limits.is_ok_and(|limits| {
                 limits.max_extent.width >= texture.width
                     && limits.max_extent.height >= texture.height
@@ -613,7 +678,8 @@ impl Backend for VulkanBackend {
             let image = context.device.create_image(&info, None).map_err(Context::error)?;
             let mut object = VulkanTexture::new(context, image, true, texture.format, home);
             let requirements = context.device.get_image_memory_requirements(image);
-            let memory = context.allocate(requirements, MemoryLocation::Device, Resident::Image(image))?;
+            let memory =
+                context.allocate(requirements, gpu_allocator::MemoryLocation::GpuOnly, Resident::Image(image))?;
             let bound = context.device.bind_image_memory(image, memory.memory(), memory.offset());
             object.memory = Some(memory);
             bound.map_err(Context::error)?;

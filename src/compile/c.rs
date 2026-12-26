@@ -269,6 +269,14 @@ impl<'a> CWriter<'a> {
             }
             Statement::While { head, condition, body } => {
                 self.open("while (true) {");
+                // C++ lets compilers believe that loops end, and take what ends
+                // them for true: also that an index is inside of its buffer. It
+                // makes an exception for loops with atomic operations and
+                // fences. This one orders nothing. (HIP's compiler is told not
+                // to believe it.)
+                if self.metal() {
+                    self.line("atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);");
+                }
                 self.block(head);
                 if self.constants[condition.0 as usize].is_none_or(|c| c.bits == 0) {
                     self.line(format!("if (!{}) break;", self.value(*condition)));
@@ -627,6 +635,14 @@ impl<'a> CWriter<'a> {
             BinaryOp::Add => plain("+"),
             BinaryOp::Sub => plain("-"),
             BinaryOp::Mul => plain("*"),
+            // Apple's compiler divides numbers from 2^32 - 128 on wrongly if it
+            // knows them, also when it finds that out by itself. By a literal it
+            // divides in another way.
+            BinaryOp::Div | BinaryOp::Rem
+                if self.metal() && scalar == Scalar::U32 && !b.starts_with(|first: char| first.is_ascii_digit()) =>
+            {
+                format!("mibri_{}({a}, {b})", if op == BinaryOp::Div { "divide" } else { "remainder" })
+            }
             BinaryOp::Div => plain("/"),
             BinaryOp::Rem if scalar.is_float() => call("fmod"),
             BinaryOp::Rem => plain("%"),

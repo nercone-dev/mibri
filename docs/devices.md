@@ -57,7 +57,7 @@ to the device's own queue comes between the pieces; other threads wait that long
 
 `MemoryLocation::Device` is the default and right for nearly everything. `HostWrite`
 is memory of the host that the device reads: for data that changes for each piece of
-work. `HostRead` is for results that the host reads. Both are always mapped, and
+work. It takes none of a graphics card's own memory. `HostRead` is for results that the host reads. Both are always mapped, and
 save a copy.
 
 `Device::import` gives the device memory that the host already has, such as a mapped
@@ -100,6 +100,13 @@ more, except for the last one, which is kept for what comes. The first block has
 is twice as large as the one before, up to `DeviceOptions::memory_block`, 256 MiB by default. Make
 it smaller if other programs should have freed memory back sooner. Buffers that are larger than the
 next block, or than half of the largest, get memory of their own.
+
+## How many kernels are kept
+
+A device keeps what it compiled, up to `DeviceOptions::kept_programs` kernels and as many pairs of
+shaders (4096 by default). After that the one that was not used the longest makes room, and is
+compiled again if it is needed. That only happens to programs that make ever new kernels, as with
+a `#[constant]` that takes many values.
 
 ## Keeping compiled kernels
 
@@ -163,8 +170,9 @@ workgroups (`Dispatch::Groups`), or in a buffer that the device itself wrote
 (`Dispatch::Indirect`). The latter cannot be divided: groups beyond `Target::max_groups` along
 an axis, 65535 with some devices, are left out.
 
-`submit` returns at once. Its `Fence` tells when the work is done, and gives the
-error if it failed. `Buffer::read` waits by itself.
+`submit` returns at once (but see `Dispatch::Indirect` in [platforms.md](platforms.md#differences)).
+Its `Fence` tells when the work is done, and gives the error if it failed. `Buffer::read` waits by
+itself.
 
 ## Several queues
 
@@ -199,7 +207,8 @@ assert_eq!(values.read()?, [2.0, 4.0, 6.0]);
 # }
 ```
 
-A copy queue only copies between buffers. `Buffer::read` and `write` follow the
+A copy queue only copies, and refuses kernels. Render passes need the general queue. Queues of the
+kind `Copy` cannot copy textures with a depth on some devices, nor parts of any texture. `Buffer::read` and `write` follow the
 device's own queue: wait for the fences of other queues before using them.
 
 ## Compiling ahead
@@ -211,6 +220,12 @@ earlier, for example while the program loads, and may be called from other threa
 ## Errors
 
 Functions return `mibri::Error` when something is wrong with the arguments, the
-kernel or the device. Failures while work runs are reported by the fence and by
-reading. Mistakes in Rust code that no input can cause, such as a slice outside of a
+kernel or the device. Failures while work runs are reported by the fence and by `Device::wait`.
+Reading a buffer or texture that failed work should have written, or a copy of it, gives the error,
+too, once, unless something wrote there again. Reading anything else does not, so one part of a
+program does not get the errors of another.
+
+`Error::OutOfMemory` comes after Mibri has given back what it could; free something or do with less.
+After `Error::DeviceLost` nothing works with that device any more: open it again and make the buffers
+and textures anew. Vulkan, CUDA and HIP tell it apart from other failures (`Error::Driver`). Mistakes in Rust code that no input can cause, such as a slice outside of a
 buffer, panic as they do for Rust's own slices.

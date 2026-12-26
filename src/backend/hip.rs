@@ -1,7 +1,7 @@
 //! AMD's GPUs, through ROCm.
 
 use super::Backend;
-use super::stream::{StreamBackend, StreamCompiler, StreamDriver};
+use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
 use crate::cache::FileCache;
 use crate::compile::c::{CWriter, Dialect};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
@@ -107,25 +107,25 @@ struct HIPCompiler {
 }
 
 impl StreamCompiler for HIPCompiler {
-    fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<Vec<u8>> {
+    fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<ModuleCode> {
         let source = CWriter::prelude(Dialect::HIP).to_owned() + &CWriter::write(Dialect::HIP, kernel);
         let compiler = HIPBackend::runtime_compiler()?;
         // Everything the code depends on.
         let key = |version: &c_int| format!("HIP {version}\n{}\n{source}", self.options.join("\n")).into_bytes();
         let kept = self.cache.as_ref().map(|(cache, version)| (cache, key(version)));
-        if !fresh && let Some(code) = kept.as_ref().and_then(|(cache, key)| cache.get(key)) {
-            return Ok(code);
+        if !fresh && let Some(bytes) = kept.as_ref().and_then(|(cache, key)| cache.get(key)) {
+            return Ok(ModuleCode { bytes, kept: true });
         }
-        let code = compiler.compile(&source, &self.options).map_err(|message| Error::Compile {
+        let bytes = compiler.compile(&source, &self.options).map_err(|message| Error::Compile {
             backend: BackendKind::HIP,
             kernel: kernel.name.clone(),
             message,
         })?;
         if let Some((cache, key)) = kept {
             // The kernel runs all the same when it cannot be kept.
-            let _ = cache.put(&key, &code);
+            let _ = cache.put(&key, &bytes);
         }
-        Ok(code)
+        Ok(ModuleCode { bytes, kept: false })
     }
 
     fn entry(&self) -> &'static str {
@@ -268,6 +268,10 @@ impl HIPBackend {
             "-ffp-contract=off".to_owned(),
             // Buffers can be seen as elements of several types.
             "-fno-strict-aliasing".to_owned(),
+            // C++ lets compilers believe that loops end. This one would take
+            // `while i >= x.len() {}` for a proof that `i` is inside of `x`,
+            // and leave out the check that comes after it.
+            "-fno-finite-loops".to_owned(),
             format!("-DMIBRI_LANES={}", info.subgroup_size),
         ];
         // Without the version nobody knows whether kept code is still right.
@@ -293,6 +297,8 @@ impl HIPBackend {
             tiles,
             tile_alignment: 1,
             max_groups: properties.numbers(Properties::MAX_GROUPS),
+            // The driver multiplies with 32 bits, and starts what is left.
+            max_invocations: Some(u32::MAX),
         };
         Ok(Arc::new(StreamBackend::new(
             driver,

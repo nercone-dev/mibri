@@ -10,10 +10,11 @@ use crate::ir::{Kernel, Target};
 use crate::memory::MemoryStatus;
 use libloading::Library;
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr::{NonNull, null_mut};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Declares the functions of a driver and what each vendor calls them.
@@ -100,6 +101,9 @@ pub struct StreamDriver {
 impl StreamDriver {
     const OUT_OF_MEMORY: c_int = 2;
     const NOT_READY: c_int = 600;
+    /// What both drivers say after a kernel read from nowhere, ran for too long
+    /// or failed in another way. From then on they refuse everything.
+    const FAULTS: [c_int; 3] = [700, 702, 719];
 
     /// The first of these libraries of a vendor that is there. `what` it is
     /// goes into the error. It is never unloaded: drivers have threads of
@@ -146,10 +150,17 @@ impl StreamDriver {
         Ok(driver)
     }
 
+    fn failed(&self, message: &str) -> Error {
+        Error::Driver { backend: self.kind, message: message.to_owned() }
+    }
+
     /// Turns the result of a function into an error with the driver's words.
     pub fn check(&self, code: c_int) -> Result<()> {
-        if code == 0 {
-            return Ok(());
+        match code {
+            0 => return Ok(()),
+            // Whatever it was for. Who knows its size says so.
+            Self::OUT_OF_MEMORY => return Err(Error::OutOfMemory { bytes: 0 }),
+            _ => {}
         }
         // SAFETY: both functions give a constant string for any number.
         let message = unsafe {
@@ -163,7 +174,12 @@ impl StreamDriver {
             };
             if text.is_null() { "unknown error".into() } else { CStr::from_ptr(text).to_string_lossy() }
         };
-        Err(Error::Driver { backend: self.kind, message: format!("{message} ({code})") })
+        let message = format!("{message} ({code})");
+        Err(if Self::FAULTS.contains(&code) {
+            Error::DeviceLost { backend: self.kind, message }
+        } else {
+            Error::Driver { backend: self.kind, message }
+        })
     }
 
     /// Loads a module, and says what CUDA's assembler finds wrong with it.
@@ -186,9 +202,12 @@ impl StreamDriver {
                 // SAFETY: as above; the log has the size the driver is told,
                 // and one more byte that stays zero.
                 let result = unsafe { load_module(module, code, 2, names.as_mut_ptr(), values.as_mut_ptr()) };
-                self.check(result).map_err(|error| {
-                    let text = CStr::from_bytes_until_nul(&log).unwrap_or_default().to_string_lossy();
-                    Error::Driver { backend: self.kind, message: format!("{error}\n{text}") }
+                self.check(result).map_err(|error| match error {
+                    Error::OutOfMemory { .. } | Error::DeviceLost { .. } => error,
+                    error => {
+                        let text = CStr::from_bytes_until_nul(&log).unwrap_or_default().to_string_lossy();
+                        Error::Driver { backend: self.kind, message: format!("{error}\n{text}") }
+                    }
                 })
             }
         }
@@ -219,6 +238,7 @@ impl StreamDriver {
 }
 
 /// One device of a driver.
+#[derive(Clone, Copy)]
 struct StreamDevice {
     driver: &'static StreamDriver,
     index: c_int,
@@ -231,7 +251,189 @@ unsafe impl Send for StreamDevice {}
 // SAFETY: as above.
 unsafe impl Sync for StreamDevice {}
 
+/// Memory of the driver that nobody uses any more.
+struct Freed {
+    address: u64,
+    /// Where the host sees it, if it is memory of the host.
+    host: *mut c_void,
+    size: u64,
+    location: MemoryLocation,
+}
+
+// SAFETY: it has no other owner, and the drivers free it from any thread.
+unsafe impl Send for Freed {}
+
+#[derive(Default)]
+struct Waste {
+    memory: Vec<Freed>,
+    closed: bool,
+}
+
+impl Waste {
+    fn bytes(&self) -> u64 {
+        self.memory.iter().map(|freed| freed.size).sum()
+    }
+}
+
+/// What the threads of a [`Reclaimer`] share.
+struct Yard {
+    device: StreamDevice,
+    /// Bytes that may wait to be freed.
+    most: u64,
+    waste: Mutex<Waste>,
+    /// There is waste, or no more will come.
+    changed: Condvar,
+    /// Held shared while work is given to a stream, and alone while memory is
+    /// freed.
+    gate: RwLock<()>,
+    /// Held while memory is freed when nothing works.
+    freeing: Mutex<()>,
+    /// The end of the last work of each stream.
+    ends: Mutex<HashMap<usize, Arc<Event>>>,
+}
+
+/// Frees memory when no stream works. The drivers wait for all of them before
+/// they free anything, and keep other threads from allocating meanwhile, so
+/// that dropping a small buffer could cost a frame. Until then, the memory
+/// serves new buffers of about the same size.
+struct Reclaimer {
+    yard: Arc<Yard>,
+    /// `None` if it could not be started. Then memory is freed at once.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Yard {
+    /// Whether no stream has anything to do. A stream that failed has nothing.
+    fn is_idle(&self) -> bool {
+        let mut ends = Lock::get(&self.ends);
+        ends.retain(|_, end| !end.is_done().unwrap_or(true));
+        ends.is_empty()
+    }
+
+    /// Frees everything if no stream works, and tells whether it did. What
+    /// another thread began to free is freed when this returns.
+    fn try_free(&self) -> bool {
+        let _one = Lock::get(&self.freeing);
+        let Ok(_alone) = self.gate.try_write() else { return false };
+        if !self.is_idle() {
+            return false;
+        }
+        let memory = std::mem::take(&mut Lock::get(&self.waste).memory);
+        memory.into_iter().for_each(|freed| self.device.free(freed));
+        true
+    }
+
+    /// Frees everything, however long the driver waits for that.
+    fn free_now(&self) -> bool {
+        // (Also what another thread frees now is there then.)
+        let _one = Lock::get(&self.freeing);
+        let memory = std::mem::take(&mut Lock::get(&self.waste).memory);
+        let any = !memory.is_empty();
+        memory.into_iter().for_each(|freed| self.device.free(freed));
+        any
+    }
+
+    /// Waits for waste, and then for a moment without work.
+    fn work(&self) {
+        const SHORTEST: Duration = Duration::from_millis(1);
+        const LONGEST: Duration = Duration::from_millis(64);
+        loop {
+            let mut waste = Lock::get(&self.waste);
+            while waste.memory.is_empty() && !waste.closed {
+                waste = self.changed.wait(waste).unwrap_or_else(PoisonError::into_inner);
+            }
+            let closed = waste.closed;
+            drop(waste);
+            if closed {
+                // Nobody has the device any more, so nothing waits for this.
+                self.free_now();
+                return;
+            }
+            let mut pause = SHORTEST;
+            while !self.try_free() {
+                let waste = Lock::get(&self.waste);
+                if waste.closed {
+                    break;
+                }
+                drop(self.changed.wait_timeout(waste, pause));
+                pause = (pause * 2).min(LONGEST);
+            }
+        }
+    }
+}
+
+impl Reclaimer {
+    fn new(device: StreamDevice, most: u64) -> Self {
+        let yard = Arc::new(Yard {
+            device,
+            most,
+            waste: Mutex::default(),
+            changed: Condvar::new(),
+            gate: RwLock::default(),
+            freeing: Mutex::default(),
+            ends: Mutex::default(),
+        });
+        let shared = yard.clone();
+        let thread = std::thread::Builder::new().name("mibri-free".to_owned()).spawn(move || shared.work()).ok();
+        Self { yard, thread }
+    }
+
+    fn free(&self, freed: Freed) {
+        if self.thread.is_none() {
+            return self.yard.device.free(freed);
+        }
+        let mut waste = Lock::get(&self.yard.waste);
+        waste.memory.push(freed);
+        let is_much = waste.bytes() > self.yard.most;
+        drop(waste);
+        // At once if that keeps nobody waiting. The thread is for the rest only:
+        // a program that ended meanwhile would take the driver away under it.
+        if !self.yard.try_free() {
+            if is_much {
+                self.yard.free_now();
+            } else {
+                self.yard.changed.notify_all();
+            }
+        }
+    }
+
+    /// Memory of at least this size that waits to be freed, and hardly more.
+    fn reuse(&self, size: u64, location: MemoryLocation) -> Option<Freed> {
+        let mut waste = Lock::get(&self.yard.waste);
+        let fits =
+            |freed: &Freed| freed.location == location && (size..=size.saturating_add(size / 8)).contains(&freed.size);
+        let index = waste.memory.iter().position(fits)?;
+        Some(waste.memory.swap_remove(index))
+    }
+
+    /// Bytes on the device that are about to be free.
+    fn waiting(&self) -> u64 {
+        let waste = Lock::get(&self.yard.waste);
+        waste.memory.iter().filter(|freed| freed.host.is_null()).map(|freed| freed.size).sum()
+    }
+}
+
+impl Drop for Reclaimer {
+    fn drop(&mut self) {
+        Lock::get(&self.yard.waste).closed = true;
+        self.yard.changed.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl StreamDevice {
+    /// Memory that cannot be freed is lost, but nothing breaks.
+    fn free(&self, freed: Freed) {
+        let Ok(functions) = self.functions() else { return };
+        // SAFETY: this was the only owner, and the frontend dropped it after
+        // all work that uses it.
+        unsafe {
+            if freed.host.is_null() { (functions.free)(freed.address) } else { (functions.free_host)(freed.host) }
+        };
+    }
+
     /// Makes this device the one the calling thread works with, and gives the
     /// functions to do so.
     fn functions(&self) -> Result<&'static StreamFunctions> {
@@ -265,16 +467,18 @@ impl StreamDevice {
 }
 
 enum Origin {
-    Device,
-    Host,
+    Own,
     Imported,
 }
 
 struct StreamAllocation {
-    device: Arc<StreamDevice>,
+    device: StreamDevice,
+    reclaimer: Arc<Reclaimer>,
     address: u64,
     mapped: Option<NonNull<u8>>,
     size: u64,
+    /// What the driver gave, which may be a little more.
+    room: u64,
     location: MemoryLocation,
     origin: Origin,
 }
@@ -283,6 +487,51 @@ struct StreamAllocation {
 unsafe impl Send for StreamAllocation {}
 // SAFETY: as above.
 unsafe impl Sync for StreamAllocation {}
+
+impl StreamAllocation {
+    fn new(reclaimer: &Arc<Reclaimer>, size: u64, location: MemoryLocation) -> Result<Self> {
+        const MAPPED: c_uint = 2;
+        const WRITE_COMBINED: c_uint = 4;
+        let device = reclaimer.yard.device;
+        let functions = device.functions()?;
+        let allocate = |make: &mut dyn FnMut() -> c_int| {
+            match make() {
+                // Dropped memory may still be on its way back.
+                StreamDriver::OUT_OF_MEMORY if reclaimer.yard.free_now() => device.check(make()),
+                code => device.check(code),
+            }
+            .map_err(|error| match error {
+                Error::OutOfMemory { .. } => Error::OutOfMemory { bytes: size },
+                error => error,
+            })
+        };
+        if let Some(Freed { address, host, size: room, .. }) = reclaimer.reuse(size, location) {
+            let (reclaimer, mapped) = (reclaimer.clone(), NonNull::new(host.cast()));
+            return Ok(Self { device, reclaimer, address, mapped, size, room, location, origin: Origin::Own });
+        }
+        let bytes = usize::try_from(size).map_err(|_| Error::OutOfMemory { bytes: size })?;
+        let mut address = 0;
+        let mut mapped = None;
+        // SAFETY: the functions write one address each.
+        unsafe {
+            if location == MemoryLocation::Device {
+                allocate(&mut || (functions.allocate)(&mut address, bytes))?;
+            } else {
+                let flags = if location == MemoryLocation::HostWrite { MAPPED | WRITE_COMBINED } else { MAPPED };
+                let mut host = null_mut();
+                allocate(&mut || (functions.allocate_host)(&mut host, bytes, flags))?;
+                mapped = NonNull::new(host.cast());
+                let found = device.check((functions.host_address)(&mut address, host, 0));
+                if let Err(error) = found {
+                    (functions.free_host)(host);
+                    return Err(error);
+                }
+            }
+        }
+        let reclaimer = reclaimer.clone();
+        Ok(Self { device, reclaimer, address, mapped, size, room: size, location, origin: Origin::Own })
+    }
+}
 
 impl Allocation for StreamAllocation {
     fn address(&self) -> u64 {
@@ -308,23 +557,26 @@ impl Allocation for StreamAllocation {
 
 impl Drop for StreamAllocation {
     fn drop(&mut self) {
-        // Memory that cannot be freed is lost, but nothing breaks.
-        let Ok(functions) = self.device.functions() else { return };
         let host = self.mapped.map_or(null_mut(), |p| p.as_ptr().cast());
-        // SAFETY: this is the only owner, and the frontend dropped it after
-        // all work that uses it.
-        unsafe {
-            match self.origin {
-                Origin::Device => (functions.free)(self.address),
-                Origin::Host => (functions.free_host)(host),
-                Origin::Imported => (functions.unregister_host)(host),
+        match self.origin {
+            Origin::Own => {
+                let (address, size, location) = (self.address, self.room, self.location);
+                self.reclaimer.free(Freed { address, host, size, location });
             }
-        };
+            // At once: its owner may free it as soon as this returns.
+            Origin::Imported => {
+                if let Ok(functions) = self.device.functions() {
+                    // SAFETY: this is the only owner, and the frontend dropped
+                    // it after all work that uses it.
+                    unsafe { (functions.unregister_host)(host) };
+                }
+            }
+        }
     }
 }
 
 struct StreamProgram {
-    device: Arc<StreamDevice>,
+    device: StreamDevice,
     module: *mut c_void,
     function: *mut c_void,
 }
@@ -354,12 +606,20 @@ pub trait StreamCompiler: Send + Sync {
     /// The code of a module whose entry point is called
     /// [`Self::ENTRY`](StreamCompiler::entry). If it has to be `fresh`, none
     /// that was kept from before.
-    fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<Vec<u8>>;
+    fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<ModuleCode>;
     fn entry(&self) -> &'static str;
 }
 
+/// What a [`StreamCompiler`] gives.
+pub struct ModuleCode {
+    pub bytes: Vec<u8>,
+    /// Whether it was made earlier, perhaps for another version of the driver.
+    pub kept: bool,
+}
+
 pub struct StreamBackend {
-    device: Arc<StreamDevice>,
+    device: StreamDevice,
+    reclaimer: Arc<Reclaimer>,
     compiler: Box<dyn StreamCompiler>,
     info: DeviceInfo,
     target: Target,
@@ -376,8 +636,10 @@ impl StreamBackend {
         target: Target,
         max_workgroup: [u32; 3],
     ) -> Self {
-        let device = Arc::new(StreamDevice { driver, index: info.index as c_int, context });
-        Self { device, compiler, info, target, max_workgroup }
+        let device = StreamDevice { driver, index: info.index as c_int, context };
+        // Dropped memory counts as free. An eighth of all may stay so for a while.
+        let reclaimer = Arc::new(Reclaimer::new(device, info.memory / 8));
+        Self { device, reclaimer, compiler, info, target, max_workgroup }
     }
 }
 
@@ -391,54 +653,32 @@ impl Backend for StreamBackend {
     }
 
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
-        const MAPPED: c_uint = 2;
-        const WRITE_COMBINED: c_uint = 4;
-        let functions = self.device.functions()?;
-        let allocate = |code: c_int| match code {
-            StreamDriver::OUT_OF_MEMORY => Err(Error::OutOfMemory { bytes: size }),
-            code => self.device.check(code),
-        };
-        let bytes = usize::try_from(size).map_err(|_| Error::OutOfMemory { bytes: size })?;
-        let mut address = 0;
-        let mut mapped = None;
-        // SAFETY: the functions write one address each.
-        unsafe {
-            if location == MemoryLocation::Device {
-                allocate((functions.allocate)(&mut address, bytes))?;
-            } else {
-                let flags = if location == MemoryLocation::HostWrite { MAPPED | WRITE_COMBINED } else { MAPPED };
-                let mut host = null_mut();
-                allocate((functions.allocate_host)(&mut host, bytes, flags))?;
-                mapped = NonNull::new(host.cast());
-                let found = self.device.check((functions.host_address)(&mut address, host, 0));
-                if let Err(error) = found {
-                    (functions.free_host)(host);
-                    return Err(error);
-                }
-            }
-        }
-        let origin = if location == MemoryLocation::Device { Origin::Device } else { Origin::Host };
-        Ok(Arc::new(StreamAllocation { device: self.device.clone(), address, mapped, size, location, origin }))
+        Ok(Arc::new(StreamAllocation::new(&self.reclaimer, size, location)?))
     }
 
     unsafe fn import(&self, pointer: NonNull<u8>, size: u64) -> Result<Arc<dyn Allocation>> {
         const MAPPED: c_uint = 2;
+        const READ_ONLY: c_uint = 8;
         let functions = self.device.functions()?;
         let host = pointer.as_ptr().cast();
         let mut address = 0;
         // SAFETY: the memory is valid as the caller says.
         unsafe {
-            self.device.check((functions.register_host)(host, size as usize, MAPPED))?;
+            let register = |flags: c_uint| self.device.check((functions.register_host)(host, size as usize, flags));
+            // CUDA has to be told if the host cannot write to it itself.
+            register(MAPPED).or_else(|error| register(MAPPED | READ_ONLY).map_err(|_| error))?;
             if let Err(error) = self.device.check((functions.host_address)(&mut address, host, 0)) {
                 (functions.unregister_host)(host);
                 return Err(error);
             }
         }
         Ok(Arc::new(StreamAllocation {
-            device: self.device.clone(),
+            device: self.device,
+            reclaimer: self.reclaimer.clone(),
             address,
             mapped: Some(pointer),
             size,
+            room: size,
             location: MemoryLocation::HostRead,
             origin: Origin::Imported,
         }))
@@ -449,14 +689,22 @@ impl Backend for StreamBackend {
         let (mut available, mut total) = (0, 0);
         // SAFETY: writes two numbers.
         self.device.check(unsafe { (functions.memory_left)(&mut available, &mut total) })?;
-        Ok(MemoryStatus { total: total as u64, available: available as u64 })
+        let (total, available) = (total as u64, available as u64);
+        Ok(MemoryStatus { total, available: (available + self.reclaimer.waiting()).min(total) })
+    }
+
+    fn settle(&self) {
+        self.reclaimer.yard.try_free();
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
-        let failed = |error: Error| Error::Compile {
-            backend: self.info.backend,
-            kernel: kernel.name.clone(),
-            message: error.to_string(),
+        let failed = |error: Error| match error {
+            // The frontend can make room, and a lost device is no fault of the
+            // kernel.
+            Error::OutOfMemory { .. } | Error::DeviceLost { .. } => error,
+            error => {
+                Error::Compile { backend: self.info.backend, kernel: kernel.name.clone(), message: error.to_string() }
+            }
         };
         if kernel.workgroup.iter().zip(self.max_workgroup).any(|(size, most)| *size > most) {
             let (size, most) = (kernel.workgroup, self.max_workgroup);
@@ -464,17 +712,19 @@ impl Backend for StreamBackend {
         }
         let entry = CString::new(self.compiler.entry()).map_err(|e| Error::Kernel(e.to_string()))?;
         let functions = self.device.functions()?;
-        let load = |code: Vec<u8>| {
+        let load = |code: &[u8]| {
             let mut module = null_mut();
             // SAFETY: the code is complete and, if it is text, ends with a zero.
-            unsafe { self.device.driver.load_module(&mut module, &code) }.map(|()| module)
+            unsafe { self.device.driver.load_module(&mut module, code) }.map(|()| module)
         };
-        let module = match load(self.compiler.compile(kernel, false)?) {
-            Ok(module) => module,
+        let code = self.compiler.compile(kernel, false)?;
+        let module = match load(&code.bytes) {
             // Code that was kept may no longer suit the driver.
-            Err(_) => load(self.compiler.compile(kernel, true)?).map_err(failed)?,
-        };
-        let mut program = StreamProgram { device: self.device.clone(), module, function: null_mut() };
+            Err(Error::Driver { .. }) if code.kept => load(&self.compiler.compile(kernel, true)?.bytes),
+            loaded => loaded,
+        }
+        .map_err(failed)?;
+        let mut program = StreamProgram { device: self.device, module, function: null_mut() };
         // SAFETY: the module was just loaded.
         let code = unsafe { (functions.find_function)(&mut program.function, module, entry.as_ptr()) };
         self.device.check(code).map_err(failed)?;
@@ -486,8 +736,13 @@ impl Backend for StreamBackend {
         let mut stream = null_mut();
         // SAFETY: writes one pointer.
         self.device.check(unsafe { (functions.create_stream)(&mut stream, 0) })?;
-        let state = Mutex::new(StreamState { last: 0, done: 0, running: VecDeque::new() });
-        Ok(Arc::new(StreamQueue { device: self.device.clone(), stream, state, groups: Mutex::default() }))
+        Ok(Arc::new(StreamQueue {
+            device: self.device,
+            reclaimer: self.reclaimer.clone(),
+            stream,
+            turn: Mutex::default(),
+            state: Mutex::default(),
+        }))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -497,7 +752,7 @@ impl Backend for StreamBackend {
 
 /// A point in a stream.
 struct Event {
-    device: Arc<StreamDevice>,
+    device: StreamDevice,
     event: *mut c_void,
 }
 
@@ -507,12 +762,12 @@ unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    fn new(device: &Arc<StreamDevice>) -> Result<Self> {
+    fn new(device: StreamDevice) -> Result<Self> {
         const DISABLE_TIMING: c_uint = 2;
         let mut event = null_mut();
         // SAFETY: writes one pointer.
         device.check(unsafe { (device.functions()?.create_event)(&mut event, DISABLE_TIMING) })?;
-        Ok(Self { device: device.clone(), event })
+        Ok(Self { device, event })
     }
 
     fn is_done(&self) -> Result<bool> {
@@ -560,30 +815,7 @@ impl Drop for Event {
     }
 }
 
-/// Memory of the host that the driver copies to directly.
-struct HostMemory {
-    device: Arc<StreamDevice>,
-    pointer: *mut c_void,
-}
-
-impl HostMemory {
-    fn new(device: &Arc<StreamDevice>, size: usize) -> Result<Self> {
-        let mut pointer = null_mut();
-        // SAFETY: writes one pointer.
-        device.check(unsafe { (device.functions()?.allocate_host)(&mut pointer, size, 0) })?;
-        Ok(Self { device: device.clone(), pointer })
-    }
-}
-
-impl Drop for HostMemory {
-    fn drop(&mut self) {
-        if let Ok(functions) = self.device.functions() {
-            // SAFETY: the owner has waited for the copies to it.
-            unsafe { (functions.free_host)(self.pointer) };
-        }
-    }
-}
-
+#[derive(Default)]
 struct StreamState {
     last: u64,
     /// Everything up to this submission is done.
@@ -592,11 +824,17 @@ struct StreamState {
 }
 
 struct StreamQueue {
-    device: Arc<StreamDevice>,
+    device: StreamDevice,
+    reclaimer: Arc<Reclaimer>,
     stream: *mut c_void,
+    /// Held while commands are given to the driver, so that those of two
+    /// submissions do not mix. With an indirect dispatch among them that
+    /// lasts, and nobody who only asks for progress may wait for it.
+    ///
+    /// Has the place where the sizes of such dispatches are read, once there
+    /// is one.
+    turn: Mutex<Option<StreamAllocation>>,
     state: Mutex<StreamState>,
-    /// Where the sizes of indirect dispatches are read, once there is one.
-    groups: Mutex<Option<HostMemory>>,
 }
 
 // SAFETY: streams can be used from any thread.
@@ -621,7 +859,7 @@ impl StreamQueue {
     }
 
     fn mark(&self) -> Result<Event> {
-        let event = Event::new(&self.device)?;
+        let event = Event::new(self.device)?;
         // SAFETY: the event and the stream exist.
         self.device.check(unsafe { (self.device.functions()?.record_event)(event.event, self.stream) })?;
         Ok(event)
@@ -629,25 +867,30 @@ impl StreamQueue {
 
     /// The numbers of an indirect dispatch, once everything before is done:
     /// these drivers take them from the host only.
-    fn read_groups(&self, memory: &Arc<dyn Allocation>, offset: u64) -> Result<[u32; 3]> {
-        let mut groups = Lock::get(&self.groups);
-        let host = match &mut *groups {
+    fn read_groups(
+        &self,
+        room: &mut Option<StreamAllocation>,
+        memory: &Arc<dyn Allocation>,
+        offset: u64,
+    ) -> Result<[u32; 3]> {
+        let host = match room {
             Some(host) => host,
-            none => none.insert(HostMemory::new(&self.device, 12)?),
+            none => none.insert(StreamAllocation::new(&self.reclaimer, 12, MemoryLocation::HostRead)?),
         };
+        let host = host.mapped.ok_or_else(|| self.device.driver.failed("host memory is not mapped"))?;
         // SAFETY: the memory has room for the three numbers, and the frontend
         // checked that they exist. One thread submits at a time, and when this
         // returns the copy is done, or the driver has given up.
         unsafe {
-            self.device.copy(host.pointer as u64, memory.address() + offset, 12, self.stream)?;
+            self.device.copy(host.as_ptr() as u64, memory.address() + offset, 12, self.stream)?;
             self.mark()?.wait(None)?;
-            Ok(std::ptr::read(host.pointer.cast()))
+            Ok(std::ptr::read(host.as_ptr().cast()))
         }
     }
 
-    fn run(&self, command: &Command) -> Result<()> {
+    fn run(&self, command: &Command, room: &mut Option<StreamAllocation>) -> Result<()> {
         let functions = self.device.functions()?;
-        let failed = |message: &str| Error::Driver { backend: self.device.driver.kind, message: message.to_owned() };
+        let failed = |message: &str| self.device.driver.failed(message);
         match command {
             // A stream does one thing after the other.
             Command::Barrier => Ok(()),
@@ -657,7 +900,7 @@ impl StreamQueue {
                 };
                 let [x, y, z] = match groups {
                     GroupCount::Direct(groups) => *groups,
-                    GroupCount::Indirect(memory, offset) => self.read_groups(memory, *offset)?,
+                    GroupCount::Indirect(memory, offset) => self.read_groups(room, memory, *offset)?,
                 };
                 if [x, y, z].contains(&0) {
                     return Ok(());
@@ -717,11 +960,11 @@ impl QueueObject for StreamQueue {
                 _ => fence.wait()?,
             }
         }
-        // One submission at a time, so that their commands do not mix.
-        let mut state = Lock::get(&self.state);
-        let result = commands.iter().try_for_each(|command| self.run(command)).and_then(|()| self.mark());
+        let mut room = Lock::get(&self.turn);
+        let _open = self.reclaimer.yard.gate.read().unwrap_or_else(PoisonError::into_inner);
+        let result = commands.iter().try_for_each(|command| self.run(command, &mut room)).and_then(|()| self.mark());
         let event = match result {
-            Ok(event) => event,
+            Ok(event) => Arc::new(event),
             Err(error) => {
                 // What did start uses resources that are freed after this. If
                 // waiting fails, too, the driver has given up on the device.
@@ -732,9 +975,12 @@ impl QueueObject for StreamQueue {
                 return Err(error);
             }
         };
+        Lock::get(&self.reclaimer.yard.ends).insert(self.stream as usize, event.clone());
+        // Before the turn ends, so that the numbers have the order of the work.
+        let mut state = Lock::get(&self.state);
         state.last += 1;
         let submission = state.last;
-        state.running.push_back((submission, Arc::new(event)));
+        state.running.push_back((submission, event));
         Ok(submission)
     }
 

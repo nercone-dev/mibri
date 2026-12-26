@@ -14,12 +14,19 @@ pub enum Error {
     /// The backend's own compiler refused a kernel. This is a bug of Mibri or
     /// of the driver.
     Compile { backend: BackendKind, kernel: String, message: String },
-    /// The device has no room for so many bytes.
+    /// The device has no room for so many bytes. Zero if it does not say for how
+    /// many.
     OutOfMemory { bytes: u64 },
     /// A function was used in a way it does not support.
     Invalid(String),
     /// The driver reported a failure.
     Driver { backend: BackendKind, message: String },
+    /// The device stopped working, for example because a kernel took too long
+    /// or it was removed. Nothing works with this [`Device`] any more; what is
+    /// needed has to be made anew with another one.
+    ///
+    /// [`Device`]: crate::Device
+    DeviceLost { backend: BackendKind, message: String },
     /// Waiting took longer than allowed.
     Timeout,
 }
@@ -30,9 +37,11 @@ impl fmt::Display for Error {
             Self::Unavailable(message) => write!(f, "unavailable: {message}"),
             Self::Kernel(message) => write!(f, "invalid kernel: {message}"),
             Self::Compile { backend, kernel, message } => write!(f, "{backend} cannot compile {kernel}: {message}"),
+            Self::OutOfMemory { bytes: 0 } => f.write_str("out of device memory"),
             Self::OutOfMemory { bytes } => write!(f, "out of device memory while allocating {bytes} bytes"),
             Self::Invalid(message) => write!(f, "invalid use: {message}"),
             Self::Driver { backend, message } => write!(f, "{backend} failed: {message}"),
+            Self::DeviceLost { backend, message } => write!(f, "the {backend} device was lost: {message}"),
             Self::Timeout => f.write_str("timed out"),
         }
     }

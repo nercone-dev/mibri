@@ -262,7 +262,10 @@ impl Translator {
             }
             let ident = &name.ident;
             self.declare(ident.to_string(), Name::Array);
-            return Ok(quote!(#conditions let #ident = ::mibri::kernel::Flow::array(#value, (#length) as u32);));
+            return Ok(quote!(#conditions let #ident = ::mibri::kernel::Flow::array(
+                #value,
+                ::core::convert::TryInto::<u32>::try_into(#length).expect("an array of less than 2^32 elements"),
+            );));
         }
         let mut value = self.staged(&init.expr)?;
         if let Some(ty) = annotation {

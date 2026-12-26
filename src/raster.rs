@@ -1,17 +1,18 @@
 use crate::backend::{Allocation, Resource};
+use crate::buffer::Buffer;
 use crate::commands::{Commands, Dispatch};
 use crate::device::{BackendKind, Device};
 use crate::error::{Error, Result};
 use crate::ir::{Access, Builder, CompareOp, Interface, LocalID, Op, Scalar, Stage, Statement};
 use crate::kernel::{
     Expr, Float2, Float3, Float4, Flow, FragmentContext, Global, Group, KernelType, Language, Local, Shader, Subgroup,
-    UInt4, Variable, Vector, VertexContext, View, float2, float3, float4, uint2,
+    UInt2, UInt4, Variable, Vector, VertexContext, View, float2, float3, float4, uint2,
 };
 use crate::program::Invocation;
 use crate::render::{Blend, ColorAttachment, Cull, DepthCompare, Load, PipelineState, Recorded, Topology, Vertices};
 use crate::texels::Texels;
 use crate::texture::{TextureDescriptor, TextureFormat, TextureMemory, TextureStorage};
-use mibri_macros::function;
+use mibri_macros::{function, kernel};
 use std::sync::Arc;
 
 type Value<T> = <T as KernelType>::Value;
@@ -96,6 +97,8 @@ impl Rasterizer {
     /// x, for y and without any, each with a corner's z after them, and the
     /// corners' w.
     const ROWS: u32 = 4;
+    /// Numbers that `measure` gives.
+    const EXTENT: u32 = 5;
 
     pub fn record(
         device: &Device,
@@ -243,9 +246,15 @@ impl Rasterizer {
         let words = largest.div_ceil(32) + largest.div_ceil(1024);
         scratch.prepare(
             device,
-            [largest * Self::ROWS as u64 * 16, largest * 4, largest * 12 * varyings.max(1) as u64, masks * words * 4],
+            [
+                largest * Self::ROWS as u64 * 16,
+                largest * 4,
+                largest * 12 * varyings.max(1) as u64,
+                masks * words * 4,
+                Self::EXTENT as u64 * 4,
+            ],
         )?;
-        let Scratch(Some([shapes, lies, passed, marks])) = &*scratch else {
+        let Scratch(Some([shapes, lies, passed, marks, extent])) = &*scratch else {
             return Err(Error::Invalid("no scratch memory".to_owned()));
         };
         if all.div_ceil(most as u64) > Commands::MOST_PARTS {
@@ -283,6 +292,13 @@ impl Rasterizer {
             setup.body(move || part.setup());
             commands.dispatch(setup, now)?;
 
+            let extent = Self::narrows(device.info().backend)
+                .then(|| Buffer::<u32>::from_memory(device, extent.clone(), Self::EXTENT as usize));
+            if let Some(extent) = &extent {
+                let marks = Buffer::from_memory(device, marks.clone(), bits as usize);
+                commands.dispatch(Self::measure(batch, &marks, extent), 1)?;
+            }
+
             let mut fill = Invocation::new(Stage::Compute, "fill", concat!(module_path!(), "::fill"));
             fill.constant(&(&program.state, varyings));
             fill.data(&batch);
@@ -290,16 +306,69 @@ impl Rasterizer {
             fill.memory::<u32>(lies, now, Access::Read);
             fill.memory::<u32>(passed, now * 3 * varyings.max(1), Access::Read);
             fill.memory::<u32>(marks, bits, Access::Read);
+            if let Some(extent) = &extent {
+                fill.buffer(extent, Access::Read);
+            }
             for target in targets {
                 Self::bind_target(&mut fill, target);
             }
             fill.include(&program.fragment);
             let part = program.clone();
             fill.body(move || part.fill());
-            commands.dispatch(fill, Dispatch::Groups([count[0], count[1], 1]))?;
+            let tiles = match extent {
+                Some(extent) => Dispatch::Indirect(extent),
+                None => Dispatch::Groups([count[0], count[1], 1]),
+            };
+            commands.dispatch(fill, tiles)?;
             done += now as u64;
         }
         Ok(())
+    }
+
+    /// Whether only the tiles between the outermost marks are filled. Their
+    /// number is known when setup is done, which costs a processor nothing. The
+    /// streams of CUDA and HIP would have to wait for it.
+    fn narrows(backend: BackendKind) -> bool {
+        backend == BackendKind::CPU
+    }
+
+    /// Finds the first and last marked column and row of tiles. `extent` gets
+    /// the workgroups that fill what lies between, and the tile they start at.
+    #[kernel(workgroup = 1)]
+    fn measure(batch: Batch, masks: &[u32], extent: &mut [u32]) {
+        let columns = Rasterizer::marked(masks, batch, 0, batch.tiles.z);
+        let rows = Rasterizer::marked(masks, batch, batch.tiles.z, batch.tiles.w);
+        extent[0] = columns.y;
+        extent[1] = rows.y;
+        extent[2] = 1;
+        extent[3] = columns.x;
+        extent[4] = rows.x;
+    }
+
+    /// The first marked one of `count` lines, and how many there are up to the
+    /// last.
+    #[function]
+    fn marked(masks: &[u32], batch: Batch, start: u32, count: u32) -> UInt2 {
+        let mut first = 0u32;
+        while first < count && !Rasterizer::is_marked(masks, batch, start + first) {
+            first += 1;
+        }
+        let mut end = count;
+        while end > first && !Rasterizer::is_marked(masks, batch, start + end - 1) {
+            end -= 1;
+        }
+        uint2(first, end - first)
+    }
+
+    /// Whether a column or row of tiles has any triangle.
+    #[function]
+    fn is_marked(masks: &[u32], batch: Batch, line: u32) -> bool {
+        let base = line * (batch.words + batch.summaries);
+        let mut bits = 0u32;
+        for i in 0..batch.summaries {
+            bits |= masks[base + i];
+        }
+        bits != 0
     }
 
     /// Where samples are in a pixel, as everywhere with 1 or 4 of them.
@@ -431,12 +500,12 @@ impl Rasterizer {
 }
 
 /// Memory between the two kernels, shared by the draws of a pass: shapes,
-/// how triangles lie, what vertex shaders pass on, and masks.
+/// how triangles lie, what vertex shaders pass on, masks, and the tiles to fill.
 #[derive(Default)]
-struct Scratch(Option<[Arc<dyn Allocation>; 4]>);
+struct Scratch(Option<[Arc<dyn Allocation>; 5]>);
 
 impl Scratch {
-    fn prepare(&mut self, device: &Device, sizes: [u64; 4]) -> Result<()> {
+    fn prepare(&mut self, device: &Device, sizes: [u64; 5]) -> Result<()> {
         // Only what is too small is replaced: work holds the old one until it
         // is done.
         let old = self.0.take().map(|memory| memory.map(Some)).unwrap_or_default();
@@ -445,7 +514,7 @@ impl Scratch {
             _ => device.scratch(size),
         });
         let mut next = || memory.next().unwrap_or(Err(Error::OutOfMemory { bytes: 0 }));
-        self.0 = Some([next()?, next()?, next()?, next()?]);
+        self.0 = Some([next()?, next()?, next()?, next()?, next()?]);
         Ok(())
     }
 }
@@ -554,6 +623,8 @@ impl Program {
         let lies = View::<u32>::parameter(Access::Read);
         let passed = View::<u32>::parameter(Access::Read);
         let masks = View::<u32>::parameter(Access::Read);
+        let extent = Builder::with(|b| Rasterizer::narrows(b.target().backend));
+        let extent = extent.then(|| View::<u32>::parameter(Access::Read));
         let formats: Vec<TextureFormat> = self.state.colors.iter().copied().chain(self.state.depth).collect();
         let targets: Vec<_> = formats.iter().map(|_| Shader::argument::<Target>()).collect();
         let samples = Rasterizer::samples(self.state.samples);
@@ -565,6 +636,10 @@ impl Program {
         let x = bit(0, 0) | bit(2, 1) | bit(4, 2);
         let y = bit(1, 0) | bit(3, 1) | bit(5, 2);
         let tile = Group::id();
+        let tile = match extent {
+            Some(extent) => uint2(tile.x() + extent.at(3).get(), tile.y() + extent.at(4).get()),
+            None => uint2(tile.x(), tile.y()),
+        };
         let x = (batch.tiles.x() + tile.x()) * Rasterizer::TILE + x;
         let y = (batch.tiles.y() + tile.y()) * Rasterizer::TILE + y;
         let less = |a: Expr<u32>, b: Expr<u32>| a.compare(CompareOp::Lt, b);
@@ -740,7 +815,7 @@ impl Program {
     /// sample can have more than what comes out here, and nothing is lost.
     fn may_touch(
         batch: Value<Batch>,
-        tile: Value<crate::kernel::UInt3>,
+        tile: Value<UInt2>,
         edges: [Value<Float4>; 3],
         lie: Expr<u32>,
         samples: &[Sample],
@@ -787,7 +862,7 @@ impl Program {
     fn shade_pixel(
         &self,
         batch: Value<Batch>,
-        pixel: Value<crate::kernel::UInt2>,
+        pixel: Value<UInt2>,
         inside: Expr<bool>,
         shape: [Value<Float4>; 4],
         lie: Expr<u32>,
@@ -815,7 +890,11 @@ impl Program {
         let (z, w) = (shape[0].w(), shape[3]);
         let z = [z, shape[1].w(), shape[2].w()];
         let w = [w.x(), w.y(), w.z()];
-        let depth_at = |weights| sum(weights, z) / sum(weights, w);
+        // Measured from one corner, so that a triangle of one depth has just
+        // this depth everywhere: other triangles are compared with it.
+        let base = w[0].compare(CompareOp::Gt, zero).select::<f32>(z[0] / w[0], zero);
+        let rest = [0, 1, 2].map(|i: usize| w[i].mul_add(-base, z[i]));
+        let depth_at = |weights| base + sum(weights, rest) / sum(weights, w);
 
         let fragment = &self.fragment;
         let (block, interface) = Self::inline(|| FragmentContext::with(|| fragment.describe()));
@@ -868,8 +947,10 @@ impl Program {
                 for (n, (id, varying)) in (0u32..).zip(&interface.varyings) {
                     let value = |corner: u32| passed.at(first + corner * self.varyings + n).get();
                     if varying.scalar.is_float() {
-                        let values = [0, 1, 2].map(|corner| value(corner).bitcast::<f32>());
-                        Self::store(*id, (sum(weights, values) / whole).id());
+                        // What is the same at all corners stays the same.
+                        let [a, b, c] = [0, 1, 2].map(|corner| value(corner).bitcast::<f32>());
+                        let change = weights[1] * (b - a) + weights[2] * (c - a);
+                        Self::store(*id, (a + change / whole).id());
                     } else {
                         let value = value(0).id();
                         Self::store(*id, Builder::with(|b| b.bitcast(value, varying.scalar)));
@@ -899,7 +980,10 @@ impl Program {
                 });
                 for (sample, (hit, depth)) in covered.into_iter().enumerate() {
                     let mut passes = hit & !gone.get();
-                    if let Some(given) = given {
+                    if let (Some(given), Some(id)) = (given, interface.depth) {
+                        // What is no number is no depth.
+                        let depth = Expr::<f32>::new(Self::load(id, Scalar::F32));
+                        passes = passes & (depth.compare(CompareOp::Ge, zero) | depth.compare(CompareOp::Lt, zero));
                         passes = passes & test_depth(given, sample);
                     }
                     for ((color, held), format) in colors.iter().zip(held).zip(&self.state.colors) {

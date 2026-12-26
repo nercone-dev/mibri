@@ -27,7 +27,7 @@ pub use handle::{
 pub use index::{Global, Group, Local, Subgroup};
 pub use math::Math;
 pub(crate) use memory::PlaceRoot;
-pub use memory::{AtomicNumber, IntoIndex, Place, PlaceBase, Pointer, PointerValue, Variable, View};
+pub use memory::{AtomicNumber, BaseOf, IntoIndex, Place, PlaceBase, Pointer, PointerValue, Variable, View};
 pub use shader::{Colors, FragmentInput, Shader, Vertex, VertexOutput};
 pub(crate) use shader::{FragmentContext, VertexContext};
 pub use tile::Tile;

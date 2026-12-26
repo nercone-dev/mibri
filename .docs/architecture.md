@@ -117,8 +117,25 @@ validated.
 The arguments of every invocation are compared with the parameters its body took (kind, size and
 alignment of elements, access), also when the program was compiled before.
 
-`Buffer::write` and `read` copy directly only while no queue of the device has work, and nothing
-is submitted meanwhile (`Activity`). Otherwise the device copies, in order with its work.
+`Buffer::write` and `read` copy directly only while no queue of the device has work (`Activity`).
+Otherwise the device copies, in order with its work. What is submitted while the host copies waits
+for it only if it uses the same memory: once a lock kept all queues from submitting, so that loading
+2 GiB stopped the picture for a tenth of a second. The host never waits for those who submit, which
+can take long where a queue is full or an indirect dispatch has to be read.
+
+### Failures stay where they belong
+
+Whoever read any buffer first used to get the error of failed work, and the one that needed the
+result read old numbers without an error. Now `Losses` notes which bytes, or levels of textures, failed
+work should have written. Whoever reads them gets the error, once: a program that goes on after that
+knows, and an error that never ends would help nobody. What is written anew is taken out, piece by
+piece, as large writes come in pieces. Copies of what is lost are lost, too, because textures and
+staging are read through copies. What a kernel computes from it is not: scratch memory is used again
+and again, and would pass the loss on for ever.
+
+Work is taken into account when somebody notices that it is over, but in the order it was done:
+before anything is submitted, everything that is over is looked at, and before the end of some work
+the work of other queues that it waited for (`Queue::release_until`).
 
 ### Drivers are loaded at run time
 
@@ -156,6 +173,12 @@ When an allocation
 fails, `Device::with_room` lets go of the pools and of what finished work held, and tries once
 more. It does not wait for running work: a program may prefer the error to a pause of any length.
 
+### Kernels are not kept without a limit
+
+A `#[constant]` with ever new values made ever more programs. `Known` keeps a number of them and lets
+the one go that was not asked for the longest. Finding it takes a look at all of them, which is
+nothing beside compiling. Commands hold their programs themselves.
+
 ### Memory is asked for, not guessed
 
 `Device::memory` gives what the driver says, also about other programs. Counting only
@@ -172,6 +195,15 @@ takes a third of the time. The device copies one piece while the host copies ano
 A copy still has to look like one step. A `Turn` keeps everyone else from submitting to the
 device's own queue, and the host from copying directly, until all pieces are submitted. A write
 never waits for the device: if no piece is free yet, it makes another.
+
+### Parts of textures
+
+At first only whole levels could be copied. A program that adds letters to an atlas had to send
+4 MiB for each. `TextureRegion` is what `Command::CopyToTexture` and `CopyFromTexture` take now; a
+level is just the largest region. Where textures are memory (`TextureModel::Memory`), a kernel copies
+the rows (`Commands::rows`), because a copy for each row would be a call of the driver each. Rows that
+lie together are still one plain copy. Vulkan has queues that only copy whole levels
+(`minImageTransferGranularity`), where a part is refused.
 
 ### Blocks
 

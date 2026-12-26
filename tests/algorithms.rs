@@ -281,3 +281,28 @@ fn products_keep_their_sums_in_32_bits() {
         assert_eq!(c.read().unwrap()[0].to_f32(), 0.0);
     });
 }
+
+/// Sums of halves are not held in halves: they would stop at 2048, and end at
+/// 65504.
+#[test]
+fn long_products_of_halves_are_precise() {
+    use mibri::half::f16;
+    Devices::each(|device| {
+        let precise = |shape: &&mibri::ir::TileShape| shape.a == mibri::ir::Scalar::F16;
+        let tiles = &device.backend().target().tiles;
+        if tiles.iter().any(|t| precise(&t)) && !tiles.iter().any(|t| precise(&t) && t.accumulator.size() == 4) {
+            // This device's own units are all it has, as the documentation says.
+            return;
+        }
+        for (inner, value, expected) in [(5000u32, 1.0f32, 5000.0f32), (4, 300.0, 360_000.0)] {
+            let (rows, columns) = (64u32, 64u32);
+            let a = device.buffer_from(&vec![f16::from_f32(value); (rows * inner) as usize]).unwrap();
+            let b = device.buffer_from(&vec![f16::from_f32(value); (inner * columns) as usize]).unwrap();
+            let c = device.buffer::<f32>((rows * columns) as usize).unwrap();
+            let mut commands = device.commands();
+            MatMul::new(rows, inner, columns).record(&mut commands, &a, &b, &c).unwrap();
+            commands.submit().unwrap();
+            assert!(c.read().unwrap().iter().all(|sum| *sum == expected), "{inner} {value}");
+        }
+    });
+}

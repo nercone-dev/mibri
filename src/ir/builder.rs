@@ -42,8 +42,22 @@ pub struct Target {
     /// column to column) must be multiples of.
     pub tile_alignment: u32,
     /// Most workgroups along each axis that the device starts at once. Larger
-    /// dispatches are split.
+    /// dispatches are split. All of them if it is `u32::MAX`, and then
+    /// `max_invocations` has to be `None`.
     pub max_groups: [u32; 3],
+    /// Most invocations along an axis that the device starts at once, if it
+    /// matters how large the workgroups are.
+    pub max_invocations: Option<u32>,
+}
+
+impl Target {
+    /// Most workgroups of a size that the device starts at once.
+    pub fn groups_at_once(&self, workgroup: [u32; 3]) -> [u32; 3] {
+        std::array::from_fn(|axis| {
+            let most = self.max_invocations.map_or(u32::MAX, |most| most / workgroup[axis].max(1));
+            self.max_groups[axis].min(most).max(1)
+        })
+    }
 }
 
 /// A matrix product `accumulator (rows x columns) += a (rows x inner) * b
@@ -509,6 +523,19 @@ impl Builder {
             && let Some(result) = x.compare(op, y)
         {
             return self.constant(Constant::bool(result));
+        }
+        // No target can tell which of two `bool`s is less.
+        let ordered = match op {
+            _ if self.scalar(a) != Scalar::Bool => None,
+            CompareOp::Lt => Some((a, BinaryOp::And, b)),
+            CompareOp::Le => Some((a, BinaryOp::Or, b)),
+            CompareOp::Gt => Some((b, BinaryOp::And, a)),
+            CompareOp::Ge => Some((b, BinaryOp::Or, a)),
+            CompareOp::Eq | CompareOp::Ne => None,
+        };
+        if let Some((less, both, more)) = ordered {
+            let is_false = self.unary(UnaryOp::Not, less);
+            return self.binary(both, is_false, more);
         }
         self.emit(Scalar::Bool, Op::Compare(op, a, b))
     }

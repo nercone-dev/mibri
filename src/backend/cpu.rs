@@ -14,6 +14,7 @@ use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 use std::alloc::Layout;
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
@@ -174,6 +175,7 @@ impl CPUBackend {
             tiles: Vec::new(),
             tile_alignment: 1,
             max_groups: [u32::MAX; 3],
+            max_invocations: None,
         };
         Ok(Self { info: Self::describe(lanes), target, pool: Arc::new(pool) })
     }
@@ -217,7 +219,8 @@ impl Backend for CPUBackend {
 
 #[derive(Default)]
 struct Progress {
-    done: Mutex<(u64, Vec<(u64, Error)>)>,
+    /// The last submission that is done, and those that failed.
+    done: Mutex<(u64, HashMap<u64, Error>)>,
     changed: Condvar,
 }
 
@@ -250,11 +253,12 @@ impl CPUQueue {
                     // ended this thread.
                     let result = std::panic::catch_unwind(AssertUnwindSafe(run))
                         .unwrap_or_else(|_| Err(Worker::failed("a panic ended the work")));
-                    drop(job.commands);
+                    // Before anyone is told: their queues may only wait for this.
+                    drop((job.commands, job.waits));
                     let mut done = Lock::get(&shared.done);
                     done.0 = job.submission;
                     if let Err(error) = result {
-                        done.1.push((job.submission, error));
+                        done.1.insert(job.submission, error);
                     }
                     drop(done);
                     shared.changed.notify_all();
@@ -264,11 +268,8 @@ impl CPUQueue {
         Ok(Self { sender: Mutex::new((0, Some(sender))), progress, worker: Some(worker) })
     }
 
-    fn outcome(errors: &[(u64, Error)], submission: u64) -> Result<()> {
-        match errors.iter().find(|(number, _)| *number == submission) {
-            Some((_, error)) => Err(error.clone()),
-            None => Ok(()),
-        }
+    fn outcome(errors: &HashMap<u64, Error>, submission: u64) -> Result<()> {
+        errors.get(&submission).map_or(Ok(()), |error| Err(error.clone()))
     }
 }
 
@@ -361,6 +362,8 @@ struct Worker;
 impl Worker {
     /// Bytes from which on copies are shared between threads.
     const PARALLEL: usize = 4 << 20;
+    /// Bytes for workgroups that a thread keeps for the next dispatch, at most.
+    const KEPT: usize = 1 << 20;
 
     fn run(pool: &ThreadPool, command: &Command) -> Result<()> {
         match command {
@@ -457,7 +460,8 @@ impl Worker {
             let start = memory.pointer.as_ptr();
             // SAFETY: the memory has room for both parts.
             f(start, unsafe { start.add(shared) });
-            *scratch = Some(memory);
+            // One kernel that needs much must not take it from all others.
+            *scratch = (memory.size <= Self::KEPT).then_some(memory);
             Ok(())
         })
     }

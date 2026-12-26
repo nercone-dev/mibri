@@ -50,6 +50,11 @@ ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through N
 
 ## What was learned
 
+- Validation layers that are not installed say nothing, and neither does Mibri. Look for them first
+  (`vulkaninfo --summary`), or point `VK_LAYER_PATH` at some.
+- The first run after a change of the MSL writer takes a hundred times as long: Metal keeps
+  compiled shaders on disk.
+
 - A test that computes its expected value with the library's own code finds nothing.
   References are written on the host, as simply as possible.
 - Long chains of selections, each made of the one before, can keep Metal's compiler busy for ever.
