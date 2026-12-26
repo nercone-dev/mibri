@@ -51,6 +51,7 @@ pub struct Instance {
     /// The version that was asked for: no device is used as a newer one.
     version: u32,
     /// The extensions that are there, of those that windows need.
+    #[cfg(feature = "surface")]
     extensions: Vec<&'static CStr>,
 }
 
@@ -84,7 +85,13 @@ impl Instance {
                 .enabled_layer_names(&layers)
                 .enabled_extension_names(&names);
             let instance = entry.create_instance(&info, None).map_err(Context::error)?;
-            Ok(Arc::new(Self { entry, instance, version, extensions }))
+            Ok(Arc::new(Self {
+                entry,
+                instance,
+                version,
+                #[cfg(feature = "surface")]
+                extensions,
+            }))
         }
     }
 
