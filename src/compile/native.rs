@@ -22,6 +22,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use emit::Emitter;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tile::NativeTile;
 
 /// What a run of the code gets: a subgroup of a workgroup.
@@ -61,6 +62,8 @@ pub struct NativeProgram {
     context_size: usize,
     shared_size: usize,
     subgroups: u32,
+    /// Bits of the nanoseconds that a workgroup took last.
+    time: AtomicU64,
 }
 
 // SAFETY: finished code is only read.
@@ -147,6 +150,7 @@ impl NativeProgram {
             context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
             shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
             subgroups: kernel.workgroup.iter().product::<u32>().div_ceil(lanes),
+            time: AtomicU64::new(0),
         })
     }
 
@@ -161,6 +165,16 @@ impl NativeProgram {
     /// Subgroups in a workgroup.
     pub fn subgroups(&self) -> u32 {
         self.subgroups
+    }
+
+    /// How many nanoseconds a workgroup took when the program ran last, or 0.
+    pub fn time_of_group(&self) -> f64 {
+        f64::from_bits(self.time.load(Ordering::Relaxed))
+    }
+
+    /// Notes the nanoseconds that a workgroup took.
+    pub fn took(&self, time: f64) {
+        self.time.store(time.to_bits(), Ordering::Relaxed);
     }
 
     /// Runs one workgroup. `false` if its subgroups came to different

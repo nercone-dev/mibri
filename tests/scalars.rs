@@ -206,6 +206,50 @@ fn products_of_words() {
     });
 }
 
+/// Numbers that a processor may know something about.
+#[kernel]
+fn masked(values: &[u32], floats: &mut [f32], dots: &mut [i32]) {
+    let i = Global::id().x;
+    let (a, b) = (values[i], values[values.len() - 1 - i]);
+    let numbers = [a & 0x7fff_ffff, a >> 1, a >> 0, a & 0x8000_00ff, (a & 0xff) | (b & 0xff00), (a & 0xff) | b];
+    #[unroll]
+    for (k, number) in (0u32..).zip(numbers) {
+        floats[i * 6 + k] = number as f32;
+    }
+    dots[i * 4] = (a & 0x7f7f_7f7f).dot4_signed(b);
+    dots[i * 4 + 1] = a.dot4_signed(b & 0x0f0f_0f0f);
+    dots[i * 4 + 2] = (a & 0x7f7f_7f80).dot4_signed(b);
+    dots[i * 4 + 3] = ((a & 0x0f0f_0f0f) | (b & 0x7070_7070)).dot4_signed(a);
+}
+
+#[test]
+fn masked_numbers_are_like_all_others() {
+    let mut values = vec![0, 1, 0x7f7f_7f7f, 0x8080_8080, u32::MAX, 0x7fff_ffff, 0x8000_0000, 0x7f80_7f80, 0x0180_ff7f];
+    values.extend((0..23u32).map(|i| i.wrapping_mul(0x9e37_79b9)));
+    let dot4 = |a: u32, b: u32| -> i32 {
+        a.to_le_bytes().into_iter().zip(b.to_le_bytes()).map(|(a, b)| a as i8 as i32 * b as i8 as i32).sum()
+    };
+    Devices::each(|device| {
+        let length = values.len();
+        let from = device.buffer_from(&values).unwrap();
+        let (floats, dots) = (device.buffer::<f32>(length * 6).unwrap(), device.buffer::<i32>(length * 4).unwrap());
+        device.run(masked(&from, &floats, &dots), length as u32).unwrap();
+        let (floats, dots) = (floats.read().unwrap(), dots.read().unwrap());
+        for (i, a) in values.iter().enumerate() {
+            let b = values[length - 1 - i];
+            let numbers = [a & 0x7fff_ffff, a >> 1, *a, a & 0x8000_00ff, (a & 0xff) | (b & 0xff00), (a & 0xff) | b];
+            assert_eq!(floats[i * 6..][..6], numbers.map(|number| number as f32), "{a:#x} and {b:#x}");
+            let products = [
+                dot4(a & 0x7f7f_7f7f, b),
+                dot4(*a, b & 0x0f0f_0f0f),
+                dot4(a & 0x7f7f_7f80, b),
+                dot4((a & 0x0f0f_0f0f) | (b & 0x7070_7070), *a),
+            ];
+            assert_eq!(dots[i * 4..][..4], products, "{a:#x} and {b:#x}");
+        }
+    });
+}
+
 #[kernel]
 fn conversions<From: Number, To: Number>(from: &[From], to: &mut [To]) {
     let i = Global::id().x;

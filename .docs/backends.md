@@ -43,12 +43,33 @@ strides that would fall on the same places of a cache. Products became four time
 code took 14 times as long in builds with several codegen units, where the pieces of the iterators
 were not inlined.
 
+Accelerate has the tile 32 x 64 x 64 on Apple's systems, because it is the only way to the matrix
+units there. It is listed first; the smaller one stays for `f16` and for few rows.
+
 Workgroups are taken by threads in parts (`Work`), which get smaller towards the end. Each thread
-keeps its shared memory and contexts. The queue's own thread starts alone and measures: only if what
-is left would take it much longer, it calls rayon's threads. Waking all of them for each dispatch
-took 190 microseconds of processor time for 16 small workgroups, instead of 8. How long a kernel
-takes cannot be told from its code, as it depends on loops and data; the measurement is repeated
-until all threads are there, because later workgroups may have more to do than the first.
+keeps its shared memory and contexts. Who leads a dispatch starts alone, and asks others for help
+(`Team`) if a workgroup took long enough the last time (`NativeProgram::took`), or as soon as the first ones do.
+Waking all threads for each dispatch took 190 microseconds of processor time for 16
+small workgroups, instead of 8. How long a kernel takes cannot be told from its code, as it
+depends on loops and data; the measurement is repeated until all threads are there, because later
+workgroups may have more to do than the first.
+
+`Team` replaced rayon. The dispatches of a program follow each other closely, and rayon's threads went to sleep
+in between. A thread of the team looks for work for 100 microseconds first (`Shared::AWAKE`). A leader
+spins as long for the last helpers, then it sleeps, too.
+
+Submissions run on a thread of the queue or on one that waits for them, whoever is first (`Jobs`).
+A program that reads its result after each small piece of work had to wait for two threads to
+wake up: 169 microseconds for a product that now takes 70. Since the waiting thread may be any,
+`FloatMode` gives it the usual float mode meanwhile, and `with_scratch` works without what the thread
+keeps, which may be gone already if the thread ends.
+
+There is one thread for each core (`DeviceOptions::usual_threads`). The second threads of 16 cores
+took 15% from kernels that read much memory, and gave nothing to matrix products.
+
+Unsigned numbers below 2^31 become floats as signed ones (`is_below_sign`): x86 has an instruction
+for these alone, and takes eight for the others. Products of bytes use `pmaddubsw` if one factor
+is known to be small (`has_small_bytes`), because its sums of two products cannot saturate then.
 
 Memory comes from the allocator with the alignment that every allocator gives by itself, and Mibri
 aligns inside of it. Asked for more, Rust's allocator writes the zeros itself, which takes all pages
@@ -117,7 +138,9 @@ its vector (`lane_addresses`).
 - Validation: `DeviceOptions::validation`. The tests turn it on.
 - `MemoryLocation::HostWrite` is memory of the host. gpu-allocator's `CpuToGpu` takes memory of the
   card that the host can write to, if there is any, which fills the card with what was meant to stay
-  outside. Only arguments go there.
+  outside. It is `MemoryLocation::DeviceWrite`, for those who want just that, and for arguments. A
+  program that streams weights to an RX 9060 XT while kernels run was 1.7 times as fast with it:
+  copies out of the host's memory held up everything else.
 - Waiting uses `vkWaitSemaphores`, at once. Asking for the semaphore's value again and
   again first was measured: it takes a wait on an RX 9060 XT from 31 to 26 microseconds
   and a processor meanwhile. A `VkEvent` that the host looks at takes 20, but the

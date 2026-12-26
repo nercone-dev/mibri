@@ -1,6 +1,7 @@
 use super::context::Context;
 use super::{TextureRemains, VulkanAllocation, VulkanProgram, VulkanTexture};
 use crate::backend::{Allocation, Command, GroupCount, QueueObject, Resource};
+use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
 use crate::device::Lock;
 use crate::error::{Error, Result};
@@ -610,7 +611,7 @@ impl Encoder<'_> {
             (recorder.page, recorder.used) = (recorder.page + 1, 0);
         }
         if recorder.page == recorder.pages.len() {
-            let page = VulkanAllocation::near(&recorder.context, size.max(PAGE))?;
+            let page = VulkanAllocation::new(&recorder.context, size.max(PAGE), MemoryLocation::DeviceWrite)?;
             recorder.pages.push(page);
         }
         let page = &recorder.pages[recorder.page];

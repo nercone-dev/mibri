@@ -102,7 +102,7 @@ pub struct DeviceInfo {
 /// How a device is opened.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceOptions {
-    /// Threads the CPU backend uses; all processors if `None`.
+    /// Threads the CPU backend uses; [`DeviceOptions::usual_threads`] if `None`.
     pub threads: Option<usize>,
     /// Lanes in a subgroup on the CPU backend, a power of two from 4 to 16.
     pub cpu_subgroup_size: u32,
@@ -140,6 +140,44 @@ pub struct DeviceOptions {
     /// in the directory, so only people you trust should be able to write to
     /// it.
     pub program_cache: Option<FileCache>,
+}
+
+impl DeviceOptions {
+    /// The threads that the CPU backend uses if nobody says: one for each core,
+    /// or, where Mibri cannot tell what a core is (Windows, FreeBSD), as many as
+    /// the machine runs at once. The two threads of a core share its vector units,
+    /// so that a second one mostly takes from the first.
+    pub fn usual_threads() -> usize {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        threads.min(Self::cores().unwrap_or(usize::MAX)).max(1)
+    }
+
+    /// The cores that the program may run on.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn cores() -> Option<usize> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let allowed = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+        let mut cores = std::collections::HashSet::new();
+        for range in allowed.trim().split(',') {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            for cpu in first.parse::<u32>().ok()?..=last.parse::<u32>().ok()? {
+                // (Those that are not in use have no such file.)
+                let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+                cores.extend(std::fs::read_to_string(path));
+            }
+        }
+        (!cores.is_empty()).then_some(cores.len())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn cores() -> Option<usize> {
+        crate::memory::System::number(c"hw.physicalcpu").map(|cores| cores as usize)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    fn cores() -> Option<usize> {
+        None
+    }
 }
 
 impl Default for DeviceOptions {
@@ -487,7 +525,7 @@ impl Device {
             queue,
             programs: Known::new(options.kept_programs),
             pipelines: Known::new(options.kept_programs),
-            staging: Pool::new(MemoryLocation::HostWrite, 1 << 14, Buffer::<u8>::PIECE * 4),
+            staging: Pool::new(MemoryLocation::DeviceWrite, 1 << 14, Buffer::<u8>::PIECE * 4),
             results: Pool::new(MemoryLocation::HostRead, 1 << 16, Buffer::<u8>::PIECE * 2),
             scratch: Pool::new(MemoryLocation::Device, 1 << 12, options.kept_memory),
             varyings: Known::new(options.kept_programs),

@@ -654,8 +654,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 unreachable!("textures are memory for this backend, and shaders are parts of kernels")
             }
             Statement::TileZero(tile) => {
+                let kind = &self.kernel.tiles[tile.0 as usize];
+                let elements = self.b.ins().iconst(types::I64, (kind.rows() * kind.columns()) as i64);
                 let tile = self.tile(*tile);
-                self.call_host(NativeTile::clear(), &[tile]);
+                self.call_host(NativeTile::clear(), &[tile, elements]);
             }
             Statement::TileLoad { tile, place, stride, transposed } => {
                 self.move_tile(*tile, place, *stride, *transposed, true);
@@ -665,7 +667,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             Statement::TileMultiply { accumulator, a, b } => {
                 let tiles = [accumulator, a, b].map(|tile| self.tile(*tile));
-                self.call_host(NativeTile::multiply(), &tiles);
+                let shape = &self.kernel.tiles[accumulator.0 as usize].shape;
+                self.call_host(NativeTile::multiply(shape), &tiles);
             }
         }
         Next::Statement
@@ -2028,6 +2031,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 if from == Scalar::F16 && !self.is_rounded(*a) {
                     operand = operand.iter().map(|value| self.round_half(width, *value)).collect();
                 }
+                // Numbers with a sign become floats at once on every processor,
+                // those without in eight steps on x86.
+                let from = if from == Scalar::U32 && self.is_below_sign(*a, 4) { Scalar::I32 } else { from };
                 self.cast(width, from, scalar, &operand)
             }
             Op::Bitcast(a) => {
@@ -2036,8 +2042,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 a.iter().map(|a| self.reinterpret(width, from, scalar, *a)).collect()
             }
             Op::Dot4 { signed, a, b } => {
-                let (a, b) = (self.varying(*a), self.varying(*b));
-                let parts: Vec<_> = a.iter().zip(&b).map(|(a, b)| self.dot4(*signed, *a, *b)).collect();
+                // The product is the same with the small bytes first.
+                let (small, other) = if self.has_small_bytes(*b, 4) { (*b, *a) } else { (*a, *b) };
+                let is_small = self.has_small_bytes(small, 4);
+                let (a, b) = (self.varying(small), self.varying(other));
+                let parts: Vec<_> = a.iter().zip(&b).map(|(a, b)| self.dot4(*signed, is_small, *a, *b)).collect();
                 match width {
                     Width::Scalar => vec![self.b.ins().extractlane(parts[0], 0)],
                     Width::Vector => parts,
@@ -2295,9 +2304,48 @@ impl<'a, 'b> Emitter<'a, 'b> {
         narrowed.collect()
     }
 
-    fn dot4(&mut self, signed: bool, a: Value, b: Value) -> Value {
+    /// Whether a `U32` is known to be the same number as an `I32`.
+    fn is_below_sign(&self, id: ValueID, depth: u32) -> bool {
+        match self.definitions[id.0 as usize] {
+            Some(Op::Constant(constant)) => constant.bits as u32 <= i32::MAX as u32,
+            Some(Op::Cast(a)) => matches!(self.kernel.scalar(a), Scalar::Bool | Scalar::U8 | Scalar::U16),
+            Some(Op::Binary(BinaryOp::And, a, b)) if depth > 0 => {
+                self.is_below_sign(a, depth - 1) || self.is_below_sign(b, depth - 1)
+            }
+            Some(Op::Binary(BinaryOp::Or, a, b)) if depth > 0 => {
+                self.is_below_sign(a, depth - 1) && self.is_below_sign(b, depth - 1)
+            }
+            Some(Op::Binary(BinaryOp::Shr, _, by)) => {
+                matches!(self.definitions[by.0 as usize], Some(Op::Constant(by)) if !(by.bits as u32).is_multiple_of(32))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether all bytes of a `U32` are known to be below 128.
+    fn has_small_bytes(&self, id: ValueID, depth: u32) -> bool {
+        match self.definitions[id.0 as usize] {
+            Some(Op::Constant(constant)) => constant.bits as u32 & 0x8080_8080 == 0,
+            Some(Op::Binary(BinaryOp::And, a, b)) if depth > 0 => {
+                self.has_small_bytes(a, depth - 1) || self.has_small_bytes(b, depth - 1)
+            }
+            Some(Op::Binary(BinaryOp::Or, a, b)) if depth > 0 => {
+                self.has_small_bytes(a, depth - 1) && self.has_small_bytes(b, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// `is_small` says that all bytes of `a` are below 128.
+    fn dot4(&mut self, signed: bool, is_small: bool, a: Value, b: Value) -> Value {
+        let [a, b] = [a, b].map(|v| self.retype(v, types::I8X16));
+        if cfg!(target_arch = "x86_64") && signed && is_small {
+            // Two products of these cannot saturate the sum of 16 bits.
+            let pairs = self.b.ins().x86_pmaddubsw(b, a);
+            let (low, high) = (self.b.ins().swiden_low(pairs), self.b.ins().swiden_high(pairs));
+            return self.b.ins().iadd_pairwise(low, high);
+        }
         let [a, b] = [a, b].map(|v| {
-            let v = self.retype(v, types::I8X16);
             if signed {
                 [self.b.ins().swiden_low(v), self.b.ins().swiden_high(v)]
             } else {
@@ -2305,6 +2353,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
         });
         let sums = std::array::from_fn::<_, 2, _>(|i| {
+            if cfg!(target_arch = "x86_64") {
+                // What `pmaddwd` does. Bytes are positive in 16 bits, too.
+                let [low, high] = [false, true].map(|is_high| {
+                    let [a, b] = [a[i], b[i]]
+                        .map(|v| if is_high { self.b.ins().swiden_high(v) } else { self.b.ins().swiden_low(v) });
+                    self.b.ins().imul(a, b)
+                });
+                return self.b.ins().iadd_pairwise(low, high);
+            }
             let products = self.b.ins().imul(a[i], b[i]);
             let (low, high) = if signed {
                 (self.b.ins().swiden_low(products), self.b.ins().swiden_high(products))

@@ -69,23 +69,12 @@ impl VulkanAllocation {
 
     fn new(context: &Arc<Context>, size: u64, location: MemoryLocation) -> Result<Self> {
         use gpu_allocator::MemoryLocation as Kind;
-        let kind = if location == MemoryLocation::Device { Kind::GpuOnly } else { Kind::GpuToCpu };
-        Self::of_kind(context, size, location, kind)
-    }
-
-    /// Memory of the device that the host can write to, where there is some:
-    /// for what is read for every draw. There may be little of it, so it is
-    /// not what [`MemoryLocation::HostWrite`] stands for.
-    fn near(context: &Arc<Context>, size: u64) -> Result<Self> {
-        Self::of_kind(context, size, MemoryLocation::HostWrite, gpu_allocator::MemoryLocation::CpuToGpu)
-    }
-
-    fn of_kind(
-        context: &Arc<Context>,
-        size: u64,
-        location: MemoryLocation,
-        kind: gpu_allocator::MemoryLocation,
-    ) -> Result<Self> {
+        let kind = match location {
+            MemoryLocation::Device => Kind::GpuOnly,
+            // (Memory of the host if there is none left.)
+            MemoryLocation::DeviceWrite => Kind::CpuToGpu,
+            MemoryLocation::HostWrite | MemoryLocation::HostRead => Kind::GpuToCpu,
+        };
         // Kernels read small elements as part of whole words.
         let bytes = size.max(1).next_multiple_of(Self::WORDS);
         let device = &context.device;

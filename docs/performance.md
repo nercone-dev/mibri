@@ -82,7 +82,7 @@ default 8 on the CPU (`DeviceOptions::cpu_subgroup_size`).
 | Metal | 8 x 8 x 8 of `f32` or `f16`. From the M5 on also 32 x 32 x 32 of `f16`, and of `i8` and `u8` with sums of 32 bits, and 16 x 32 x 32 of `f32`, which are much faster (macOS 26.2 or newer) |
 | Vulkan | What the driver reports (`VK_KHR_cooperative_matrix`), of floats and 8-bit integers |
 | HIP on AMD's gfx1200 and gfx1201 | 16 x 16 x 16 of `f16` with sums of `f32`, and of `i8` with sums of `i32` |
-| CPU with AVX2 and FMA, or AArch64 | 12 x 64 x 32 of `f32`, and of `f16` with sums of `f32` |
+| CPU with AVX2 and FMA, or AArch64 | 12 x 64 x 32 of `f32`, and of `f16` with sums of `f32`. On Apple's systems first 32 x 64 x 64 of `f32`, which Accelerate computes |
 | CUDA from `sm_80` on | 16 x 16 x 8 of `f16` with sums of `f32`, and 16 x 32 x 8 of `i8` with sums of `i32` |
 
 There may be none, and shapes need not be cubes. Tiles are loaded fastest if the numbers that
@@ -92,8 +92,17 @@ are multiplied with each other are neighbours in memory: the rows of the left fa
 ## The CPU backend
 
 Lanes of a subgroup become lanes of the processor's vectors, and workgroups are spread
-over threads. A dispatch starts on one thread, and others are woken only if its work turns out to
-last long enough for them (some ten microseconds each), so small dispatches cost little.
+over threads, one for each core (`DeviceOptions::threads`). A dispatch starts on one thread, and
+others are asked for only if its work, as far as the last run of the kernel or the first workgroups
+tell, lasts long enough for them (some ten microseconds each), so small dispatches cost little.
+Threads look for more work for a tenth of a millisecond before they sleep.
+
+`Fence::wait`, and whatever else waits for results, runs work that nobody started yet on the
+thread that calls it: that is sooner than to wake another. (Except with a time limit.) It
+computes with the usual float mode there, and leaves the thread's own as it was.
+
+Products of bytes (`dot4_signed`) are the fastest arithmetic of processors, most of all if the
+bytes of one factor are known to be below 128, as after `& 0x7f7f_7f7f`.
 Memory that is read in order of `Global::id().x` is much faster than
 memory that each lane reads from another place.
 

@@ -105,7 +105,7 @@ impl System {
     }
 
     /// A number of the kernel's, of four or eight bytes.
-    fn number(name: &std::ffi::CStr) -> Option<u64> {
+    pub fn number(name: &std::ffi::CStr) -> Option<u64> {
         let mut bytes = [0u8; 8];
         match Self::ask(name, &mut bytes)? {
             4 => Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64),

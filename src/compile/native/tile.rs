@@ -2,7 +2,7 @@
 //! has no instructions for more than 128 bits, but this code comes from the
 //! compiler of the library, once for each kind of processor.
 
-use crate::ir::{Scalar, Tile, TileShape, TileUse};
+use crate::ir::{Scalar, Tile, TileShape};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 #[cfg(target_arch = "aarch64")]
@@ -72,20 +72,30 @@ impl NativeTile {
     const ROWS: usize = 12;
     const INNER: usize = 64;
     const COLUMNS: usize = 32;
-    /// The products there is code for.
+    /// Rows and columns of the products that Apple's own library computes. Its
+    /// matrix units need larger tiles.
+    #[cfg(target_vendor = "apple")]
+    const WIDE: [usize; 2] = [32, 64];
+
+    /// The products there is code for, the fastest first.
     pub fn shapes() -> Vec<TileShape> {
         if !Self::is_supported() {
             return Vec::new();
         }
-        let shape = |a| TileShape {
-            rows: Self::ROWS as u32,
+        let sizes = [
+            #[cfg(target_vendor = "apple")]
+            Self::WIDE,
+            [Self::ROWS, Self::COLUMNS],
+        ];
+        let shape = |[rows, columns]: [usize; 2], a| TileShape {
+            rows: rows as u32,
             inner: Self::INNER as u32,
-            columns: Self::COLUMNS as u32,
+            columns: columns as u32,
             a,
             b: a,
             accumulator: Scalar::F32,
         };
-        [Scalar::F32, Scalar::F16].map(shape).to_vec()
+        sizes.into_iter().flat_map(|size| [Scalar::F32, Scalar::F16].map(|scalar| shape(size, scalar))).collect()
     }
 
     /// Bytes a tile takes.
@@ -106,7 +116,12 @@ impl NativeTile {
     }
 
     /// `extern "C" fn(sum, a, b) -> 0`: `sum += a * b` for three tiles.
-    pub fn multiply() -> usize {
+    pub fn multiply(shape: &TileShape) -> usize {
+        #[cfg(target_vendor = "apple")]
+        if [shape.rows, shape.columns] == Self::WIDE.map(|n| n as u32) {
+            return Self::multiply_wide as *const () as usize;
+        }
+        debug_assert_eq!([shape.rows, shape.columns], [Self::ROWS as u32, Self::COLUMNS as u32]);
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
@@ -149,11 +164,37 @@ impl NativeTile {
         |sum, a, b| _mm512_fmadd_ps(a, b, sum), _mm512_add_ps, _mm512_storeu_ps
     );
 
-    /// `extern "C" fn(tile) -> 0`: sets the sums to zero.
+    #[cfg(target_vendor = "apple")]
+    unsafe extern "C" fn multiply_wide(sum: *mut f32, a: *const f32, b: *const f32) -> u64 {
+        let [rows, columns] = Self::WIDE.map(|n| n as i32);
+        let inner = Self::INNER as i32;
+        // SAFETY: the caller gives three whole tiles of these sizes.
+        unsafe {
+            blas::cblas_sgemm(
+                blas::ROW_MAJOR,
+                blas::NO_TRANSPOSE,
+                blas::NO_TRANSPOSE,
+                rows,
+                columns,
+                inner,
+                1.0,
+                a,
+                inner,
+                b,
+                columns,
+                1.0,
+                sum,
+                columns,
+            );
+        }
+        0
+    }
+
+    /// `extern "C" fn(tile, elements) -> 0`: sets the sums to zero.
     pub fn clear() -> usize {
-        unsafe extern "C" fn clear(tile: *mut f32) -> u64 {
-            // SAFETY: the caller gives a tile of sums.
-            unsafe { tile.write_bytes(0, NativeTile::ROWS * NativeTile::COLUMNS) };
+        unsafe extern "C" fn clear(tile: *mut f32, elements: u64) -> u64 {
+            // SAFETY: the caller gives a tile of so many sums.
+            unsafe { tile.write_bytes(0, elements as usize) };
             0
         }
         clear as *const () as usize
@@ -163,25 +204,24 @@ impl NativeTile {
     /// writes it there.
     pub fn transfer(tile: &Tile, is_load: bool, transposed: bool) -> usize {
         macro_rules! choose {
-            ($rows:expr, $columns:expr) => {
-                match (tile.scalar(), is_load, transposed) {
-                    (Scalar::F16, true, false) => Self::load::<f16, { $rows }, { $columns }, false> as *const (),
-                    (Scalar::F16, true, true) => Self::load::<f16, { $rows }, { $columns }, true> as *const (),
-                    (Scalar::F16, false, false) => Self::store::<f16, { $rows }, { $columns }, false> as *const (),
-                    (Scalar::F16, false, true) => Self::store::<f16, { $rows }, { $columns }, true> as *const (),
-                    (_, true, false) => Self::load::<f32, { $rows }, { $columns }, false> as *const (),
-                    (_, true, true) => Self::load::<f32, { $rows }, { $columns }, true> as *const (),
-                    (_, false, false) => Self::store::<f32, { $rows }, { $columns }, false> as *const (),
-                    (_, false, true) => Self::store::<f32, { $rows }, { $columns }, true> as *const (),
+            ($($rows:literal x $columns:literal),*) => {
+                match (tile.rows(), tile.columns(), tile.scalar(), is_load, transposed) {
+                    $(
+                        ($rows, $columns, Scalar::F16, true, false) => Self::load::<f16, $rows, $columns, false> as *const (),
+                        ($rows, $columns, Scalar::F16, true, true) => Self::load::<f16, $rows, $columns, true> as *const (),
+                        ($rows, $columns, Scalar::F16, false, false) => Self::store::<f16, $rows, $columns, false> as *const (),
+                        ($rows, $columns, Scalar::F16, false, true) => Self::store::<f16, $rows, $columns, true> as *const (),
+                        ($rows, $columns, _, true, false) => Self::load::<f32, $rows, $columns, false> as *const (),
+                        ($rows, $columns, _, true, true) => Self::load::<f32, $rows, $columns, true> as *const (),
+                        ($rows, $columns, _, false, false) => Self::store::<f32, $rows, $columns, false> as *const (),
+                        ($rows, $columns, _, false, true) => Self::store::<f32, $rows, $columns, true> as *const (),
+                    )*
+                    _ => unreachable!("tiles of other shapes than `shapes` says"),
                 }
             };
         }
-        let function = match tile.role {
-            TileUse::A => choose!(Self::ROWS, Self::INNER),
-            TileUse::B => choose!(Self::INNER, Self::COLUMNS),
-            TileUse::Accumulator => choose!(Self::ROWS, Self::COLUMNS),
-        };
-        function as usize
+        // Factors and sums of every shape.
+        choose!(12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64) as usize
     }
 
     unsafe extern "C" fn load<T: Stored, const R: usize, const C: usize, const TRANSPOSED: bool>(
@@ -232,6 +272,36 @@ impl NativeTile {
             }
         }
         0
+    }
+}
+
+/// Apple's library for matrices, a part of the system. It is the only documented
+/// way to the matrix units of processors before the M4, and as fast as any on later
+/// ones.
+#[cfg(target_vendor = "apple")]
+mod blas {
+    pub const ROW_MAJOR: i32 = 101;
+    pub const NO_TRANSPOSE: i32 = 111;
+
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        #[allow(clippy::too_many_arguments)]
+        pub fn cblas_sgemm(
+            order: i32,
+            transpose_a: i32,
+            transpose_b: i32,
+            rows: i32,
+            columns: i32,
+            inner: i32,
+            alpha: f32,
+            a: *const f32,
+            line_a: i32,
+            b: *const f32,
+            line_b: i32,
+            beta: f32,
+            c: *mut f32,
+            line_c: i32,
+        );
     }
 }
 

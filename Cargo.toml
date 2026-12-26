@@ -31,7 +31,7 @@ categories = ["graphics", "hardware-support", "rendering", "concurrency"]
 default = ["cpu", "vulkan", "cuda", "hip", "metal", "surface"]
 # Every backend is found at run time: none needs an SDK to build, and one whose
 # driver is missing is simply not listed.
-cpu = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "dep:rayon"]
+cpu = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 vulkan = ["dep:ash", "dep:gpu-allocator", "dep:spirv"]
 cuda = ["dep:libloading"]
 hip = ["dep:libloading"]
@@ -49,7 +49,6 @@ cranelift-frontend = { version = "0.139", optional = true }
 cranelift-jit = { version = "0.139", optional = true }
 cranelift-module = { version = "0.139", optional = true }
 cranelift-native = { version = "0.139", optional = true }
-rayon = { version = "1.11", optional = true }
 libloading = { version = "0.9", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 

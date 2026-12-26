@@ -1,5 +1,8 @@
 //! The processor.
 
+mod float;
+mod team;
+
 use super::{Allocation, Backend, Command, GroupCount, Program, QueueObject};
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
@@ -10,18 +13,19 @@ use crate::ir::{Kernel, Target, TextureModel};
 use crate::memory::MemoryStatus;
 #[cfg(target_vendor = "apple")]
 use crate::memory::System;
-use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
+use float::FloatMode;
 use std::alloc::Layout;
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use team::{Invitations, Team};
 
 /// Zeroed memory of the host, aligned for vectors and caches.
 struct AlignedMemory {
@@ -103,7 +107,7 @@ impl Program for NativeProgram {
 pub struct CPUBackend {
     info: DeviceInfo,
     target: Target,
-    pool: Arc<ThreadPool>,
+    team: Arc<Team>,
 }
 
 impl CPUBackend {
@@ -158,11 +162,9 @@ impl CPUBackend {
         if !NativeProgram::is_supported() {
             return Err(Error::Unavailable("the processor lacks vector instructions".to_owned()));
         }
-        let mut pool = ThreadPoolBuilder::new().thread_name(|index| format!("mibri-{index}"));
-        if let Some(threads) = options.threads {
-            pool = pool.num_threads(threads.max(1));
-        }
-        let pool = pool.build().map_err(|e| Error::Unavailable(format!("no threads could be started: {e}")))?;
+        let threads = options.threads.unwrap_or_else(DeviceOptions::usual_threads);
+        let team =
+            Team::new(threads.max(1)).map_err(|e| Error::Unavailable(format!("no threads could be started: {e}")))?;
         let target = Target {
             backend: BackendKind::CPU,
             checked,
@@ -178,7 +180,7 @@ impl CPUBackend {
             max_groups: [u32::MAX; 3],
             max_invocations: None,
         };
-        Ok(Self { info: Self::describe(lanes), target, pool: Arc::new(pool) })
+        Ok(Self { info: Self::describe(lanes), target, team: Arc::new(team) })
     }
 }
 
@@ -210,19 +212,12 @@ impl Backend for CPUBackend {
     }
 
     fn queue(&self, _kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
-        Ok(Arc::new(CPUQueue::new(self.pool.clone())?))
+        Ok(Arc::new(CPUQueue::new(self.team.clone())?))
     }
 
     fn as_any(&self) -> &dyn Any {
         self
     }
-}
-
-#[derive(Default)]
-struct Progress {
-    /// The last submission that is done, and those that failed.
-    done: Mutex<(u64, HashMap<u64, Error>)>,
-    changed: Condvar,
 }
 
 struct Job {
@@ -231,53 +226,111 @@ struct Job {
     waits: Vec<Fence>,
 }
 
+/// What was submitted, and how far it got.
+#[derive(Default)]
+struct Progress {
+    /// Submissions that nobody started, in their order.
+    pending: VecDeque<Job>,
+    /// The last submission.
+    last: u64,
+    is_running: bool,
+    /// The last submission that is done, and those that failed.
+    done: u64,
+    errors: HashMap<u64, Error>,
+    is_closed: bool,
+}
+
+impl Progress {
+    fn outcome(&self, submission: u64) -> Result<()> {
+        self.errors.get(&submission).map_or(Ok(()), |error| Err(error.clone()))
+    }
+}
+
+/// Runs submissions one after the other, on a thread of its own or on one that
+/// waits for them: who asks for a result often does so right after the
+/// submission, and to wake two threads would take longer than many a kernel.
+struct Jobs {
+    team: Arc<Team>,
+    progress: Mutex<Progress>,
+    /// For the queue's thread: there is something to run, or the queue is closed.
+    arrived: Condvar,
+    /// For those who wait: a submission is done.
+    changed: Condvar,
+}
+
+impl Jobs {
+    /// Runs the first submission that is pending, unless there is none or
+    /// another one is running: then the progress comes back at once.
+    fn run_next<'a>(&'a self, mut progress: MutexGuard<'a, Progress>) -> (bool, MutexGuard<'a, Progress>) {
+        if progress.is_running {
+            return (false, progress);
+        }
+        let Some(job) = progress.pending.pop_front() else { return (false, progress) };
+        progress.is_running = true;
+        drop(progress);
+        let run = || {
+            // The thread may be one of the program's.
+            let _mode = FloatMode::usual();
+            job.waits.iter().try_for_each(Fence::wait)?;
+            job.commands.iter().try_for_each(|command| Worker::run(&self.team, command))
+        };
+        // Who waits for the job would do so for ever if a panic ended this.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err(Worker::failed("a panic ended the work")));
+        // Before anyone is told: their queues may only wait for this.
+        drop((job.commands, job.waits));
+        let mut progress = Lock::get(&self.progress);
+        progress.is_running = false;
+        progress.done = job.submission;
+        if let Err(error) = result {
+            progress.errors.insert(job.submission, error);
+        }
+        self.changed.notify_all();
+        if !progress.pending.is_empty() {
+            self.arrived.notify_one();
+        }
+        (true, progress)
+    }
+
+    /// What the queue's thread does until the queue is closed and empty.
+    fn work(&self) {
+        let mut progress = Lock::get(&self.progress);
+        loop {
+            let has_run;
+            (has_run, progress) = self.run_next(progress);
+            if has_run {
+                continue;
+            }
+            if progress.is_closed && progress.pending.is_empty() {
+                return;
+            }
+            progress = self.arrived.wait(progress).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 struct CPUQueue {
-    sender: Mutex<(u64, Option<mpsc::Sender<Job>>)>,
-    progress: Arc<Progress>,
+    jobs: Arc<Jobs>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CPUQueue {
-    fn new(pool: Arc<ThreadPool>) -> Result<Self> {
-        let (sender, receiver) = mpsc::channel::<Job>();
-        let progress = Arc::new(Progress::default());
-        let shared = progress.clone();
+    fn new(team: Arc<Team>) -> Result<Self> {
+        let jobs = Jobs { team, progress: Mutex::default(), arrived: Condvar::new(), changed: Condvar::new() };
+        let jobs = Arc::new(jobs);
+        let shared = jobs.clone();
         let worker = std::thread::Builder::new()
             .name("mibri-queue".to_owned())
-            .spawn(move || {
-                for job in receiver {
-                    let run = || {
-                        job.waits.iter().try_for_each(Fence::wait)?;
-                        job.commands.iter().try_for_each(|command| Worker::run(&pool, command))
-                    };
-                    // Who waits for the job would do so for ever if a panic
-                    // ended this thread.
-                    let result = std::panic::catch_unwind(AssertUnwindSafe(run))
-                        .unwrap_or_else(|_| Err(Worker::failed("a panic ended the work")));
-                    // Before anyone is told: their queues may only wait for this.
-                    drop((job.commands, job.waits));
-                    let mut done = Lock::get(&shared.done);
-                    done.0 = job.submission;
-                    if let Err(error) = result {
-                        done.1.insert(job.submission, error);
-                    }
-                    drop(done);
-                    shared.changed.notify_all();
-                }
-            })
+            .spawn(move || shared.work())
             .map_err(|e| Error::Unavailable(format!("no thread could be started: {e}")))?;
-        Ok(Self { sender: Mutex::new((0, Some(sender))), progress, worker: Some(worker) })
-    }
-
-    fn outcome(errors: &HashMap<u64, Error>, submission: u64) -> Result<()> {
-        errors.get(&submission).map_or(Ok(()), |error| Err(error.clone()))
+        Ok(Self { jobs, worker: Some(worker) })
     }
 }
 
 impl Drop for CPUQueue {
     fn drop(&mut self) {
-        // The worker ends when nothing can be sent any more.
-        Lock::get(&self.sender).1 = None;
+        Lock::get(&self.jobs.progress).is_closed = true;
+        self.jobs.arrived.notify_one();
         if let Some(worker) = self.worker.take() {
             // The last reference may go away on the worker itself.
             if worker.thread().id() != std::thread::current().id() {
@@ -289,40 +342,40 @@ impl Drop for CPUQueue {
 
 impl QueueObject for CPUQueue {
     unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Result<u64> {
-        let mut sender = Lock::get(&self.sender);
-        sender.0 += 1;
-        let submission = sender.0;
-        let job = Job { submission, commands, waits: waits.to_vec() };
-        let sent = sender.1.as_ref().is_some_and(|sender| sender.send(job).is_ok());
-        if sent {
-            Ok(submission)
-        } else {
-            Err(Error::Driver { backend: BackendKind::CPU, message: "the queue's thread is gone".to_owned() })
-        }
+        let mut progress = Lock::get(&self.jobs.progress);
+        progress.last += 1;
+        let submission = progress.last;
+        progress.pending.push_back(Job { submission, commands, waits: waits.to_vec() });
+        drop(progress);
+        self.jobs.arrived.notify_one();
+        Ok(submission)
     }
 
     fn is_done(&self, submission: u64) -> Result<bool> {
-        let done = Lock::get(&self.progress.done);
-        Self::outcome(&done.1, submission)?;
-        Ok(done.0 >= submission)
+        let progress = Lock::get(&self.jobs.progress);
+        progress.outcome(submission)?;
+        Ok(progress.done >= submission)
     }
 
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        let mut done = Lock::get(&self.progress.done);
-        while done.0 < submission {
-            done = match deadline {
-                None => self.progress.changed.wait(done).unwrap_or_else(PoisonError::into_inner),
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(Error::Timeout);
-                    }
-                    self.progress.changed.wait_timeout(done, left).unwrap_or_else(PoisonError::into_inner).0
+        let mut progress = Lock::get(&self.jobs.progress);
+        while progress.done < submission {
+            let Some(deadline) = deadline else {
+                let has_run;
+                (has_run, progress) = self.jobs.run_next(progress);
+                if !has_run {
+                    progress = self.jobs.changed.wait(progress).unwrap_or_else(PoisonError::into_inner);
                 }
+                continue;
             };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Timeout);
+            }
+            progress = self.jobs.changed.wait_timeout(progress, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        Self::outcome(&done.1, submission)
+        progress.outcome(submission)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -366,7 +419,7 @@ impl Worker {
     /// Bytes for workgroups that a thread keeps for the next dispatch, at most.
     const KEPT: usize = 1 << 20;
 
-    fn run(pool: &ThreadPool, command: &Command) -> Result<()> {
+    fn run(team: &Team, command: &Command) -> Result<()> {
         match command {
             Command::Barrier => Ok(()),
             Command::Dispatch { program, arguments, groups, .. } => {
@@ -381,12 +434,12 @@ impl Worker {
                         unsafe { std::ptr::read_unaligned((memory.address() + offset) as *const [u32; 3]) }
                     }
                 };
-                Self::dispatch(pool, program, arguments, groups)
+                Self::dispatch(team, program, arguments, groups)
             }
             Command::Copy { from, to, size } => {
                 let span =
                     Span { from: (from.0.address() + from.1) as *const u8, to: (to.0.address() + to.1) as *mut u8 };
-                Self::split(pool, *size as usize, &|start, size| {
+                Self::split(team, *size as usize, &|start, size| {
                     // SAFETY: the frontend checked that both ranges exist and
                     // do not overlap.
                     unsafe { std::ptr::copy_nonoverlapping(span.from(start), span.to(start), size) };
@@ -396,7 +449,7 @@ impl Worker {
             Command::Fill { memory, offset, size, value } => {
                 let to = (memory.address() + offset) as *mut u8;
                 let span = Span { from: to, to };
-                Self::split(pool, *size as usize, &|start, size| {
+                Self::split(team, *size as usize, &|start, size| {
                     // SAFETY: the frontend checked that the range exists and
                     // is made of whole aligned words.
                     let words = unsafe { std::slice::from_raw_parts_mut(span.to(start).cast::<u32>(), size / 4) };
@@ -416,19 +469,28 @@ impl Worker {
 
     /// Calls `f` with the start and size of parts of `size` bytes, on several
     /// threads if that is worth it.
-    fn split(pool: &ThreadPool, size: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    fn split(team: &Team, size: usize, f: &(dyn Fn(usize, usize) + Sync)) {
         if size < Self::PARALLEL {
             return f(0, size);
         }
-        let part = size.div_ceil(pool.current_num_threads()).next_multiple_of(4096);
-        pool.scope(|scope| {
-            for start in (0..size).step_by(part) {
-                scope.spawn(move |_| f(start, part.min(size - start)));
+        let part = size.div_ceil(team.size()).next_multiple_of(4096);
+        let next = AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let start = next.fetch_add(part, Ordering::Relaxed);
+                if start >= size {
+                    return;
+                }
+                f(start, part.min(size - start));
             }
+        };
+        team.lead(&work, |others| {
+            others.send(size.div_ceil(part) - 1);
+            work();
         });
     }
 
-    fn dispatch(pool: &ThreadPool, program: &NativeProgram, arguments: &[u8], count: [u32; 3]) -> Result<()> {
+    fn dispatch(team: &Team, program: &NativeProgram, arguments: &[u8], count: [u32; 3]) -> Result<()> {
         let total = count.iter().try_fold(1u64, |product, n| product.checked_mul(*n as u64));
         let total = total.ok_or_else(|| Self::failed("more than 2^64 workgroups"))?;
         if total == 0 {
@@ -439,9 +501,10 @@ impl Worker {
         // SAFETY: the block is new and as large.
         unsafe { std::ptr::copy_nonoverlapping(arguments.as_ptr(), block.pointer.as_ptr(), arguments.len()) };
         let block = Span { from: block.pointer.as_ptr(), to: block.pointer.as_ptr() };
-        let work = Work { program, arguments: block, count, total, next: AtomicU64::new(0), failure: Mutex::new(None) };
-        let helpers = (pool.current_num_threads() as u64).min(total) - 1;
-        pool.in_place_scope(|scope| work.lead(scope, helpers));
+        let threads = (team.size() as u64).min(total);
+        let next = AtomicU64::new(0);
+        let work = Work { program, arguments: block, count, total, threads, next, failure: Mutex::new(None) };
+        team.lead(&|| work.help(), |others| work.lead(others));
         match work.failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(error) => Err(error),
             None => Ok(()),
@@ -452,19 +515,20 @@ impl Worker {
     fn with_scratch(program: &NativeProgram, f: impl FnOnce(*mut u8, *mut u8)) -> Result<()> {
         let shared = program.shared_size();
         let size = shared + program.context_size() * program.subgroups() as usize;
-        SCRATCH.with(|scratch| {
-            let mut scratch = scratch.borrow_mut();
-            let memory = match scratch.take() {
-                Some(memory) if memory.size >= size => memory,
-                _ => AlignedMemory::new(size)?,
-            };
-            let start = memory.pointer.as_ptr();
-            // SAFETY: the memory has room for both parts.
-            f(start, unsafe { start.add(shared) });
-            // One kernel that needs much must not take it from all others.
-            *scratch = (memory.size <= Self::KEPT).then_some(memory);
-            Ok(())
-        })
+        // (A thread that ends may wait for work after it lost what it kept.)
+        let kept = SCRATCH.try_with(RefCell::take).ok().flatten();
+        let memory = match kept {
+            Some(memory) if memory.size >= size => memory,
+            _ => AlignedMemory::new(size)?,
+        };
+        let start = memory.pointer.as_ptr();
+        // SAFETY: the memory has room for both parts.
+        f(start, unsafe { start.add(shared) });
+        // One kernel that needs much must not take it from all others.
+        if memory.size <= Self::KEPT {
+            let _ = SCRATCH.try_with(|scratch| scratch.replace(Some(memory)));
+        }
+        Ok(())
     }
 }
 
@@ -474,22 +538,33 @@ struct Work<'a> {
     arguments: Span,
     count: [u32; 3],
     total: u64,
+    /// Threads that can have a part of it.
+    threads: u64,
     /// The first workgroup that nobody took.
     next: AtomicU64,
     failure: Mutex<Option<Error>>,
 }
 
 impl Work<'_> {
-    /// What another thread has to save to be worth waking. That takes some
-    /// microseconds by itself, and afterwards the thread looks for more work
+    /// What another thread has to save to be worth calling. One that sleeps
+    /// needs some microseconds to come, and afterwards looks for more work
     /// for a while before it sleeps again.
     const WORTH: Duration = Duration::from_micros(10);
 
     /// Some of the workgroups that are left; more in the beginning, so that
-    /// all of `threads` are done at about the same time in the end.
-    fn share(&self, threads: u64) -> u64 {
+    /// all threads are done at about the same time in the end.
+    fn share(&self) -> u64 {
         let left = self.total.saturating_sub(self.next.load(Ordering::Relaxed));
-        (left / (threads * 4)).max(1)
+        (left / (self.threads * 4)).max(1)
+    }
+
+    /// How many threads would be worth calling for what is left, if a workgroup
+    /// takes `time` nanoseconds.
+    fn wanted(&self, time: f64) -> u64 {
+        let left = self.total.saturating_sub(self.next.load(Ordering::Relaxed));
+        // (Casts saturate.)
+        let worth = (left as f64 * time / Self::WORTH.as_nanos() as f64) as u64;
+        worth.min(left).min(self.threads - 1)
     }
 
     fn take(&self, part: u64) -> Option<Range<u64>> {
@@ -525,42 +600,51 @@ impl Work<'_> {
         }
     }
 
-    /// Does the work, and calls up to `most` other threads as soon as it turns
-    /// out to be enough for them: how long a kernel takes shows only then.
-    fn lead<'scope>(&'scope self, scope: &Scope<'scope>, most: u64) {
+    /// Does the work, and calls other threads for as much as it seems to be:
+    /// at first by what the kernel took last time, and then by what it takes
+    /// now, as that depends on loops and data.
+    fn lead(&self, others: &Invitations<'_>) {
         self.with_scratch(|shared, context| {
-            let (mut part, mut helpers) = (1, 0);
-            let mut start = Instant::now();
-            while let Some(groups) = self.take(part) {
-                let size = groups.end - groups.start;
-                if !self.run(groups, shared, context) {
+            let mut helpers = 0;
+            let mut call = |time: f64| {
+                let wanted = self.wanted(time);
+                if wanted > helpers {
+                    others.send((wanted - helpers) as usize);
+                    helpers = wanted;
+                }
+                helpers == self.threads - 1
+            };
+            let mut has_all = call(self.program.time_of_group());
+            let (mut part, mut start) = (if has_all { self.share() } else { 1 }, Instant::now());
+            let (mut groups, mut time) = (0, 0.0);
+            while let Some(taken) = self.take(part) {
+                let size = taken.end - taken.start;
+                if !self.run(taken, shared, context) {
                     return;
                 }
-                if helpers == most {
-                    part = self.share(most + 1);
+                if has_all && groups > 0 {
+                    part = self.share();
                     continue;
                 }
                 let now = Instant::now();
-                let time = now - std::mem::replace(&mut start, now);
-                let left = self.total.saturating_sub(self.next.load(Ordering::Relaxed));
-                let alone = time.as_nanos() * left as u128 / size as u128;
-                let wanted = u64::try_from(alone / Self::WORTH.as_nanos()).unwrap_or(u64::MAX).min(left).min(most);
-                while helpers < wanted {
-                    helpers += 1;
-                    scope.spawn(move |_| self.help(most + 1));
-                }
+                let last = now - std::mem::replace(&mut start, now);
+                (groups, time) = (groups + size, time + last.as_nanos() as f64);
+                has_all = call(last.as_nanos() as f64 / size as f64);
                 // The clock takes time, too, so it is not asked too often. But the
                 // next workgroups may take much longer than those so far, so a
                 // part is never more than with all threads.
-                part = if time * 4 < Self::WORTH { part * 2 } else { part }.min(self.share(most + 1));
+                part = if last * 4 < Self::WORTH { part * 2 } else { part }.min(self.share());
+            }
+            if groups > 0 {
+                self.program.took(time / groups as f64);
             }
         });
     }
 
     /// Does a part of the work after the other until nothing is left.
-    fn help(&self, threads: u64) {
+    fn help(&self) {
         self.with_scratch(|shared, context| {
-            while let Some(groups) = self.take(self.share(threads)) {
+            while let Some(groups) = self.take(self.share()) {
                 if !self.run(groups, shared, context) {
                     return;
                 }

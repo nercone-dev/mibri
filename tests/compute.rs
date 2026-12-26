@@ -513,3 +513,72 @@ fn waits_can_be_very_long() {
         }
     });
 }
+
+/// Waits when its thread ends, after what others keep for the thread is gone.
+struct Late(Option<mibri::Fence>);
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        if let Some(fence) = self.0.take() {
+            fence.wait().unwrap();
+        }
+    }
+}
+
+#[test]
+fn threads_that_end_can_wait() {
+    thread_local! {
+        static LATE: std::cell::RefCell<Late> = const { std::cell::RefCell::new(Late(None)) };
+    }
+    Devices::each(|device| {
+        for _ in 0..20 {
+            let (x, y) = (device.buffer_from(&[1.0f32; 4096]).unwrap(), device.buffer_from(&[2.0f32; 4096]).unwrap());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    LATE.with(|late| late.borrow_mut().0 = None);
+                    device.run(axpy(1.0, &x, &y), 1).unwrap().wait().unwrap();
+                    let fence = device.run(axpy(1.0, &x, &y), 4096).unwrap();
+                    LATE.with(|late| late.borrow_mut().0 = Some(fence));
+                });
+            });
+            assert_eq!(y.read().unwrap()[4095], 3.0);
+        }
+    });
+}
+
+/// A program may let its threads take subnormal numbers for zero.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn the_processor_computes_the_same_whoever_waits() {
+    Devices::each(|device| {
+        if device.info().backend != mibri::BackendKind::CPU {
+            return;
+        }
+        let smallest = f32::from_bits(1);
+        for _ in 0..50 {
+            let x = device.buffer_from(&[smallest; 256]).unwrap();
+            let y = device.buffer_from(&[0.0f32; 256]).unwrap();
+            let fence = device.run(axpy(1.0, &x, &y), 256).unwrap();
+            // SAFETY: the thread computes nothing until the mode is back.
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                let mode: u64;
+                std::arch::asm!("mrs {}, fpcr", out(reg) mode);
+                std::arch::asm!("msr fpcr, {}", in(reg) mode | (1 << 24));
+                let result = fence.wait();
+                std::arch::asm!("msr fpcr, {}", in(reg) mode);
+                result.unwrap();
+            }
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let (mode, flushing) = (0x1f80u32, 0x9fc0u32);
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const flushing);
+                let result = fence.wait();
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const mode);
+                result.unwrap();
+            }
+            assert!(y.read().unwrap().iter().all(|value| value.to_bits() == 1));
+        }
+    });
+}

@@ -19,6 +19,11 @@ pub enum MemoryLocation {
     /// In the host's memory, reachable by the device: for data the host writes
     /// and the device reads once.
     HostWrite,
+    /// In the device's own memory where the host can write to that, which is
+    /// slow to read; elsewhere as [`MemoryLocation::HostWrite`]. For data on its
+    /// way to [`MemoryLocation::Device`]: the device need not fetch it from the
+    /// host. There may be little such memory.
+    DeviceWrite,
     /// In the host's memory, fast for the host to read: for results.
     HostRead,
 }
@@ -237,7 +242,7 @@ impl<T: Element> Buffer<T> {
         let end = self.offset + (length * size_of::<T>()) as u64;
         self.device.activity().check(&self.memory, self.offset, end)?;
         if let Some(mapped) = self.mapped()
-            && self.memory.location() != MemoryLocation::HostWrite
+            && !matches!(self.memory.location(), MemoryLocation::HostWrite | MemoryLocation::DeviceWrite)
             && self.device.activity().while_idle(&self.memory, || copy(mapped, 0, length)).is_some()
         {
             return Ok(());

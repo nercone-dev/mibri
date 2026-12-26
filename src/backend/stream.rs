@@ -517,7 +517,7 @@ impl StreamAllocation {
             if location == MemoryLocation::Device {
                 allocate(&mut || (functions.allocate)(&mut address, bytes))?;
             } else {
-                let flags = if location == MemoryLocation::HostWrite { MAPPED | WRITE_COMBINED } else { MAPPED };
+                let flags = if location == MemoryLocation::HostRead { MAPPED } else { MAPPED | WRITE_COMBINED };
                 let mut host = null_mut();
                 allocate(&mut || (functions.allocate_host)(&mut host, bytes, flags))?;
                 mapped = NonNull::new(host.cast());

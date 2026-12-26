@@ -57,7 +57,10 @@ to the device's own queue comes between the pieces; other threads wait that long
 
 `MemoryLocation::Device` is the default and right for nearly everything. `HostWrite`
 is memory of the host that the device reads: for data that changes for each piece of
-work. It takes none of a graphics card's own memory. `HostRead` is for results that the host reads. Both are always mapped, and
+work. It takes none of a graphics card's own memory. `DeviceWrite` is memory of the card that the
+host writes to directly, where Vulkan offers it, and otherwise the same as `HostWrite`: for a
+moderate amount of data on its way into other memory of the card, which then has nothing left to
+fetch from the host. `HostRead` is for results that the host reads. All three are always mapped, and
 save a copy.
 
 `Device::import` gives the device memory that the host already has, such as a mapped
