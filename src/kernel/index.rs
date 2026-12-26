@@ -22,11 +22,10 @@ impl Global {
     }
 
     /// The number of invocations asked for, per axis. `u32::MAX` for a
-    /// dispatch whose size the device reads from a buffer.
+    /// dispatch whose size the device reads from a buffer. In shaders, the width
+    /// and height of the targets, and one.
     pub fn size() -> <UInt3 as KernelType>::Value {
-        Vector(std::array::from_fn(|axis| {
-            Expr::new(Builder::with(|b| b.emit(Scalar::U32, Op::Argument(axis as u32 * 4))))
-        }))
+        Vector(std::array::from_fn(|axis| Expr::new(Builder::with(|b| b.dispatch_size(axis as u8)))))
     }
 }
 

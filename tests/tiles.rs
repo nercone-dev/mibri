@@ -100,7 +100,9 @@ impl Moves {
 
     fn check<A: Number, B: Number, C: Number + std::fmt::Debug>(device: &Device, shape: TileShape) {
         const LINE: usize = 64;
-        let size = LINE * 32;
+        // Lines enough for the largest tile, however it lies.
+        let lines = shape.rows.max(shape.inner).max(shape.columns);
+        let size = LINE * lines.next_multiple_of(16) as usize;
         // The ends of the range of small integers, and small numbers of others.
         let element = |scalar: Scalar, i: usize| -> f64 {
             let mixed = (i * 2_654_435_761) >> 7;

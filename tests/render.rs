@@ -203,6 +203,211 @@ fn culling_follows_the_order_on_the_target() {
     });
 }
 
+/// Every pair of factors, on every channel, as the Vulkan specification defines
+/// them.
+#[test]
+fn factors_say_what_blending_takes() {
+    use BlendFactor::*;
+    const ALL: [BlendFactor; 10] = [
+        Zero,
+        One,
+        SourceColor,
+        OneMinusSourceColor,
+        SourceAlpha,
+        OneMinusSourceAlpha,
+        TargetColor,
+        OneMinusTargetColor,
+        TargetAlpha,
+        OneMinusTargetAlpha,
+    ];
+    let (new, old) = ([0.25f32, 0.5, 0.125, 0.75], [0.5f32, 0.25, 1.0, 0.375]);
+    let factor = |factor: BlendFactor, i: usize| match factor {
+        Zero => 0.0,
+        One => 1.0,
+        SourceColor => new[i],
+        OneMinusSourceColor => 1.0 - new[i],
+        SourceAlpha => new[3],
+        OneMinusSourceAlpha => 1.0 - new[3],
+        TargetColor => old[i],
+        OneMinusTargetColor => 1.0 - old[i],
+        TargetAlpha => old[3],
+        OneMinusTargetAlpha => 1.0 - old[3],
+    };
+    Devices::each(|device| {
+        let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+        // Those next to each other in the list, and each with itself: every
+        // factor on both sides.
+        for (i, source) in ALL.into_iter().enumerate() {
+            for target in [source, ALL[(i + 1) % ALL.len()], ALL[(i + 5) % ALL.len()]] {
+                let picture = Picture::target(device, 4, 4);
+                clear(device, &picture, old);
+                draw(device, &picture, &whole, new, DrawState::default().blend(Blend::Factors { source, target }));
+                let expected = std::array::from_fn(|i| new[i] * factor(source, i) + old[i] * factor(target, i));
+                Picture::read(&picture).expect(|_, _| expected, 1.0e-6);
+            }
+        }
+    });
+}
+
+/// What a format does not have is zero, and alpha one, also for the second of
+/// two triangles in one draw.
+#[test]
+fn blending_reads_the_alpha_that_is_missing() {
+    Devices::each(|device| {
+        for (format, size) in [(TextureFormat::R32Float, 1), (TextureFormat::RG32Float, 2)] {
+            let descriptor = TextureDescriptor::new(format, 4, 4).target();
+            let target = device.texture(descriptor).unwrap();
+            let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+            let state = DrawState::default()
+                .blend(Blend::Factors { source: BlendFactor::TargetAlpha, target: BlendFactor::SourceColor });
+            clear(device, &target, [0.0; 4]);
+            draw(device, &target, &[whole.clone(), whole].concat(), [0.5, 0.25, 0.0, 0.125], state);
+            let found: Vec<f32> = Picture::numbers(&target.read(0).unwrap());
+            // 0.5 * 1 + 0 * 0.5, then 0.5 * 1 + 0.5 * 0.5.
+            assert_eq!(found[..size], [0.75, 0.3125][..size], "{format:?}");
+        }
+    });
+}
+
+/// `Raw` has the layout of a buffer among the arguments.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, KernelType)]
+struct Raw {
+    address: u64,
+    length: u32,
+    padding: u32,
+}
+
+/// A body that takes other parameters than an earlier one with the same name is
+/// refused, however many draws there are: it would take numbers for addresses.
+#[test]
+fn draws_cannot_take_numbers_for_buffers() {
+    fn number() {
+        let value = Shader::argument::<Raw>().length.cast::<f32>();
+        mibri::kernel::Colors::finish(float4(value, value, value, value));
+    }
+    fn buffer() {
+        let value = View::<f32>::parameter(mibri::Access::Read).at(0u32.constant()).get();
+        mibri::kernel::Colors::finish(float4(value, value, value, value));
+    }
+    Devices::each(|device| {
+        let target = Picture::target(device, 8, 8);
+        let list = device.buffer_from(&corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0)).unwrap();
+        let shader = |body: fn()| {
+            let mut shader = Invocation::new(mibri::ir::Stage::Fragment, "raw", "tests/render.rs::raw");
+            shader.data(&Raw { address: 16, length: 1, padding: 0 });
+            shader.body(body);
+            shader
+        };
+        for (body, draws) in [(number as fn(), 1), (buffer as fn(), 3)] {
+            let mut commands = device.commands();
+            let result = commands.render(&Targets::new(&target, BLACK), |pass| {
+                (0..draws).try_for_each(|_| pass.draw(plain(&list), shader(body), DrawState::default(), 0..3, 0..1))
+            });
+            // The program that is known already may run, but nothing else.
+            if result.is_ok() {
+                commands.submit().unwrap();
+                Picture::read(&target).expect(|_, _| [1.0; 4], 0.0);
+            }
+        }
+    });
+}
+
+#[fragment]
+fn with_size() -> Float4 {
+    let size = Global::size();
+    float4(size.x as f32, size.y as f32, size.z as f32, 1.0)
+}
+
+#[test]
+fn shaders_know_the_size_of_their_targets() {
+    Devices::each(|device| {
+        let target = Picture::target(device, 16, 9);
+        let list = device.buffer_from(&corners([16, 9], &[[0.0, 0.0], [32.0, 0.0], [0.0, 18.0]], 0.5, 1.0)).unwrap();
+        for draws in [1, 2] {
+            let mut commands = device.commands();
+            commands
+                .render(&Targets::new(&target, BLACK), |pass| {
+                    (0..draws).try_for_each(|_| pass.draw(plain(&list), with_size(), DrawState::default(), 0..3, 0..1))
+                })
+                .unwrap();
+            commands.submit().unwrap();
+            Picture::read(&target).expect(|_, _| [16.0, 9.0, 1.0, 1.0], 0.0);
+        }
+    });
+}
+
+#[kernel]
+fn choose(shown: &[u32], draws: &mut [DrawArguments], indexed: &mut [IndexedDrawArguments]) {
+    let i = Global::id().x;
+    draws[i].vertices = 3;
+    draws[i].instances = shown[i];
+    draws[i].first_vertex = i * 3;
+    draws[i].first_instance = i;
+    indexed[i].indices = 3;
+    indexed[i].instances = shown[i];
+    indexed[i].first_index = i * 3;
+    indexed[i].vertex_offset = 1;
+    indexed[i].first_instance = i;
+}
+
+#[vertex]
+fn placed(corners: &[Float4]) -> (Float4, u32) {
+    (corners[Vertex::index()], Vertex::instance())
+}
+
+/// A kernel chooses what is drawn, and draws beyond the indices do nothing.
+#[test]
+fn buffers_say_what_is_drawn() {
+    const COUNT: u32 = 12;
+    Devices::each(|device| {
+        let size = [COUNT * 4, 4];
+        let target = Picture::target(device, size[0], size[1]);
+        // A triangle for each column of 4 x 4 pixels that covers most of it.
+        let places = |i: u32| {
+            let left = (i * 4) as f32;
+            [[left, 0.0], [left + 4.0, 0.0], [left, 4.0]]
+        };
+        let list: Vec<_> = (0..COUNT).flat_map(|i| corners(size, &places(i), 0.5, 1.0)).collect();
+        let shifted = [vec![Vector([f32::NAN; 4])], list.clone()].concat();
+        let shown: Vec<u32> = (0..COUNT).map(|i| (i % 3 != 1) as u32).collect();
+        let (corners, shifted) = (device.buffer_from(&list).unwrap(), device.buffer_from(&shifted).unwrap());
+        let indices = device.buffer_from(&(0..COUNT * 3).collect::<Vec<_>>()).unwrap();
+        let draws = device.buffer::<DrawArguments>(COUNT as usize).unwrap();
+        let indexed = device.buffer::<IndexedDrawArguments>(COUNT as usize).unwrap();
+        let shown_buffer = device.buffer_from(&shown).unwrap();
+        // The last two draws ask for indices that do not exist.
+        let few = indices.slice(..(COUNT as usize - 2) * 3);
+        let state = DrawState::default();
+        for is_indexed in [false, true] {
+            let mut commands = device.commands();
+            commands.dispatch(choose(&shown_buffer, &draws, &indexed), COUNT).unwrap();
+            let result = commands.render(&Targets::new(&target, BLACK), |pass| {
+                if is_indexed {
+                    pass.draw_indexed_indirect(placed(&shifted), show_number(), state, &few, &indexed)
+                } else {
+                    pass.draw_indirect(placed(&corners), show_number(), state, &draws)
+                }
+            });
+            if !device.info().indirect_draws {
+                assert!(matches!(result, Err(mibri::Error::Unavailable(_))));
+                continue;
+            }
+            result.unwrap();
+            commands.submit().unwrap();
+            let picture = Picture::read(&target);
+            for i in 0..COUNT {
+                let is_drawn = shown[i as usize] == 1 && !(is_indexed && i >= COUNT - 2);
+                let found = picture.at(i * 4, 0);
+                assert_eq!(found != [0.0; 4], is_drawn, "draw {i}, indexed: {is_indexed}: {found:?}");
+                if is_drawn {
+                    assert_eq!(found, [i as f32, 0.0, 0.0, 1.0], "draw {i}, indexed: {is_indexed}");
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn colours_are_blended_in_order() {
     Devices::each(|device| {
@@ -219,6 +424,7 @@ fn colours_are_blended_in_order() {
                 Blend::Over => new[i] + old[i] * (1.0 - new[3]),
                 Blend::Add => new[i] + old[i],
                 Blend::Multiply => new[i] * old[i],
+                Blend::Factors { .. } => unreachable!("not in the list"),
             });
             Picture::read(&target).expect(|_, _| expected, 1e-6);
         }
@@ -1213,5 +1419,90 @@ fn what_all_corners_agree_on_is_not_changed() {
         let texels = target.read(0).unwrap();
         let covered = texels.chunks(4).filter(|texel| texel[3] == 255 && texel[0] == 0).count();
         assert_eq!(covered, 0);
+    });
+}
+
+#[vertex]
+fn moved(corners: &[Float4], shift: Float2) -> (Float4, u32) {
+    let corner = corners[Vertex::index()];
+    let shift = shift * Vertex::instance() as f32;
+    (float4(corner.x + shift.x, corner.y + shift.y, corner.z, corner.w), Vertex::instance())
+}
+
+#[fragment]
+fn tinted(#[input] instance: u32, colors: &[Float4], paper: Texture2D) -> Float4 {
+    colors[instance] * paper.load(uint2(0, 0), 0)
+}
+
+/// Draws that differ in all that draws with the same shaders can differ in,
+/// each over the ones before.
+#[test]
+fn small_draws_keep_to_their_own_arguments() {
+    const SIZE: [u32; 2] = [90, 70];
+    Devices::each(|device| {
+        let paper = |level: u8| {
+            let texture = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1, 1)).unwrap();
+            texture.write(0, &[level, 255, level, 255]).unwrap();
+            texture
+        };
+        let papers = [paper(255), paper(0), paper(51)];
+        let mut seed = 1u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        for indexed in [false, true] {
+            let target = Picture::target(device, SIZE[0], SIZE[1]);
+            let mut expected = vec![[0.0f32; 4]; (SIZE[0] * SIZE[1]) as usize];
+            let mut commands = device.commands();
+            let record = |pass: &mut Pass<'_>| {
+                for number in 0..300 {
+                    let [x, y] = SIZE.map(|size| random(size - 10));
+                    let [w, h] = [1 + random(30), 1 + random(30)];
+                    let (left, top, right, bottom) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
+                    let places = [[left, top], [right, top], [left, bottom], [right, bottom]];
+                    // Corners at a place of their own in a buffer of their own.
+                    let first = random(5);
+                    let mut list = vec![Vector([f32::NAN; 4]); first as usize];
+                    list.extend(corners(SIZE, &places, 0.5, 1.0));
+                    let list = device.buffer_from(&list)?;
+                    let instances = random(3)..3;
+                    let step = [random(20) as f32, random(9) as f32];
+                    let shift = Float2::new(step[0] * 2.0 / SIZE[0] as f32, -step[1] * 2.0 / SIZE[1] as f32);
+                    let colors: Vec<_> =
+                        (0..3).map(|_| Vector([(); 4].map(|()| random(5) as f32 / 8.0))).collect::<Vec<Float4>>();
+                    let paper = number % papers.len();
+                    let scissor = [random(40), random(30), 20 + random(60), 20 + random(60)];
+                    pass.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+                    let shaders = (moved(&list, shift), tinted(&device.buffer_from(&colors)?, &papers[paper]));
+                    let state = DrawState::default().blend(Blend::Over);
+                    if indexed {
+                        let indices = [0, 1, 2, 2, 1, 3].map(|i| i + first);
+                        let gap = random(4) as usize;
+                        let all = device.buffer_from(&[vec![0; gap], indices.to_vec()].concat())?;
+                        pass.draw_indexed(shaders.0, shaders.1, state, &all.slice(gap..), instances.clone())?;
+                    } else {
+                        let state = state.topology(Topology::TriangleStrip);
+                        pass.draw(shaders.0, shaders.1, state, first..first + 4, instances.clone())?;
+                    }
+                    let level = [1.0, 0.0, 0.2][paper];
+                    for instance in instances {
+                        let new = colors[instance as usize].0;
+                        let new = [new[0] * level, new[1], new[2] * level, new[3]];
+                        let (dx, dy) = (step[0] as u32 * instance, step[1] as u32 * instance);
+                        for py in (y + dy).max(scissor[1])..(y + dy + h).min(scissor[1] + scissor[3]).min(SIZE[1]) {
+                            for px in (x + dx).max(scissor[0])..(x + dx + w).min(scissor[0] + scissor[2]).min(SIZE[0]) {
+                                let old = &mut expected[(py * SIZE[0] + px) as usize];
+                                *old = std::array::from_fn(|i| new[i] + old[i] * (1.0 - new[3]));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+            commands.render(&Targets::new(&target, BLACK), record).unwrap();
+            commands.submit().unwrap();
+            Picture::read(&target).expect(|x, y| expected[(y * SIZE[0] + x) as usize], 1.0e-4);
+        }
     });
 }

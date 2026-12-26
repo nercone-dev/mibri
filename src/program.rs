@@ -1,6 +1,6 @@
 use crate::backend::{Allocation, Resource};
 use crate::buffer::Buffer;
-use crate::device::WeakDevice;
+use crate::device::{Device, WeakDevice};
 use crate::error::{Error, Result};
 use crate::ir::{
     Access, BinaryOp, Builder, Builtin, CompareOp, HandleKind, Kernel, Op, Parameter, Scalar, Stage, Statement, Target,
@@ -63,7 +63,9 @@ pub struct Invocation {
     /// What lies in the block.
     parameters: Vec<Parameter>,
     pub(crate) resources: Vec<(Resource, Access)>,
-    devices: Vec<WeakDevice>,
+    /// The device of the arguments, and whether another one is among them.
+    device: Option<WeakDevice>,
+    is_mixed: bool,
     body: Arc<dyn Fn() + Send + Sync>,
     error: Option<String>,
 }
@@ -90,7 +92,8 @@ impl Invocation {
             block,
             parameters: Vec::with_capacity(4),
             resources: Vec::new(),
-            devices: Vec::new(),
+            device: None,
+            is_mixed: false,
             body: Arc::new(|| ()),
             error: None,
         }
@@ -192,8 +195,33 @@ impl Invocation {
             self.argument(*parameter, &other.block[start..start + parameter.size() as usize]);
         }
         self.resources.extend(other.resources.iter().cloned());
-        self.devices.extend(other.devices.iter().cloned());
+        self.is_mixed |= other.is_mixed;
+        match (&self.device, &other.device) {
+            (Some(own), Some(device)) => self.is_mixed |= !own.is_same(device),
+            (None, Some(device)) => self.device = Some(device.clone()),
+            (_, None) => {}
+        }
         self.constant(&other.key);
+    }
+
+    /// The same for a body that finds the arguments in memory: only the
+    /// program becomes a part of this one.
+    pub(crate) fn include_program(&mut self, other: &Self) {
+        self.constant(&(&other.key, &other.parameters));
+    }
+
+    pub(crate) fn parameters(&self) -> &[Parameter] {
+        &self.parameters
+    }
+
+    /// The argument block, whose header holds nothing yet, as whole vectors.
+    pub(crate) fn block(&self) -> Vec<[u32; 4]> {
+        let words = self.block.chunks(16).map(|chunk| {
+            let mut bytes = [0; 16];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            bytemuck::cast(bytes)
+        });
+        words.collect()
     }
 
     /// Says that the kernel reaches a buffer through a pointer, which keeps it
@@ -201,7 +229,7 @@ impl Invocation {
     pub fn uses<T: Element>(&mut self, buffer: &Buffer<T>, access: Access) {
         let range = Some((buffer.offset, buffer.offset + buffer.size()));
         self.resources.push((Resource::Memory { memory: buffer.memory.clone(), range }, access));
-        self.devices.push(buffer.device.downgrade());
+        self.belongs(&buffer.device);
     }
 
     /// Says that the kernel reaches a texture through a handle in a buffer.
@@ -213,7 +241,7 @@ impl Invocation {
                 self.resources.push((Resource::Memory { memory: descriptor.clone(), range: None }, Access::Read));
             }
         }
-        self.devices.push(texture.device.downgrade());
+        self.belongs(&texture.device);
     }
 
     /// Says that the kernel reaches a sampler through a handle in a buffer.
@@ -222,7 +250,21 @@ impl Invocation {
             SamplerStorage::Memory(memory) => (Resource::Memory { memory: memory.clone(), range: None }, Access::Read),
             storage => (Resource::Sampler(storage.clone()), Access::Read),
         });
-        self.devices.push(sampler.device.downgrade());
+        self.belongs(&sampler.device);
+    }
+
+    /// Notes the device of an argument.
+    fn belongs(&mut self, device: &Device) {
+        match &self.device {
+            Some(own) => self.is_mixed |= !own.is(device),
+            None => self.device = Some(device.downgrade()),
+        }
+    }
+
+    /// Whether this is the same program as another one, with arguments of the
+    /// same kinds: what was checked for one holds for the other.
+    pub(crate) fn is_like(&self, other: &Self) -> bool {
+        self.key == other.key && self.parameters == other.parameters
     }
 
     fn fail(&mut self, message: String) {
@@ -237,7 +279,7 @@ impl Invocation {
         if self.stage != stage {
             return Err(Error::Invalid(format!("{} is a {:?} program, not a {stage:?} one", self.name, self.stage)));
         }
-        if self.devices.iter().any(|d| !d.is(device)) {
+        if self.is_mixed || self.device.as_ref().is_some_and(|own| !own.is(device)) {
             return Err(Error::Invalid(format!("an argument of {} belongs to another device", self.name)));
         }
         Ok(())

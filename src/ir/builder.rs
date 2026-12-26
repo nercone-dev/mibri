@@ -87,9 +87,24 @@ pub struct Builder {
     precise: bool,
     /// Whether indices are compared to lengths.
     checked: bool,
+    /// Where arguments come from, if not from the argument block.
+    table: Option<ArgumentTable>,
+    /// What `Global::size` gives inside of a shader that is a part of a kernel.
+    size: Option<[ValueID; 3]>,
     errors: Vec<String>,
     /// No other builder has the same.
     serial: u64,
+}
+
+/// An argument block in memory, for a program that is a part of a kernel and
+/// has other arguments each time.
+#[derive(Clone, Debug)]
+pub(crate) struct ArgumentTable {
+    /// The address of the block, a `U64` value.
+    address: ValueID,
+    /// Bytes of it that parameters have taken.
+    end: u32,
+    parameters: Vec<Parameter>,
 }
 
 thread_local! {
@@ -142,6 +157,8 @@ impl Builder {
             limits: HashMap::new(),
             precise: false,
             checked: target.checked,
+            table: None,
+            size: None,
             errors: Vec::new(),
         };
         let restore = Restore(CURRENT.with(|current| current.borrow_mut().replace(builder)));
@@ -700,9 +717,56 @@ impl Builder {
         TileID(self.kernel.tiles.len() as u32 - 1)
     }
 
+    /// Runs `describe` with parameters that are read from the argument block at
+    /// this address instead of the kernel's own.
+    ///
+    /// # Safety
+    ///
+    /// There has to be a block for the parameters in `expected`, with the header,
+    /// and what it names has to be alive when the kernel runs. Whether `describe`
+    /// takes just these is checked.
+    pub(crate) unsafe fn with_arguments_at<R>(
+        address: ValueID,
+        expected: &[Parameter],
+        describe: impl FnOnce() -> R,
+    ) -> R {
+        let table = ArgumentTable { address, end: Kernel::HEADER, parameters: Vec::new() };
+        let before = Self::with(|b| b.table.replace(table));
+        let result = describe();
+        Self::with(|b| {
+            let table = std::mem::replace(&mut b.table, before);
+            if table.is_none_or(|table| table.parameters != expected) {
+                b.error("a shader takes other parameters than it was given arguments");
+            }
+        });
+        result
+    }
+
+    /// Runs `describe` as if this were the size of the dispatch.
+    pub(crate) fn with_size<R>(size: [ValueID; 3], describe: impl FnOnce() -> R) -> R {
+        let before = Self::with(|b| b.size.replace(size));
+        let result = describe();
+        Self::with(|b| b.size = before);
+        result
+    }
+
+    /// The invocations of the dispatch along an axis, or the size of the target.
+    pub fn dispatch_size(&mut self, axis: u8) -> ValueID {
+        match self.size {
+            Some(size) => size[axis as usize],
+            None => self.emit(Scalar::U32, Op::Argument(axis as u32 * 4)),
+        }
+    }
+
     /// Adds a parameter behind the others, whatever its offset is, and gives
     /// the offset it gets.
     fn parameter(&mut self, parameter: Parameter) -> u32 {
+        if let Some(table) = &mut self.table {
+            let parameter = parameter.after(table.end);
+            table.end = parameter.offset() + parameter.size();
+            table.parameters.push(parameter);
+            return parameter.offset();
+        }
         let parameter = parameter.after(self.kernel.argument_size);
         self.kernel.argument_size = parameter.offset() + parameter.size();
         self.kernel.parameters.push(parameter);
@@ -710,10 +774,23 @@ impl Builder {
     }
 
     /// Adds a buffer of elements of this size and alignment to the parameters
-    /// and gives its index and offset.
-    pub fn buffer_parameter(&mut self, element: u32, align: u32, access: Access) -> (u32, u32) {
+    /// and gives where its elements are and its offset.
+    pub fn buffer_parameter(&mut self, element: u32, align: u32, access: Access) -> (Root, u32) {
         let offset = self.parameter(Parameter::Buffer { offset: 0, element, align, access });
-        (self.kernel.parameters.len() as u32 - 1, offset)
+        let root = match self.table {
+            Some(_) => Root::Pointer(self.argument(Scalar::U64, offset)),
+            None => Root::Parameter(self.kernel.parameters.len() as u32 - 1),
+        };
+        (root, offset)
+    }
+
+    /// Reads a scalar of a parameter, at this byte offset.
+    pub fn argument(&mut self, scalar: Scalar, offset: u32) -> ValueID {
+        let Some(root) = self.table.as_ref().map(|table| Root::Pointer(table.address)) else {
+            return self.emit(scalar, Op::Argument(offset));
+        };
+        let index = self.u32(0);
+        self.emit(scalar, Op::Load(Address { root, base: None, index, stride: scalar.size(), offset, bound: None }))
     }
 
     /// Adds plain data to the parameters and gives its offset.
@@ -724,7 +801,7 @@ impl Builder {
     /// Adds a texture or sampler and gives its handle.
     pub fn handle_parameter(&mut self, kind: HandleKind) -> ValueID {
         let offset = self.parameter(Parameter::Handle { offset: 0, kind });
-        self.emit(Scalar::U64, Op::Argument(offset))
+        self.argument(Scalar::U64, offset)
     }
 
     /// Most blocks inside of each other. Whatever goes through a kernel does so

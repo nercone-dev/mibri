@@ -23,32 +23,32 @@ impl<T> Clone for Tile<T> {
 impl<T> Copy for Tile<T> {}
 
 impl<T: Number> Tile<T> {
-    fn new(shape: TileShape, role: TileUse, rows: u32, columns: u32) -> Self {
+    fn new(shape: TileShape, role: TileUse) -> Self {
         Builder::with(|b| {
             if !b.target().tiles.contains(&shape) {
                 b.error(format!("the device has no matrix unit for {shape:?}"));
             }
         });
-        let id = Builder::with(|b| b.tile(TileVariable { scalar: T::SCALAR, rows, columns, role }));
+        let id = Builder::with(|b| b.tile(TileVariable { shape, role }));
         Self { id, of: PhantomData }
     }
 
     /// The left factor of products of this shape.
     pub fn a(shape: TileShape) -> Self {
         Self::expect(shape.a);
-        Self::new(shape, TileUse::A, shape.rows, shape.inner)
+        Self::new(shape, TileUse::A)
     }
 
     /// The right factor of products of this shape.
     pub fn b(shape: TileShape) -> Self {
         Self::expect(shape.b);
-        Self::new(shape, TileUse::B, shape.inner, shape.columns)
+        Self::new(shape, TileUse::B)
     }
 
     /// The sum of products of this shape, zero at first.
     pub fn accumulator(shape: TileShape) -> Self {
         Self::expect(shape.accumulator);
-        let tile = Self::new(shape, TileUse::Accumulator, shape.rows, shape.columns);
+        let tile = Self::new(shape, TileUse::Accumulator);
         tile.clear();
         tile
     }
@@ -130,20 +130,14 @@ impl<T: Number> Tile<T> {
         Builder::with(|b| b.push(Statement::TileStore { tile: self.id, place, stride, transposed }));
     }
 
-    /// `self += a * b`
+    /// `self += a * b`, for tiles that were made for the same shape.
     ///
     /// Sums of integers wrap around.
     pub fn add_product<A: Number, B: Number>(self, a: Tile<A>, b: Tile<B>) {
         Builder::with(|builder| {
-            let tile = |id: TileID| builder.kernel().tiles[id.0 as usize];
-            let (sum, left, right) = (tile(self.id), tile(a.id), tile(b.id));
-            let exists = builder.target().tiles.iter().any(|shape| {
-                (shape.a, shape.b, shape.accumulator) == (left.scalar, right.scalar, sum.scalar)
-                    && [shape.rows, shape.inner] == [left.rows, left.columns]
-                    && [shape.inner, shape.columns] == [right.rows, right.columns]
-            });
-            if !exists {
-                builder.error("the device has no matrix unit for a product of these tiles");
+            let shape = |id: TileID| builder.kernel().tiles[id.0 as usize].shape;
+            if shape(a.id) != shape(self.id) || shape(b.id) != shape(self.id) {
+                builder.error("the tiles belong to products of different shapes");
             }
             builder.push(Statement::TileMultiply { accumulator: self.id, a: a.id, b: b.id });
         });

@@ -1,5 +1,6 @@
 use super::Frame;
 use super::analysis::{Analysis, Shape};
+use super::tile::NativeTile;
 use crate::ir::*;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::V128Imm;
@@ -53,6 +54,8 @@ pub(super) struct Emitter<'a, 'b> {
     values: Vec<Option<Data>>,
     locals: Vec<LocalSlot>,
     shared: Vec<u32>,
+    /// Offsets in the context.
+    tiles: Vec<u32>,
     loops: Vec<Loop>,
     /// The ends of the blocks around the current statement.
     ends: Vec<Label>,
@@ -197,6 +200,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             values: vec![None; kernel.values.len()],
             locals: Vec::new(),
             shared,
+            tiles: Vec::new(),
             loops: Vec::new(),
             ends: Vec::new(),
             alive: None,
@@ -357,6 +361,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
             };
             self.locals.push(slot);
+        }
+        for tile in &self.kernel.tiles {
+            let offset = self.context_size.next_multiple_of(64);
+            self.context_size = offset + NativeTile::size(tile);
+            self.tiles.push(offset);
         }
     }
 
@@ -644,12 +653,65 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard => {
                 unreachable!("textures are memory for this backend, and shaders are parts of kernels")
             }
-            Statement::TileZero(_)
-            | Statement::TileLoad { .. }
-            | Statement::TileStore { .. }
-            | Statement::TileMultiply { .. } => unreachable!("this backend offers no tiles"),
+            Statement::TileZero(tile) => {
+                let tile = self.tile(*tile);
+                self.call_host(NativeTile::clear(), &[tile]);
+            }
+            Statement::TileLoad { tile, place, stride, transposed } => {
+                self.move_tile(*tile, place, *stride, *transposed, true);
+            }
+            Statement::TileStore { tile, place, stride, transposed } => {
+                self.move_tile(*tile, place, *stride, *transposed, false);
+            }
+            Statement::TileMultiply { accumulator, a, b } => {
+                let tiles = [accumulator, a, b].map(|tile| self.tile(*tile));
+                self.call_host(NativeTile::multiply(), &tiles);
+            }
         }
         Next::Statement
+    }
+
+    fn tile(&mut self, id: TileID) -> Value {
+        self.b.ins().iadd_imm_s(self.context, self.tiles[id.0 as usize] as i64)
+    }
+
+    /// Loads or stores a tile, with what the first lane says: all have to say the
+    /// same.
+    fn move_tile(&mut self, id: TileID, place: &TilePlace, stride: ValueID, transposed: bool, is_load: bool) {
+        let kind = &self.kernel.tiles[id.0 as usize];
+        let memory = match place {
+            TilePlace::Buffer(address) => {
+                let root = match address.root {
+                    Root::Pointer(pointer) => self.first_lane(pointer),
+                    Root::Parameter(_) => match self.root(address) {
+                        Data::Uniform(value) => value,
+                        _ => unreachable!("a parameter is the same in all lanes"),
+                    },
+                };
+                let base = address.base.map(|base| self.first_lane(base));
+                let index = self.first_lane(address.index);
+                self.element(address, root, base, index)
+            }
+            TilePlace::Shared { id, index } => {
+                let (scalar, base) = self.shared_array(*id);
+                let index = self.first_lane(*index);
+                self.array_element(base, index, scalar.size())
+            }
+        };
+        let stride = self.first_lane(stride);
+        let stride = self.b.ins().uextend(types::I64, stride);
+        let tile = self.tile(id);
+        self.call_host(NativeTile::transfer(kind, is_load, transposed), &[tile, memory, stride]);
+    }
+
+    fn first_lane(&mut self, id: ValueID) -> Value {
+        match self.uniform(id) {
+            Some(value) => value,
+            None => {
+                let parts = self.varying(id);
+                self.lane(self.kernel.scalar(id), &parts, 0)
+            }
+        }
     }
 
     fn leave_loop(&mut self, is_break: bool) -> Next {

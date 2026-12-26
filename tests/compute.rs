@@ -500,3 +500,16 @@ fn hosts_and_queues_work_at_the_same_time() {
         });
     });
 }
+
+/// The longest times are no shorter than others.
+#[test]
+fn waits_can_be_very_long() {
+    Devices::each(|device| {
+        let values = device.buffer::<u32>(1 << 20).unwrap();
+        for seconds in [3600, 1 << 40, u64::MAX] {
+            let mut commands = device.commands();
+            commands.fill(&values, 7).unwrap().fill(&values, seconds as u32 | 1).unwrap();
+            commands.submit().unwrap().wait_for(std::time::Duration::from_secs(seconds)).unwrap();
+        }
+    });
+}

@@ -11,7 +11,7 @@ use crate::render::PipelineState;
 use crate::texture::{Sampler, SamplerDescriptor, Texture, TextureDescriptor};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -92,6 +92,11 @@ pub struct DeviceInfo {
     ///
     /// [`Filter::Linear`]: crate::Filter::Linear
     pub float32_filter: bool,
+    /// Whether a buffer can say what is drawn ([`Pass::draw_indirect`]), which
+    /// takes rendering hardware.
+    ///
+    /// [`Pass::draw_indirect`]: crate::render::Pass::draw_indirect
+    pub indirect_draws: bool,
 }
 
 /// How a device is opened.
@@ -163,16 +168,55 @@ pub enum QueueKind {
     Copy,
 }
 
+/// Hashes the keys of programs, which every dispatch and draw looks up. They
+/// come from the program itself, so nobody makes them collide on purpose.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl KeyHasher {
+    fn add(&mut self, word: u64) {
+        // An odd number whose bits have no pattern: the golden ratio.
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u32(&mut self, number: u32) {
+        self.add(number as u64);
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        self.add(number);
+    }
+
+    fn write_usize(&mut self, number: usize) {
+        self.add(number as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        // The table looks at the highest and at the lowest bits.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
 /// Values that are made once for each key and kept, up to a number of them.
 struct Known<K, V> {
     /// With the time each was last asked for.
-    values: Mutex<(u64, HashMap<K, (u64, V)>)>,
+    values: Mutex<(u64, HashMap<K, (u64, V), BuildHasherDefault<KeyHasher>>)>,
     most: usize,
 }
 
 impl<K: Clone + Eq + Hash, V: Clone> Known<K, V> {
     fn new(most: usize) -> Self {
-        Self { values: Mutex::new((0, HashMap::new())), most: most.max(1) }
+        Self { values: Mutex::new((0, HashMap::default())), most: most.max(1) }
     }
 
     fn find(&self, key: &K) -> Option<V> {
@@ -344,6 +388,10 @@ pub(crate) struct WeakDevice(Weak<Inner>);
 impl WeakDevice {
     pub fn is(&self, device: &Device) -> bool {
         std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&device.0))
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
     }
 }
 

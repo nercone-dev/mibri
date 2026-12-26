@@ -1,5 +1,5 @@
 use super::{Bits, Expr, Place, PlaceBase};
-use crate::ir::{Builder, Constant, Op, Scalar, ValueID};
+use crate::ir::{Builder, Constant, Scalar, ValueID};
 use crate::program::Invocation;
 use half::f16;
 
@@ -77,7 +77,7 @@ pub trait Argument: KernelType {
         let leaves = Self::leaf_list();
         let ids: Vec<_> = Builder::with(|b| {
             let offset = b.data_parameter(size_of::<Self>() as u32, align_of::<Self>() as u32);
-            leaves.iter().map(|leaf| b.emit(leaf.scalar, Op::Argument(offset + leaf.offset))).collect()
+            leaves.iter().map(|leaf| b.argument(leaf.scalar, offset + leaf.offset)).collect()
         });
         // SAFETY: the caller of the kernel gave a value of the type.
         unsafe { Self::from_leaves(&ids) }

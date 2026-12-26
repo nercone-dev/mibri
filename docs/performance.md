@@ -25,6 +25,8 @@ of them. What decides is mostly how a kernel uses memory.
   again.
 - **Use the algorithms.** `MatMul` uses the matrix units of the device. `Tile` gives
   kernels of your own the same units.
+- **Read into memory that you have.** `Buffer::read` makes a new vector each time, and the system takes
+  longer to give its pages than the copy takes. `Buffer::read_into` can be many times as fast.
 - **Keep textures in one atlas or array, and draws in one call,** where nothing changes between
   them: instances cost next to nothing, a draw of its own about a microsecond.
 - **Measure after a second of work.** Graphics cards raise their clocks under load, and
@@ -77,9 +79,10 @@ default 8 on the CPU (`DeviceOptions::cpu_subgroup_size`).
 
 | | Shapes (rows x inner x columns) |
 |---|---|
-| Metal | 8 x 8 x 8 of `f32` or `f16` |
+| Metal | 8 x 8 x 8 of `f32` or `f16`. From the M5 on also 32 x 32 x 32 of `f16`, and of `i8` and `u8` with sums of 32 bits, and 16 x 32 x 32 of `f32`, which are much faster (macOS 26.2 or newer) |
 | Vulkan | What the driver reports (`VK_KHR_cooperative_matrix`), of floats and 8-bit integers |
 | HIP on AMD's gfx1200 and gfx1201 | 16 x 16 x 16 of `f16` with sums of `f32`, and of `i8` with sums of `i32` |
+| CPU with AVX2 and FMA, or AArch64 | 12 x 64 x 32 of `f32`, and of `f16` with sums of `f32` |
 | CUDA from `sm_80` on | 16 x 16 x 8 of `f16` with sums of `f32`, and 16 x 32 x 8 of `i8` with sums of `i32` |
 
 There may be none, and shapes need not be cubes. Tiles are loaded fastest if the numbers that
@@ -100,7 +103,9 @@ Metal and Vulkan draw with the rendering hardware. On CPU, CUDA and HIP a raster
 written as kernels does the work. It is made for correct pictures on every device and
 is well suited to offline pictures, pages and tests; for a game choose Metal or Vulkan. On the CPU a
 draw costs what it covers. On CUDA and HIP each draw also looks at every tile inside of its scissor,
-so narrow scissors help there. A draw
+so narrow scissors help there. Small draws with the same shaders and
+state that follow each other are done together, whatever their arguments are: sort them by shaders where
+the order allows it. A draw
 with many triangles needs memory for them, and takes several steps when
 `DeviceOptions::raster_memory` is not enough.
 

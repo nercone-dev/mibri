@@ -28,6 +28,15 @@ two kernels:
    through them in order, tests coverage and depth, runs the fragment shader and blends. Colours
    stay in registers until the tile is done.
 
+Draws after each other that have the same shaders and state, and few triangles, are one batch
+(`Rasterizer::draw_together`). What differs between them is in a table (`Member`): scissor, vertices,
+instances, and the argument blocks of the shaders. The shaders read their arguments from there
+(`Builder::with_arguments_at`), without knowing it. What a shader takes from there is compared with the
+arguments it was given, as for every kernel: otherwise a number could be taken for an address. Each batch looks at all tiles, so 10,000 small draws
+took 2.1 s with HIP on an RX 9060 XT, and take 0.04 s in one batch. Draws that take turns with others
+gain nothing. A kernel for several pairs of shaders at once would help them, but each
+new combination would have to be compiled, which HIP needs half a second for.
+
 Because each tile belongs to one workgroup and takes its triangles in order, blending
 needs no atomics and has the order the API promises. Invocations are arranged so that four
 lanes are always a square of pixels, which gives derivatives.
@@ -73,6 +82,11 @@ Decisions:
   after the other is best for a processor, but took a GPU nearly three times as long as one word of
   the summary for each lane. Choosing between them in the kernel, by the number of triangles, was
   slower on a GPU than always taking the second.
+
+Indirect draws need rendering hardware (`DeviceInfo::indirect_draws`). The rasterizer has to know the
+number of triangles when it makes its scratch memory and decides how many batches there are.
+Where they exist, a kernel limits the indices to the buffer before the pass (`Pass::limit`), because
+no driver has to check them.
 
 It aims at right pictures. On a large GPU it draws tens of millions of small triangles each
 second, one order of magnitude below the hardware.

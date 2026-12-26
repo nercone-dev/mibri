@@ -403,11 +403,23 @@ impl Texels {
             });
             value.abs().compare(CompareOp::Lt, 65520.0).select::<f32>(rounded, value * f32::INFINITY)
         };
-        match format {
+        let rounded: Value<Float4> = match format {
             _ if format.is_srgb() => color.xyz().map(Self::round_srgb).extend(step(color.w())),
             _ if format.is_unorm() => color.map(step),
             TextureFormat::R16Float | TextureFormat::RG16Float | TextureFormat::RGBA16Float => color.map(half),
             _ => color,
+        };
+        // Channels that the format does not have.
+        let (zero, one) = (0.0f32.constant(), 1.0f32.constant());
+        match format {
+            TextureFormat::R8Unorm
+            | TextureFormat::R16Float
+            | TextureFormat::R32Float
+            | TextureFormat::Depth32Float => Vector([rounded.x(), zero, zero, one]),
+            TextureFormat::RG8Unorm | TextureFormat::RG16Float | TextureFormat::RG32Float => {
+                Vector([rounded.x(), rounded.y(), zero, one])
+            }
+            _ => rounded,
         }
     }
 

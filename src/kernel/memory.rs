@@ -428,9 +428,9 @@ impl<T: KernelType> View<T> {
         T: Element,
     {
         Builder::with(|b| {
-            let (index, offset) = b.buffer_parameter(size_of::<T>() as u32, align_of::<T>() as u32, access);
-            let length = b.emit(Scalar::U32, Op::Argument(offset + 8));
-            Self::new(b, ViewRoot::Buffer(Root::Parameter(index)), length)
+            let (root, offset) = b.buffer_parameter(size_of::<T>() as u32, align_of::<T>() as u32, access);
+            let length = b.argument(Scalar::U32, offset + 8);
+            Self::new(b, ViewRoot::Buffer(root), length)
         })
     }
 

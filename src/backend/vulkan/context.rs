@@ -130,6 +130,8 @@ pub struct Abilities {
     pub import_alignment: u64,
     float_atomics: [bool; 2],
     full_indices: bool,
+    /// Indirect draws that one command does.
+    pub draws_at_once: u32,
     /// Whether descriptors can change while work runs that does not use them.
     updates_unused: bool,
 }
@@ -289,6 +291,7 @@ impl Abilities {
                 float16,
                 atomic64: has(v12.shader_buffer_int64_atomics) && has(v12.shader_shared_int64_atomics),
                 float32_filter: TextureFormat::ALL.iter().filter(|format| format.is_float32()).all(filters),
+                indirect_draws: has(core.draw_indirect_first_instance),
             };
             let mut tiles = Vec::new();
             if has(matrix.cooperative_matrix) {
@@ -370,6 +373,7 @@ impl Abilities {
                 import_alignment: import.min_imported_host_pointer_alignment,
                 float_atomics,
                 full_indices: has(core.full_draw_index_uint32),
+                draws_at_once: if has(core.multi_draw_indirect) { limits.max_draw_indirect_count.max(1) } else { 1 },
                 updates_unused: has(v12.descriptor_binding_update_unused_while_pending),
             })
         }
@@ -558,6 +562,8 @@ impl Context {
                 .shader_float64(info.float64)
                 .shader_storage_image_read_without_format(true)
                 .shader_storage_image_write_without_format(true)
+                .draw_indirect_first_instance(info.indirect_draws)
+                .multi_draw_indirect(abilities.draws_at_once > 1)
                 .full_draw_index_uint32(abilities.full_indices);
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default()

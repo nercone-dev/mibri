@@ -150,7 +150,7 @@ impl<'a> Validator<'a> {
                 self.tile(tile)?;
             }
             Statement::TileLoad { tile, place, stride, .. } | Statement::TileStore { tile, place, stride, .. } => {
-                let scalar = self.tile(tile)?.scalar;
+                let scalar = self.tile(tile)?.scalar();
                 self.expect(*stride, Scalar::U32)?;
                 match place {
                     TilePlace::Buffer(address) => self.address(address)?,
@@ -160,7 +160,7 @@ impl<'a> Validator<'a> {
             Statement::TileMultiply { accumulator, a, b } => {
                 let (c, a, b) = (self.tile(accumulator)?, self.tile(a)?, self.tile(b)?);
                 let roles = (c.role, a.role, b.role) == (TileUse::Accumulator, TileUse::A, TileUse::B);
-                if !roles || a.rows != c.rows || b.columns != c.columns || a.columns != b.rows {
+                if !roles || a.shape != c.shape || b.shape != c.shape {
                     return Err("the tiles of a product do not fit together".to_owned());
                 }
             }

@@ -184,12 +184,50 @@ fn sorted_pairs_keep_the_order_of_equal_keys() {
 struct Matrix;
 
 impl Matrix {
+    fn check_shapes(transposed: [bool; 2]) {
+        Devices::each(|device| {
+            for [rows, inner, columns] in [
+                [1, 1, 1],
+                [3, 5, 7],
+                [16, 16, 16],
+                [32, 48, 64],
+                [33, 17, 65],
+                [100, 300, 90],
+                [1, 200, 129],
+                [130, 70, 1],
+                [5, 257, 17],
+                [1030, 20, 34],
+                [2, 130, 300],
+                [70, 64, 3],
+                [97, 96, 113],
+                [8, 700, 40],
+                [1, 1100, 9],
+                // Enough for several tiles in each subgroup.
+                [1040, 35, 1050],
+            ] {
+                let shape = MatMul::new(rows, inner, columns).transposed(transposed[0], transposed[1]);
+                let [a, b, c] = shape.strides;
+                let strided = shape.strides(a + 3, b + 1, c + 5).accumulate();
+                for shape in [shape, strided] {
+                    Self::check::<f32, f32>(device, shape, |v| v);
+                    Self::check::<f16, f32>(device, shape, |v| v);
+                    Self::check::<f16, f16>(device, shape, f16::to_f32);
+                }
+            }
+        });
+    }
+
     fn product(shape: &MatMul, a: &[f32], b: &[f32], c: &[f32]) -> Vec<f32> {
         let mut out = c.to_vec();
         let [a_stride, b_stride, c_stride] = shape.strides.map(|s| s as usize);
+        let place = |transposed: bool, row: usize, column: usize, stride: usize| {
+            if transposed { column * stride + row } else { row * stride + column }
+        };
+        let left = |r, k| a[place(shape.transposed[0], r, k, a_stride)];
+        let right = |k, c| b[place(shape.transposed[1], k, c, b_stride)];
         for r in 0..shape.rows as usize {
             for col in 0..shape.columns as usize {
-                let sum: f32 = (0..shape.inner as usize).map(|k| a[r * a_stride + k] * b[k * b_stride + col]).sum();
+                let sum: f32 = (0..shape.inner as usize).map(|k| left(r, k) * right(k, col)).sum();
                 let place = &mut out[r * c_stride + col];
                 *place = if shape.accumulate { *place + sum } else { sum };
             }
@@ -203,7 +241,9 @@ impl Matrix {
             Numbers::list((rows * stride) as usize, |n| ((n >> shift) % 5) as f32 - 2.0)
         };
         let [a_stride, b_stride, c_stride] = shape.strides;
-        let (a, b, c) = (list(shape.rows, a_stride, 3), list(shape.inner, b_stride, 9), list(shape.rows, c_stride, 20));
+        let a_lines = if shape.transposed[0] { shape.inner } else { shape.rows };
+        let b_lines = if shape.transposed[1] { shape.columns } else { shape.inner };
+        let (a, b, c) = (list(a_lines, a_stride, 3), list(b_lines, b_stride, 9), list(shape.rows, c_stride, 20));
         fn upload<T: mibri::kernel::Float>(device: &Device, list: &[f32]) -> Buffer<T> {
             device.buffer_from(&list.iter().map(|v| T::from_f64(*v as f64)).collect::<Vec<T>>()).unwrap()
         }
@@ -220,30 +260,26 @@ impl Matrix {
     }
 }
 
+/// Tests of their own for each way the factors are stored, as compiling takes
+/// most of the time.
 #[test]
 fn matrix_products() {
-    Devices::each(|device| {
-        for [rows, inner, columns] in [
-            [1, 1, 1],
-            [3, 5, 7],
-            [16, 16, 16],
-            [32, 48, 64],
-            [33, 17, 65],
-            [100, 300, 90],
-            [1, 200, 129],
-            [130, 70, 1],
-            [5, 257, 17],
-            [1030, 20, 34],
-        ] {
-            let shape = MatMul::new(rows, inner, columns);
-            let strided = shape.strides(inner + 3, columns + 1, columns + 5).accumulate();
-            for shape in [shape, strided] {
-                Matrix::check::<f32, f32>(device, shape, |v| v);
-                Matrix::check::<f16, f32>(device, shape, |v| v);
-                Matrix::check::<f16, f16>(device, shape, f16::to_f32);
-            }
-        }
-    });
+    Matrix::check_shapes([false, false]);
+}
+
+#[test]
+fn matrix_products_with_a_transposed_left_factor() {
+    Matrix::check_shapes([true, false]);
+}
+
+#[test]
+fn matrix_products_with_a_transposed_right_factor() {
+    Matrix::check_shapes([false, true]);
+}
+
+#[test]
+fn matrix_products_with_both_factors_transposed() {
+    Matrix::check_shapes([true, true]);
 }
 
 #[test]
@@ -258,6 +294,11 @@ fn mistakes_are_errors() {
         assert!(square.record(&mut commands, &large, &large, &small).is_err());
         assert!(square.record(&mut commands, &large, &other, &large).is_err());
         assert!(square.strides(3, 4, 4).record(&mut commands, &large, &large, &other).is_err());
+        // Two rows of eight are eight columns of two.
+        let flat = MatMul::new(2, 8, 2);
+        assert!(flat.transposed(true, false).strides(1, 2, 2).record(&mut commands, &large, &large, &other).is_err());
+        assert!(flat.transposed(true, true).record(&mut commands, &large, &large, &other).is_ok());
+        assert!(flat.transposed(true, true).record(&mut commands, &small, &large, &other).is_err());
         assert!(square.record(&mut commands, &large, &large, &other).is_ok());
         assert!(Scan::inclusive(Operation::Sum).record(&mut commands, &small, &large).is_err());
         assert!(Sort::ascending().record_pairs(&mut commands, &small, &large).is_err());

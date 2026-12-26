@@ -13,7 +13,10 @@ use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, Qu
 use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Scalar, Target, TextureModel, TileShape};
 use crate::memory::MemoryStatus;
-use crate::render::{Blend, Cull, DepthCompare, Load, PipelineState, RenderPass, Topology, Vertices};
+use crate::render::{
+    BlendFactor, Cull, DepthCompare, DrawArguments, IndexedDrawArguments, Load, PipelineState, RenderPass, Topology,
+    Vertices,
+};
 use crate::texture::{
     AddressMode, Filter, SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureFormat, TextureKind,
     TextureMemory, TextureRegion, TextureStorage,
@@ -22,14 +25,16 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::sel;
-use objc2_foundation::{NSError, NSObjectProtocol, NSPageSize, NSRange, NSString};
+use objc2_foundation::{
+    NSError, NSObjectProtocol, NSOperatingSystemVersion, NSPageSize, NSProcessInfo, NSRange, NSString,
+};
 use objc2_metal::*;
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Object<T> = Retained<ProtocolObject<T>>;
 
@@ -187,6 +192,10 @@ unsafe impl Send for Context {}
 unsafe impl Sync for Context {}
 
 impl Context {
+    /// The language of kernels, and of those with tensors.
+    const VERSION: MTLLanguageVersion = MTLLanguageVersion::Version3_2;
+    const TENSOR_VERSION: MTLLanguageVersion = MTLLanguageVersion::Version4_0;
+
     const FILL: &'static str = "#include <metal_stdlib>
 kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buffer(3)]],
                        uint i [[thread_position_in_grid]]) { to[i] = value; }";
@@ -195,14 +204,14 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
         error.localizedDescription().to_string()
     }
 
-    fn library(&self, name: &str, source: &str) -> Result<Object<dyn MTLLibrary>> {
+    fn library(&self, name: &str, source: &str, version: MTLLanguageVersion) -> Result<Object<dyn MTLLibrary>> {
         let options = MTLCompileOptions::new();
         // Kernels say themselves what may be contracted or reordered.
         options.setMathMode(MTLMathMode::Safe);
         options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
         // Equal positions of two pipelines give equal depths.
         options.setPreserveInvariance(true);
-        options.setLanguageVersion(MTLLanguageVersion::Version3_2);
+        options.setLanguageVersion(version);
         self.device.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options)).map_err(|error| {
             Error::Compile { backend: BackendKind::Metal, kernel: name.to_owned(), message: Self::message(&error) }
         })
@@ -216,8 +225,14 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
         })
     }
 
-    fn compute(&self, name: &str, source: &str, entry: &str) -> Result<Object<dyn MTLComputePipelineState>> {
-        let library = self.library(name, source)?;
+    fn compute(
+        &self,
+        name: &str,
+        source: &str,
+        entry: &str,
+        version: MTLLanguageVersion,
+    ) -> Result<Object<dyn MTLComputePipelineState>> {
+        let library = self.library(name, source, version)?;
         let function = Self::function(&library, entry)?;
         self.device.newComputePipelineStateWithFunction_error(&function).map_err(|error| Error::Compile {
             backend: BackendKind::Metal,
@@ -231,7 +246,7 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
             return Ok(fill);
         }
         // A failure is not kept: there may be room for it the next time.
-        let fill = self.compute("fill", Self::FILL, "mibri_fill")?;
+        let fill = self.compute("fill", Self::FILL, "mibri_fill", Self::VERSION)?;
         Ok(self.fill.get_or_init(|| fill))
     }
 
@@ -271,6 +286,38 @@ impl MetalBackend {
         has_math_modes && device.supportsFamily(MTLGPUFamily::Metal3) && device.supportsFamily(MTLGPUFamily::Apple7)
     }
 
+    /// Every GPU multiplies SIMD-group matrices. Those from the M5 and A19 on
+    /// have matrix units, which are many times as fast.
+    fn tiles(device: &ProtocolObject<dyn MTLDevice>) -> Vec<TileShape> {
+        let floats = [(Scalar::F32, Scalar::F32), (Scalar::F16, Scalar::F32), (Scalar::F16, Scalar::F16)];
+        let integers = [(Scalar::I8, Scalar::I32), (Scalar::U8, Scalar::U32)];
+        let shapes = |[rows, inner, columns]: [u32; 3], scalars: &[(Scalar, Scalar)]| -> Vec<TileShape> {
+            let shape = |(a, accumulator)| TileShape { rows, inner, columns, a, b: a, accumulator };
+            scalars.iter().copied().map(shape).collect()
+        };
+        let mut tiles = shapes([8; 3], &floats);
+        if Self::has_tensors(device) {
+            // Sums of `f32` from factors of `f32` in larger tiles take more
+            // registers than there are.
+            tiles.extend(shapes([16, 32, 32], &floats[..1]));
+            tiles.extend(shapes([32; 3], &floats[1..]));
+            tiles.extend(shapes([32; 3], &integers));
+            // Metal also allows 16 x 32 x 16. An M5 gave wrong sums of `i8` with
+            // it, and is faster with SIMD-group matrices for others.
+        }
+        tiles
+    }
+
+    /// Whether kernels can use the matrix units. Their operations come as source
+    /// code with the system, which was only seen to be there on macOS. Factors
+    /// that a kernel has loaded itself are allowed from 26.2 on.
+    fn has_tensors(device: &ProtocolObject<dyn MTLDevice>) -> bool {
+        let version = NSOperatingSystemVersion { majorVersion: 26, minorVersion: 2, patchVersion: 0 };
+        cfg!(target_os = "macos")
+            && device.supportsFamily(MTLGPUFamily::Apple10)
+            && NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(version)
+    }
+
     fn describe(index: usize, device: &ProtocolObject<dyn MTLDevice>) -> DeviceInfo {
         let unified = device.hasUnifiedMemory();
         let size = device.maxThreadsPerThreadgroup();
@@ -289,6 +336,7 @@ impl MetalBackend {
             float16: true,
             atomic64: false,
             float32_filter: device.supports32BitFloatFiltering(),
+            indirect_draws: true,
         }
     }
 
@@ -304,8 +352,6 @@ impl MetalBackend {
         autoreleasepool(|_| {
             let device = Self::devices().into_iter().nth(index).filter(|device| Self::is_supported(device));
             let device = device.ok_or_else(|| Error::Unavailable(format!("there is no Metal device {index}")))?;
-            let tile =
-                |a: Scalar, accumulator: Scalar| TileShape { rows: 8, inner: 8, columns: 8, a, b: a, accumulator };
             let target = Target {
                 backend: BackendKind::Metal,
                 checked,
@@ -316,11 +362,7 @@ impl MetalBackend {
                 exact_fma: true,
                 own_reductions: false,
                 float_atomics: true,
-                tiles: vec![
-                    tile(Scalar::F32, Scalar::F32),
-                    tile(Scalar::F16, Scalar::F32),
-                    tile(Scalar::F16, Scalar::F16),
-                ],
+                tiles: Self::tiles(&device),
                 tile_alignment: 1,
                 max_groups: [u32::MAX; 3],
                 max_invocations: None,
@@ -352,6 +394,21 @@ impl MetalBackend {
             TextureFormat::RG32Float => MTLPixelFormat::RG32Float,
             TextureFormat::RGBA32Float => MTLPixelFormat::RGBA32Float,
             TextureFormat::Depth32Float => MTLPixelFormat::Depth32Float,
+        }
+    }
+
+    fn blend_factor(factor: BlendFactor) -> MTLBlendFactor {
+        match factor {
+            BlendFactor::Zero => MTLBlendFactor::Zero,
+            BlendFactor::One => MTLBlendFactor::One,
+            BlendFactor::SourceColor => MTLBlendFactor::SourceColor,
+            BlendFactor::OneMinusSourceColor => MTLBlendFactor::OneMinusSourceColor,
+            BlendFactor::SourceAlpha => MTLBlendFactor::SourceAlpha,
+            BlendFactor::OneMinusSourceAlpha => MTLBlendFactor::OneMinusSourceAlpha,
+            BlendFactor::TargetColor => MTLBlendFactor::DestinationColor,
+            BlendFactor::OneMinusTargetColor => MTLBlendFactor::OneMinusDestinationColor,
+            BlendFactor::TargetAlpha => MTLBlendFactor::DestinationAlpha,
+            BlendFactor::OneMinusTargetAlpha => MTLBlendFactor::OneMinusDestinationAlpha,
         }
     }
 
@@ -459,8 +516,13 @@ impl Backend for MetalBackend {
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
         autoreleasepool(|_| {
-            let source = CWriter::prelude(Dialect::Metal).to_owned() + &CWriter::write(Dialect::Metal, kernel);
-            let pipeline = self.context.compute(&kernel.name, &source, CWriter::ENTRY)?;
+            let mut source = CWriter::prelude(Dialect::Metal).to_owned() + &CWriter::write(Dialect::Metal, kernel);
+            let mut version = Context::VERSION;
+            if CWriter::has_tensors(kernel) {
+                source.insert_str(0, CWriter::tensor_prelude());
+                version = Context::TENSOR_VERSION;
+            }
+            let pipeline = self.context.compute(&kernel.name, &source, CWriter::ENTRY, version)?;
             let refuse = |message: String| {
                 Err(Error::Compile { backend: BackendKind::Metal, kernel: kernel.name.clone(), message })
             };
@@ -568,7 +630,7 @@ impl Backend for MetalBackend {
             let name = format!("{} and {}", vertex.name, fragment.name);
             let function = |kernel: &Kernel, entry: &str| {
                 let source = CWriter::prelude(Dialect::Metal).to_owned() + &CWriter::write(Dialect::Metal, kernel);
-                Context::function(&*self.context.library(&kernel.name, &source)?, entry)
+                Context::function(&*self.context.library(&kernel.name, &source, Context::VERSION)?, entry)
             };
             let descriptor = MTLRenderPipelineDescriptor::new();
             descriptor.setVertexFunction(Some(&*function(vertex, "mibri_vertex")?));
@@ -578,12 +640,8 @@ impl Backend for MetalBackend {
                 // SAFETY: a pass has at most four colours.
                 let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(index) };
                 color.setPixelFormat(Self::pixel_format(*format));
-                let (source, target) = match state.draw.blend {
-                    Blend::Replace => continue,
-                    Blend::Over => (MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha),
-                    Blend::Add => (MTLBlendFactor::One, MTLBlendFactor::One),
-                    Blend::Multiply => (MTLBlendFactor::DestinationColor, MTLBlendFactor::Zero),
-                };
+                let Some((source, target)) = state.draw.blend.factors() else { continue };
+                let (source, target) = (Self::blend_factor(source), Self::blend_factor(target));
                 color.setBlendingEnabled(true);
                 color.setSourceRGBBlendFactor(source);
                 color.setSourceAlphaBlendFactor(source);
@@ -638,6 +696,9 @@ unsafe impl Send for MetalQueue {}
 unsafe impl Sync for MetalQueue {}
 
 impl MetalQueue {
+    /// How long a thread stays awake for the result of work that is over.
+    const SETTLING: Duration = Duration::from_micros(200);
+
     /// The result of a command buffer that is done.
     fn outcome(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
         match buffer.error() {
@@ -719,14 +780,23 @@ impl QueueObject for MetalQueue {
 
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
         let Some(buffer) = self.find(submission)? else { return Ok(()) };
-        if let Some(timeout) = timeout {
-            // Rounded up: less than a millisecond is not no time at all.
-            let timeout = timeout.as_nanos().div_ceil(1_000_000).try_into().unwrap_or(u64::MAX);
-            if !self.event.waitUntilSignaledValue_timeoutMS(submission, timeout) {
-                return Err(Error::Timeout);
-            }
+        // The event wakes a thread in less than half the time that
+        // `waitUntilCompleted` takes.
+        // Rounded up: less than a millisecond is not no time at all.
+        // (Metal takes some very large numbers for no time.)
+        const YEAR: u128 = 365 * 24 * 3600 * 1000;
+        let limit = timeout.map_or(YEAR, |timeout| timeout.as_nanos().div_ceil(1_000_000).min(YEAR)) as u64;
+        if !self.event.waitUntilSignaledValue_timeoutMS(submission, limit) && timeout.is_some() {
+            return Err(Error::Timeout);
         }
-        buffer.waitUntilCompleted();
+        // Whether the work failed is known some microseconds later.
+        let signaled = Instant::now();
+        while !Self::is_finished(&buffer) {
+            if signaled.elapsed() > Self::SETTLING {
+                buffer.waitUntilCompleted();
+            }
+            std::thread::yield_now();
+        }
         Self::outcome(&buffer)
     }
 
@@ -1073,22 +1143,29 @@ impl Encoder<'_> {
                 encoder.setFragmentBuffer_offset_atIndex(Some(&*table.buffer), 0, index);
             }
         }
+        let (mut last, mut area) = (None, None);
         for draw in &pass.draws {
             let Some(MetalProgram::Render { pipeline, depth, state }) =
                 draw.program.as_any().downcast_ref::<MetalProgram>()
             else {
                 return Err(Context::failed("not a render program of this backend"));
             };
-            encoder.setRenderPipelineState(pipeline);
-            encoder.setDepthStencilState(Some(depth));
-            encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
-            encoder.setCullMode(match state.draw.cull {
-                Cull::None => MTLCullMode::None,
-                Cull::Clockwise => MTLCullMode::Back,
-                Cull::CounterClockwise => MTLCullMode::Front,
-            });
-            let [x, y, width, height] = draw.scissor.map(|v| v as usize);
-            encoder.setScissorRect(MTLScissorRect { x, y, width, height });
+            // What stays the same is not said again: that takes as long as the
+            // draw itself.
+            if !last.replace(&draw.program).is_some_and(|last| Arc::ptr_eq(last, &draw.program)) {
+                encoder.setRenderPipelineState(pipeline);
+                encoder.setDepthStencilState(Some(depth));
+                encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
+                encoder.setCullMode(match state.draw.cull {
+                    Cull::None => MTLCullMode::None,
+                    Cull::Clockwise => MTLCullMode::Back,
+                    Cull::CounterClockwise => MTLCullMode::Front,
+                });
+            }
+            if area.replace(draw.scissor) != Some(draw.scissor) {
+                let [x, y, width, height] = draw.scissor.map(|v| v as usize);
+                encoder.setScissorRect(MTLScissorRect { x, y, width, height });
+            }
             // SAFETY: Metal copies the arguments; the index is the one
             // shaders use.
             unsafe {
@@ -1132,6 +1209,29 @@ impl Encoder<'_> {
                             0,
                             draw.instances.start as usize,
                         );
+                    }
+                    Vertices::Indirect { memory, offset, draws } => {
+                        let memory = Self::memory(memory)?;
+                        for number in 0..*draws as usize {
+                            encoder.drawPrimitives_indirectBuffer_indirectBufferOffset(
+                                topology,
+                                memory,
+                                *offset as usize + number * size_of::<DrawArguments>(),
+                            );
+                        }
+                    }
+                    Vertices::IndexedIndirect { indices, memory, offset, draws } => {
+                        let (memory, numbers) = (Self::memory(memory)?, Self::memory(&indices.0)?);
+                        for number in 0..*draws as usize {
+                            encoder.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                                topology,
+                                MTLIndexType::UInt32,
+                                numbers,
+                                indices.1 as usize,
+                                memory,
+                                *offset as usize + number * size_of::<IndexedDrawArguments>(),
+                            );
+                        }
                     }
                 }
             }

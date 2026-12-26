@@ -35,17 +35,43 @@ stable. Keys are mapped to unsigned numbers of the same order; floats by the ord
 
 ## MatMul
 
-Two kernels cover a product:
+Four kernels cover a product (`MatMul::cover`, `MatMul::general`):
 
-- The **tile kernel** computes whole tiles with the device's matrix units: SIMD-group
-  matrices on Metal, cooperative matrices on Vulkan, WMMA with HIP on AMD's gfx12, `mma.sync` with CUDA. It runs
-  where the device has a shape for the types.
-- The **general kernel** computes the rest, or everything on devices without units, with
-  several rows and columns held in registers. On the CPU it goes through the inner
-  dimension in blocks of 256, so that the rows of `b` stay in the cache. Halves are converted
-  to `f32` before (`MatMul::widened`), a block of both factors at a time: processors have no
-  arithmetic for them, and the general kernel would convert each element many times. This made
-  products of halves 3.5 times as fast.
+- The **tile kernel** computes whole tiles with the device's matrix units: tensor operations or
+  SIMD-group matrices on Metal, cooperative matrices on Vulkan, WMMA with HIP on AMD's gfx12,
+  `mma.sync` with CUDA, and vectors of full width on processors (`NativeTile`). The largest shape
+  comes first, and the edges are covered by the smaller ones. What is left of the inner dimension
+  is added afterwards by one of the other kernels.
+- The **outer kernel** is for GPUs without a shape for the types, and for edges. Lanes are columns of
+  the output. All of them need the same elements of `a`, so each lane loads those for one step of the
+  inner dimension and passes them on with `Subgroup::shuffle` when it is their turn. With 8 rows
+  and 4 columns for each lane, products of `f32` became three times as fast on an RX 9060 XT as when
+  each lane loaded everything itself. A part of that comes from addresses: where a row starts is the
+  same in all lanes and goes into a slice, so that only a small index differs (`Factors::part`). With one
+  index for both, compilers do arithmetic of 64 bits for every load.
+- The **inner kernel** is for fewer columns than lanes, and for a transposed `b`. Lanes are steps of
+  the inner dimension and add up their sums at the end, so that rows are read as they lie in memory.
+  Otherwise a matrix times a vector keeps one lane of 32 busy; now it reads memory about as fast as the card
+  can (30 to 230 GB/s).
+- The **processor kernel** is the outer one for processors. It goes through the inner dimension in
+  blocks of 256, so that the rows of `b` stay in the cache. Halves are converted to `f32` before
+  (`MatMul::widened`), a block of both factors at a time: Cranelift has no arithmetic for them, and
+  the kernel would convert each element many times.
+
+A row vector times a matrix gives few workgroups, each of which waits for its loads. If there are
+less than `BUSY` subgroups, several of them share the inner dimension and add up their parts in shared
+memory (`Panel::parts`). That took the same product from 70 to 315 GB/s. The tile kernel takes one
+tile instead of 2 x 2 for a subgroup below `MANY` for the same reason.
+
+Sums get from tiles to `c` in two ways. On Metal and on processors tiles are stored there themselves, if
+`c` has the type of the sums. Elsewhere they go through shared memory and are written row by row:
+the lanes of AMD's units hold columns, and storing these took up to twice as long as the whole product
+should. The loop that writes is unrolled for GPUs, which start many loads at once, but not for
+processors, where compiling it took up to a second.
+
+On a processor tiles have to cover three quarters of a product (`MatMul::COVERED`), and there should be
+enough workgroups for all threads (`MatMul::SHARED`). Products of `f32` with sides of about 128 are still
+somewhat slower than without tiles, those from 256 on much faster with AVX2.
 
 Comparisons with the end of a matrix subtract instead of adding (`rows - first >= ROWS`): these
 kernels run without checks, and the sum may not fit into 32 bits.

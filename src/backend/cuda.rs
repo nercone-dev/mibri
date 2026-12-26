@@ -110,6 +110,7 @@ impl CUDABackend {
             float16: true,
             atomic64: true,
             float32_filter: true,
+            indirect_draws: false,
         })
     }
 

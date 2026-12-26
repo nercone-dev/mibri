@@ -34,6 +34,9 @@ on:
 | HIP | An AMD GPU with ROCm |
 | CUDA | An NVIDIA GPU, or an AMD GPU with [ZLUDA](https://github.com/vosen/ZLUDA) in `LD_LIBRARY_PATH` |
 
+HIP takes minutes to compile the kernels of all tests. `MIBRI_TEST_CACHE=<directory>` keeps them for the
+next run; the source is a part of the key, so that a change is never missed.
+
 The shared CI runners have no such GPUs. They test the CPU backend, and what software
 drivers offer.
 
@@ -46,7 +49,8 @@ ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through N
 `ptxas` (`ptxas --gpu-name sm_70`) for `sm_70` and a current architecture.
 
 `cargo run --example window -- <backend> <frames>` checks windows, and
-`cargo run --release --example benchmark` speed.
+`cargo run --release --example benchmark` speed: all of it, or only `matrices` or `many` (small pieces of
+work). `MIBRI_BACKEND` chooses the backend there, too.
 
 ## What was learned
 

@@ -12,7 +12,7 @@ use crate::device::{BackendKind, DeviceInfo, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
 use crate::memory::MemoryStatus;
-use crate::render::{Blend, Cull, DepthCompare, PipelineState, Topology};
+use crate::render::{Blend, BlendFactor, Cull, DepthCompare, PipelineState, Topology};
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
 use ash::vk;
 use context::{Abilities, Context, Instance, Resident};
@@ -522,12 +522,20 @@ impl VulkanBackend {
 
     fn blend(blend: Blend) -> vk::PipelineColorBlendAttachmentState {
         let state = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
-        let (source, target) = match blend {
-            Blend::Replace => return state,
-            Blend::Over => (vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
-            Blend::Add => (vk::BlendFactor::ONE, vk::BlendFactor::ONE),
-            Blend::Multiply => (vk::BlendFactor::DST_COLOR, vk::BlendFactor::ZERO),
+        let factor = |factor| match factor {
+            BlendFactor::Zero => vk::BlendFactor::ZERO,
+            BlendFactor::One => vk::BlendFactor::ONE,
+            BlendFactor::SourceColor => vk::BlendFactor::SRC_COLOR,
+            BlendFactor::OneMinusSourceColor => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+            BlendFactor::SourceAlpha => vk::BlendFactor::SRC_ALPHA,
+            BlendFactor::OneMinusSourceAlpha => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            BlendFactor::TargetColor => vk::BlendFactor::DST_COLOR,
+            BlendFactor::OneMinusTargetColor => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+            BlendFactor::TargetAlpha => vk::BlendFactor::DST_ALPHA,
+            BlendFactor::OneMinusTargetAlpha => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
         };
+        let Some((source, target)) = blend.factors() else { return state };
+        let (source, target) = (factor(source), factor(target));
         state
             .blend_enable(true)
             .src_color_blend_factor(source)

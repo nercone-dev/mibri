@@ -85,7 +85,7 @@ impl<'a> PTXWriter<'a> {
             }
         }
         for (index, tile) in kernel.tiles.iter().enumerate() {
-            let ty = if tile.scalar == Scalar::F32 { "f32" } else { "b32" };
+            let ty = if tile.scalar() == Scalar::F32 { "f32" } else { "b32" };
             let _ = writeln!(module, "  .reg .{ty} %t{index}_<{}>;", Self::parts(tile).len());
         }
         module.push_str(&writer.out);
@@ -308,7 +308,7 @@ impl<'a> PTXWriter<'a> {
                     names.join(", ")
                 };
                 let (c, a, b) = (list(accumulator), list(a), list(b));
-                let name = match self.kernel.tiles[accumulator.0 as usize].scalar {
+                let name = match self.kernel.tiles[accumulator.0 as usize].scalar() {
                     Scalar::F32 => "m16n8k16.row.col.f32.f16.f16.f32",
                     _ => "m16n8k32.row.col.s32.s8.s8.s32",
                 };
@@ -333,7 +333,7 @@ impl<'a> PTXWriter<'a> {
     /// `g * rows[0] + q * rows[1] + rows[2]`, and the same with columns.
     fn parts(tile: &Tile) -> Vec<TilePart> {
         // Factors fill their registers: two halves, or four bytes.
-        let many = 4 / tile.scalar.size();
+        let many = 4 / tile.scalar().size();
         match tile.role {
             TileUse::A => [(0, 0), (8, 0), (0, 4 * many), (8, 4 * many)]
                 .map(|(row, column)| TilePart { rows: [1, 0, row], columns: [0, many, column] })
@@ -348,10 +348,10 @@ impl<'a> PTXWriter<'a> {
     /// Loads or stores a tile.
     fn move_tile(&mut self, id: TileID, place: &TilePlace, stride: ValueID, transposed: bool, load: bool) {
         let tile = self.kernel.tiles[id.0 as usize];
-        let size = tile.scalar.size();
+        let size = tile.scalar().size();
         let (space, base) = match place {
             TilePlace::Buffer(address) => ("global", self.place(address).0),
-            TilePlace::Shared { id, index } => ("shared", self.element(&format!("s{}", id.0), *index, tile.scalar)),
+            TilePlace::Shared { id, index } => ("shared", self.element(&format!("s{}", id.0), *index, tile.scalar())),
         };
         let stride = self.value(stride);
         let index = self.index();

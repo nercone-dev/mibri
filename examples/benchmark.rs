@@ -7,7 +7,7 @@
 use mibri::algorithm::{MatMul, Operation, Reduce, Scan, Sort};
 use mibri::half::f16;
 use mibri::prelude::*;
-use mibri::{Commands, DeviceOptions, Result};
+use mibri::{Commands, DeviceKind, DeviceOptions, Result};
 use std::time::Instant;
 
 struct Benchmark {
@@ -15,11 +15,14 @@ struct Benchmark {
 }
 
 impl Benchmark {
-    /// Seconds a list of commands takes: the best of several runs, the first
-    /// of which compiles the kernels.
+    /// Seconds a list of commands takes: the best of the runs in a third of a
+    /// second, as devices need some work before they are at full speed. The
+    /// first run compiles the kernels.
     fn time(&self, record: impl Fn(&mut Commands) -> Result<()>) -> Result<f64> {
         let mut best = f64::INFINITY;
-        for _ in 0..6 {
+        let (first, mut runs) = (Instant::now(), 0);
+        while runs < 4 || first.elapsed().as_secs_f64() < 0.3 {
+            runs += 1;
             let mut commands = self.device.commands();
             record(&mut commands)?;
             let start = Instant::now();
@@ -33,7 +36,119 @@ impl Benchmark {
         println!("  {name:<28} {:>10.1} {unit}  ({:.3} ms)", amount / seconds, seconds * 1e3);
     }
 
+    /// Products of large matrices, those with a vector, as language models need
+    /// for each word, and those with a few columns.
+    fn products(&self) -> Result<()> {
+        let n = 2048u32;
+        let [x, y, z] = [(); 3].map(|()| self.device.buffer_from(&vec![0.5f32; (n * n) as usize]));
+        let (x, y, z) = (x?, y?, z?);
+        let operations = 2.0 * (n as f64).powi(3) * 1e-9;
+        let seconds = self.time(|commands| MatMul::new(n, n, n).record(commands, &x, &y, &z))?;
+        Self::report("matrices, 2048 x 2048, f32", operations, "GFLOPS", seconds);
+        if self.device.info().float16 {
+            let halves = vec![f16::from_f32(0.5); (n * n) as usize];
+            let (x, y) = (self.device.buffer_from(&halves)?, self.device.buffer_from(&halves)?);
+            let seconds = self.time(|commands| MatMul::new(n, n, n).record(commands, &x, &y, &z))?;
+            Self::report("matrices, 2048 x 2048, f16", operations, "GFLOPS", seconds);
+        }
+
+        let n = 4096u32;
+        let matrix = self.device.buffer_from(&vec![f16::from_f32(0.5); (n * n) as usize])?;
+        let vector = self.device.buffer_from(&vec![f16::from_f32(0.5); (n * 16) as usize])?;
+        let result = self.device.buffer::<f32>((n * 16) as usize)?;
+        let bytes = (n * n) as f64 * 2e-9;
+        let seconds = self.time(|commands| MatMul::new(n, n, 1).record(commands, &matrix, &vector, &result))?;
+        Self::report("matrix x vector, 4096, f16", bytes, "GB/s  ", seconds);
+        let seconds = self.time(|commands| MatMul::new(1, n, n).record(commands, &vector, &matrix, &result))?;
+        Self::report("vector x matrix, 4096, f16", bytes, "GB/s  ", seconds);
+        let operations = (n * n) as f64 * 16.0 * 2e-9;
+        let seconds = self.time(|commands| MatMul::new(n, n, 16).record(commands, &matrix, &vector, &result))?;
+        Self::report("matrix x 16 columns, f16", operations, "GFLOPS", seconds);
+        let seconds = self.time(|commands| MatMul::new(16, n, n).record(commands, &vector, &matrix, &result))?;
+        Self::report("16 rows x matrix, f16", operations, "GFLOPS", seconds);
+        let turned = MatMul::new(1, n, n).transposed(false, true);
+        let seconds = self.time(|commands| turned.record(commands, &vector, &matrix, &result))?;
+        Self::report("vector x transposed, f16", bytes, "GB/s  ", seconds);
+        let turned = MatMul::new(16, n, n).transposed(false, true);
+        let seconds = self.time(|commands| turned.record(commands, &vector, &matrix, &result))?;
+        Self::report("16 rows x transposed, f16", operations, "GFLOPS", seconds);
+        Ok(())
+    }
+
+    /// Many small pieces of work: what the library itself costs.
+    fn many(&self) -> Result<()> {
+        let values = self.device.buffer_from(&[1.0f32; 64])?;
+        let seconds = self.time(|commands| commands.dispatch(axpy(0.5, &values, &values), 64).map(|_| ()))?;
+        Self::report("one small dispatch", 1e-3, "k/s   ", seconds);
+
+        let buffers: Vec<_> = (0..16).map(|_| self.device.buffer_from(&[1.0f32; 64])).collect::<Result<_>>()?;
+        let count = 10_000;
+        for (name, shared) in [("10 k dispatches, in order", true), ("10 k dispatches, apart", false)] {
+            let mut best = [f64::INFINITY; 2];
+            for _ in 0..4 {
+                let start = Instant::now();
+                let mut commands = self.device.commands();
+                for i in 0..count {
+                    let to = if shared { &buffers[1] } else { &buffers[1 + i % 15] };
+                    commands.dispatch(axpy(0.5, &buffers[0], to), 64)?;
+                }
+                let fence = commands.submit()?;
+                best[0] = best[0].min(start.elapsed().as_secs_f64());
+                fence.wait()?;
+                best[1] = best[1].min(start.elapsed().as_secs_f64());
+            }
+            Self::report(name, count as f64 * 1e-6, "M/s   ", best[1]);
+            Self::report("  of it recording", count as f64 * 1e-6, "M/s   ", best[0]);
+        }
+
+        let descriptor = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1024, 1024).target();
+        let target = self.device.texture(descriptor)?;
+        let places = self.device.buffer_from(&vec![Float4::new(0.0, 0.0, 0.02, 0.02); 1024])?;
+        let count = if self.device.info().kind == DeviceKind::CPU { 1_000 } else { 10_000u32 };
+        let mut best = [f64::INFINITY; 2];
+        for _ in 0..4 {
+            let start = Instant::now();
+            let mut commands = self.device.commands();
+            commands.render(&Targets::new(&target, Load::Clear([0.0; 4])), |pass| {
+                for i in 0..count {
+                    let color = Float4::new(0.1, 0.2, 0.3, 0.5);
+                    let state = DrawState::default().blend(Blend::Over).topology(Topology::TriangleStrip);
+                    pass.draw(rectangle(&places, i % 1024), plain(color), state, 0..4, 0..1)?;
+                }
+                Ok(())
+            })?;
+            let fence = commands.submit()?;
+            best[0] = best[0].min(start.elapsed().as_secs_f64());
+            fence.wait()?;
+            best[1] = best[1].min(start.elapsed().as_secs_f64());
+        }
+        Self::report("small draws", count as f64 * 1e-6, "M/s   ", best[1]);
+        Self::report("  of it recording", count as f64 * 1e-6, "M/s   ", best[0]);
+
+        let data = vec![1u8; 64 << 20];
+        let memory = self.device.buffer::<u8>(data.len())?;
+        let mut best = [f64::INFINITY; 2];
+        for _ in 0..4 {
+            let start = Instant::now();
+            memory.write(&data)?;
+            self.device.wait()?;
+            best[0] = best[0].min(start.elapsed().as_secs_f64());
+            let start = Instant::now();
+            std::hint::black_box(memory.read()?);
+            best[1] = best[1].min(start.elapsed().as_secs_f64());
+        }
+        Self::report("upload, 64 MiB", data.len() as f64 * 1e-9, "GB/s  ", best[0]);
+        Self::report("download, 64 MiB", data.len() as f64 * 1e-9, "GB/s  ", best[1]);
+        Ok(())
+    }
+
+    /// `matrices` or `many` as an argument measures only these.
     fn run(&self) -> Result<()> {
+        match std::env::args().nth(1).as_deref() {
+            Some("matrices") => return self.products(),
+            Some("many") => return self.many(),
+            _ => {}
+        }
         let count = 1usize << 24;
         let a = self.device.buffer_from(&vec![1.0f32; count])?;
         let b = self.device.buffer_from(&vec![2.0f32; count])?;
@@ -57,18 +172,8 @@ impl Benchmark {
         let seconds = self.time(|commands| Sort::ascending().record(commands, &part))?;
         Self::report("sort, 1 Mi u32", (1 << 20) as f64 * 1e-6, "M/s   ", seconds);
 
-        let n = 1024u32;
-        let [x, y, z] = [(); 3].map(|()| self.device.buffer_from(&vec![0.5f32; (n * n) as usize]));
-        let (x, y, z) = (x?, y?, z?);
-        let operations = 2.0 * (n as f64).powi(3) * 1e-9;
-        let seconds = self.time(|commands| MatMul::new(n, n, n).record(commands, &x, &y, &z))?;
-        Self::report("matrices, 1024 x 1024, f32", operations, "GFLOPS", seconds);
-        if self.device.info().float16 {
-            let halves = vec![f16::from_f32(0.5); (n * n) as usize];
-            let (x, y) = (self.device.buffer_from(&halves)?, self.device.buffer_from(&halves)?);
-            let seconds = self.time(|commands| MatMul::new(n, n, n).record(commands, &x, &y, &z))?;
-            Self::report("matrices, 1024 x 1024, f16", operations, "GFLOPS", seconds);
-        }
+        self.products()?;
+        self.many()?;
 
         let descriptor = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1920, 1080).target();
         let target = self.device.texture(descriptor)?;
@@ -107,6 +212,18 @@ fn polynomial(values: &mut [f32]) {
     values[i] = (a + b) * 1.0e-9;
 }
 
+#[vertex]
+fn rectangle(places: &[Float4], place: u32) -> Float4 {
+    let corner = Vertex::index();
+    let place = places[place];
+    float4(place.x + (corner & 1) as f32 * place.z, place.y + (corner >> 1) as f32 * place.w, 0.0, 1.0)
+}
+
+#[fragment]
+fn plain(color: Float4) -> Float4 {
+    color
+}
+
 #[function]
 fn random(seed: u32) -> f32 {
     let mut x = seed * 747796405u32 + 2891336453u32;
@@ -130,7 +247,11 @@ fn shaded(#[input] color: Float3) -> Float4 {
 }
 
 fn main() -> Result<()> {
+    let wanted = std::env::var("MIBRI_BACKEND").ok();
     for info in Device::list() {
+        if wanted.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&info.backend.to_string())) {
+            continue;
+        }
         println!("{}: {}", info.backend, info.name);
         let device = Device::open(&info, DeviceOptions::default())?;
         Benchmark { device }.run()?;

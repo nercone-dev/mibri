@@ -756,10 +756,33 @@ pub struct Shared {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tile {
-    pub scalar: Scalar,
-    pub rows: u32,
-    pub columns: u32,
+    /// The product it belongs to.
+    pub shape: TileShape,
     pub role: TileUse,
+}
+
+impl Tile {
+    pub const fn scalar(&self) -> Scalar {
+        match self.role {
+            TileUse::A => self.shape.a,
+            TileUse::B => self.shape.b,
+            TileUse::Accumulator => self.shape.accumulator,
+        }
+    }
+
+    pub const fn rows(&self) -> u32 {
+        match self.role {
+            TileUse::A | TileUse::Accumulator => self.shape.rows,
+            TileUse::B => self.shape.inner,
+        }
+    }
+
+    pub const fn columns(&self) -> u32 {
+        match self.role {
+            TileUse::A => self.shape.inner,
+            TileUse::B | TileUse::Accumulator => self.shape.columns,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

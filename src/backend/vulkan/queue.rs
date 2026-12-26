@@ -4,7 +4,7 @@ use crate::backend::{Allocation, Command, GroupCount, QueueObject, Resource};
 use crate::commands::Fence;
 use crate::device::Lock;
 use crate::error::{Error, Result};
-use crate::render::{Load, RenderPass, Vertices};
+use crate::render::{DrawArguments, IndexedDrawArguments, Load, RenderPass, Vertices};
 use crate::texture::{TextureKind, TextureMemory, TextureRegion, TextureStorage};
 use ash::vk;
 use std::any::Any;
@@ -734,10 +734,19 @@ impl Encoder<'_> {
         result
     }
 
+    /// Calls `draw` with the offset and the number of as many indirect draws as
+    /// one command does, until all are done.
+    fn at_once(&self, offset: u64, stride: u32, draws: u32, draw: impl Fn(u64, u32)) {
+        let most = self.recorder.context.abilities.draws_at_once;
+        for first in (0..draws).step_by(most as usize) {
+            draw(offset + first as u64 * stride as u64, most.min(draws - first));
+        }
+    }
+
     fn draws(&mut self, pass: &RenderPass) -> Result<()> {
         self.bind(vk::PipelineBindPoint::GRAPHICS);
         let buffer = self.recorder.buffer;
-        let mut bound = vk::Pipeline::null();
+        let (mut bound, mut area) = (vk::Pipeline::null(), None);
         for draw in &pass.draws {
             let Some(program) = draw.program.as_any().downcast_ref::<VulkanProgram>() else {
                 return Err(Context::failed("a program of another backend"));
@@ -758,7 +767,9 @@ impl Encoder<'_> {
                     bound = program.pipeline;
                     self.device().cmd_bind_pipeline(buffer, vk::PipelineBindPoint::GRAPHICS, bound);
                 }
-                self.device().cmd_set_scissor(buffer, 0, &[scissor]);
+                if area.replace(draw.scissor) != Some(draw.scissor) {
+                    self.device().cmd_set_scissor(buffer, 0, &[scissor]);
+                }
                 match &draw.vertices {
                     Vertices::Range(range) => {
                         self.device().cmd_draw(buffer, range.len() as u32, instances, range.start, first);
@@ -767,6 +778,20 @@ impl Encoder<'_> {
                         let indices = Self::memory(memory)?;
                         self.device().cmd_bind_index_buffer(buffer, indices, *offset, vk::IndexType::UINT32);
                         self.device().cmd_draw_indexed(buffer, *count, instances, 0, 0, first);
+                    }
+                    Vertices::Indirect { memory, offset, draws } => {
+                        let (memory, stride) = (Self::memory(memory)?, size_of::<DrawArguments>() as u32);
+                        self.at_once(*offset, stride, *draws, |offset, count| {
+                            self.device().cmd_draw_indirect(buffer, memory, offset, count, stride);
+                        });
+                    }
+                    Vertices::IndexedIndirect { indices, memory, offset, draws } => {
+                        let (memory, stride) = (Self::memory(memory)?, size_of::<IndexedDrawArguments>() as u32);
+                        let numbers = Self::memory(&indices.0)?;
+                        self.device().cmd_bind_index_buffer(buffer, numbers, indices.1, vk::IndexType::UINT32);
+                        self.at_once(*offset, stride, *draws, |offset, count| {
+                            self.device().cmd_draw_indexed_indirect(buffer, memory, offset, count, stride);
+                        });
                     }
                 }
             }

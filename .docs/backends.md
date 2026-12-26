@@ -35,6 +35,14 @@ function, and each value is a vector with a part for each lane.
 Cranelift was chosen over LLVM because it is a crate: nothing has to be installed, and it
 compiles a kernel in about a millisecond. LLVM would make better loops.
 
+Cranelift has no vectors of more than 128 bits. Matrix products are therefore a unit of their own
+(`native/tile.rs`): code of the library for AVX2, AVX-512 or NEON, which kernels call for the tile
+operations. A tile is 12 x 64 x 32 elements, copied out of the matrices as `f32`, which also undoes
+strides that would fall on the same places of a cache. Products became four times as fast on a Ryzen
+9 5900XT. The instructions are named and loops count by themselves: written with iterators, the same
+code took 14 times as long in builds with several codegen units, where the pieces of the iterators
+were not inlined.
+
 Workgroups are taken by threads in parts (`Work`), which get smaller towards the end. Each thread
 keeps its shared memory and contexts. The queue's own thread starts alone and measures: only if what
 is left would take it much longer, it calls rayon's threads. Waking all of them for each dispatch
@@ -69,6 +77,21 @@ its vector (`lane_addresses`).
   a `volatile` variable 90 %. That the fence is still there after compiling shows in empty loops,
   which take twice as long. Do not test it with an endless loop: it stops the screen.
 - A queue may have 1024 submissions under way. Metal's own limit of 64 made the next one wait.
+- GPUs from the M5 on have matrix units in their cores, which Metal 4 offers as tensor operations.
+  Their source code comes with the system (`MetalPerformancePrimitives`) and is compiled into the
+  kernels that have such tiles (`tensors.metal`), which takes about 0.15 s more for each. An M5
+  multiplies `f16` nearly three times as fast with them as with SIMD-group matrices, and `f32` a third faster.
+  - Which elements a lane holds is up to Metal and must be asked for. Nothing may rely on what an M5
+    does.
+  - A cooperative tensor that lived as long as its tile made products several times slower. The
+    elements are kept in plain arrays, and only moved for the product.
+  - Products that read their factors from memory themselves were another fifth faster. They would need
+    an operation of their own in the kernel language, and are not used.
+  - Metal also allows tiles of 16 x 32 x 16. An M5 gives wrong sums of `i8` with them
+    (`tests/tiles.rs` found it on macOS 27.2), and for halves SIMD-group matrices are faster.
+- Waiting uses the shared event: `waitUntilCompleted` wakes the thread 185 microseconds after a small
+  dispatch was submitted, the event after 70. Whether the work failed is only known from the command
+  buffer, some microseconds later, so the thread stays awake for that.
 - Products of `f16` are added up as `f32` (`simdgroup_multiply_accumulate` takes a mixture). Sums of
   `f16` were as fast, but 5000 ones made 2048.
 - A storage texture cannot be read reliably after a write in the same kernel, not even by the
@@ -136,6 +159,11 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
   assembly would mean a compiler backend for each generation of GPUs.
 - Matrix units: WMMA on `gfx1200` and `gfx1201`, `mma.sync` from `sm_80` on. Both spread a
   tile over the lanes in a fixed way (see `prelude.hip`, and `PTXWriter::parts`).
+- HIP's `__shfl` goes through the memory of the workgroup. A shuffle from a lane that is known when the
+  kernel is compiled is a `readlane`, which is one instruction.
+- Loading the elements of a WMMA tile through a register for each half, so that no load waits for
+  another, looked better in machine code and was a third slower. Measure such changes several times, and
+  in turns with the old code: the card's clocks change results by a factor of two.
 - There is no indirect dispatch: the submitting thread waits and reads the size. Others can still
   ask for progress, and use other queues.
 - Waiting asks for the event and sleeps in between (`Event::wait`). `hipEventSynchronize` keeps a

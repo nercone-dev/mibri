@@ -46,7 +46,10 @@ pub use texture::{
 /// Everything a program that writes and runs kernels needs.
 pub mod prelude {
     pub use crate::kernel::*;
-    pub use crate::render::{Blend, ColorTarget, Cull, DepthCompare, DepthTest, DrawState, Load, Targets, Topology};
+    pub use crate::render::{
+        Blend, BlendFactor, ColorTarget, Cull, DepthCompare, DepthTest, DrawArguments, DrawState, IndexedDrawArguments,
+        Load, Pass, Targets, Topology,
+    };
     pub use crate::{
         BackendKind, Buffer, Commands, Device, Dispatch, Invocation, KernelType, SamplerDescriptor, Texture,
         TextureDescriptor, TextureFormat, TextureRegion, fragment, function, half::f16, kernel, vertex,

@@ -30,6 +30,22 @@ impl<'a> CWriter<'a> {
         }
     }
 
+    /// Definitions for kernels with [tensors](Self::has_tensors), which come
+    /// before the others.
+    pub fn tensor_prelude() -> &'static str {
+        include_str!("tensors.metal")
+    }
+
+    /// Whether the kernel uses matrix units that Metal calls tensor operations:
+    /// all tiles but those of 8 x 8 elements, which are SIMD-group matrices.
+    pub fn has_tensors(kernel: &Kernel) -> bool {
+        kernel.tiles.iter().any(Self::is_tensor)
+    }
+
+    fn is_tensor(tile: &Tile) -> bool {
+        [tile.shape.rows, tile.shape.inner, tile.shape.columns] != [8; 3]
+    }
+
     /// The function with everything it needs. Shaders are named by their
     /// stage, so that both fit into one library.
     pub fn write(dialect: Dialect, kernel: &'a Kernel) -> String {
@@ -141,9 +157,11 @@ impl<'a> CWriter<'a> {
             Root::Parameter(index) => format!("p{index}"),
             Root::Pointer(pointer) => format!("({space}uchar*){}", self.value(pointer)),
         };
-        let index = match address.base {
-            Some(base) => format!("({} + {index})", self.value(base)),
-            None => index,
+        // The start of a part is added first: it is mostly the same in all lanes,
+        // and the hardware can add an index of 32 bits by itself.
+        let root = match address.base {
+            Some(base) => format!("(({space}uchar*)({root}) + {} * {})", self.value(base), address.stride),
+            None => root,
         };
         if address.stride == scalar.size() && address.offset == 0 {
             return format!("(({space}{name}*)({root}) + {index})");
@@ -196,16 +214,33 @@ impl<'a> CWriter<'a> {
         }
         for (index, tile) in self.kernel.tiles.iter().enumerate() {
             let name = self.tile_type(tile);
+            if self.metal() && Self::is_tensor(tile) {
+                let part = match tile.role {
+                    TileUse::A => "Left",
+                    TileUse::B => "Right",
+                    TileUse::Accumulator => "Sum",
+                };
+                self.line(format!("{name}::{part} t{index};"));
+                continue;
+            }
             self.line(format!("{name} t{index};"));
         }
     }
 
     fn tile_type(&self, tile: &Tile) -> String {
-        if self.metal() {
-            format!("simdgroup_{}{}x{}", self.type_name(tile.scalar), tile.columns, tile.rows)
+        if self.metal() && Self::is_tensor(tile) {
+            let TileShape { rows, inner, columns, a, b, accumulator } = tile.shape;
+            // `char` is a type of its own beside the signed one.
+            let name = |scalar| if scalar == Scalar::I8 { "int8_t" } else { self.type_name(scalar) };
+            let [a, b] = [a, b].map(name);
+            // Sums of integers wrap around, so their sign is of no matter.
+            let sum = if accumulator == Scalar::U32 { "int" } else { self.type_name(accumulator) };
+            format!("mibri_product<{a}, {b}, {sum}, {rows}, {inner}, {columns}>")
+        } else if self.metal() {
+            format!("simdgroup_{}{}x{}", self.type_name(tile.scalar()), tile.columns(), tile.rows())
         } else {
             let name = if tile.role == TileUse::Accumulator { "mibri_accumulator" } else { "mibri_tile" };
-            format!("{name}<{}>", self.type_name(tile.scalar))
+            format!("{name}<{}>", self.type_name(tile.scalar()))
         }
     }
 
@@ -294,11 +329,15 @@ impl<'a> CWriter<'a> {
             Statement::Barrier => self.line("__syncthreads();"),
             Statement::TileZero(id) => {
                 let tile = self.kernel.tiles[id.0 as usize];
-                if self.metal() {
-                    let name = self.type_name(tile.scalar);
+                if self.metal() && Self::is_tensor(&tile) {
+                    self.line(format!("mibri_clear(t{});", id.0));
+                } else if self.metal() {
+                    let name = self.type_name(tile.scalar());
                     self.line(format!(
                         "t{} = make_filled_simdgroup_matrix<{name}, {}, {}>(0);",
-                        id.0, tile.columns, tile.rows
+                        id.0,
+                        tile.columns(),
+                        tile.rows()
                     ));
                 } else {
                     self.line(format!("t{}.clear();", id.0));
@@ -313,8 +352,11 @@ impl<'a> CWriter<'a> {
                 self.move_tile(name, *tile, place, *stride, *transposed);
             }
             Statement::TileMultiply { accumulator, a, b } => {
+                let tile = self.kernel.tiles[accumulator.0 as usize];
                 let (c, a, b) = (accumulator.0, a.0, b.0);
-                if self.metal() {
+                if self.metal() && Self::is_tensor(&tile) {
+                    self.line(format!("{}::add(t{a}, t{b}, t{c});", self.tile_type(&tile)));
+                } else if self.metal() {
                     self.line(format!("simdgroup_multiply_accumulate(t{c}, t{a}, t{b}, t{c});"));
                 } else {
                     self.line(format!("t{c}.add_product(t{a}, t{b});"));
@@ -326,11 +368,14 @@ impl<'a> CWriter<'a> {
     fn move_tile(&mut self, name: &str, id: TileID, place: &TilePlace, stride: ValueID, transposed: bool) {
         let tile = self.kernel.tiles[id.0 as usize];
         let pointer = match place {
-            TilePlace::Buffer(address) => self.pointer(address, tile.scalar),
+            TilePlace::Buffer(address) => self.pointer(address, tile.scalar()),
             TilePlace::Shared { id, index } => format!("(s{} + {})", id.0, self.value(*index)),
         };
         let (id, stride) = (id.0, self.value(stride));
-        if self.metal() {
+        if self.metal() && Self::is_tensor(&tile) {
+            let name = name.trim_start_matches("simdgroup");
+            self.line(format!("mibri{name}<{transposed}>(t{id}, {pointer}, {stride});"));
+        } else if self.metal() {
             self.line(format!("{name}(t{id}, {pointer}, {stride}, ulong2(0), {transposed});"));
         } else {
             // The matrix unit holds rows of `a`, but columns of the others.
@@ -522,6 +567,12 @@ impl<'a> CWriter<'a> {
             }
             Op::Shuffle(a, lane) if self.metal() => {
                 format!("simd_shuffle({}, (ushort){})", self.value(*a), self.value(*lane))
+            }
+            // One lane for all, which the hardware reads at once. The other way
+            // goes through the memory of the workgroup.
+            Op::Shuffle(a, lane) if self.constants[lane.0 as usize].is_some() => {
+                let word = self.bitcast(Scalar::I32, &self.value(*a));
+                self.bitcast(scalar, &format!("__builtin_amdgcn_readlane({word}, {} % MIBRI_LANES)", self.value(*lane)))
             }
             Op::Shuffle(a, lane) => {
                 let word = self.bitcast(Scalar::I32, &self.value(*a));

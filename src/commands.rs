@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::ir::Access;
 use crate::kernel::{Element, Global, Integer, UInt2, UInt3, Vector};
 use crate::program::Invocation;
-use crate::render::{Load, Pass, Targets};
+use crate::render::{Load, Pass, RenderPass, Targets};
 use crate::texels::Texels;
 use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureMemory, TextureRegion, TextureStorage};
 use mibri_macros::kernel;
@@ -696,6 +696,13 @@ impl Commands {
             self.list.push(Command::Barrier);
         }
         self.list.push(command);
+    }
+
+    pub(crate) fn push_pass(&mut self, pass: RenderPass) {
+        if self.hazards.add(&pass.resources) {
+            self.list.push(Command::Barrier);
+        }
+        self.list.push(Command::Render(pass));
     }
 
     /// Records several commands that belong together. If one fails, none of

@@ -5,14 +5,18 @@ use crate::device::{BackendKind, Device};
 use crate::error::{Error, Result};
 use crate::ir::{Access, Builder, CompareOp, Interface, LocalID, Op, Scalar, Stage, Statement};
 use crate::kernel::{
-    Expr, Float2, Float3, Float4, Flow, FragmentContext, Global, Group, KernelType, Language, Local, Shader, Subgroup,
-    UInt2, UInt4, Variable, Vector, VertexContext, View, float2, float3, float4, uint2,
+    Element, Expr, Float2, Float3, Float4, Flow, FragmentContext, Global, Group, KernelType, Language, Local, Pointer,
+    Shader, Subgroup, UInt2, UInt4, Variable, Vector, VertexContext, View, float2, float3, float4, uint2,
 };
 use crate::program::Invocation;
-use crate::render::{Blend, ColorAttachment, Cull, DepthCompare, Load, PipelineState, Recorded, Topology, Vertices};
+use crate::render::{
+    Blend, BlendFactor, ColorAttachment, Cull, DepthCompare, Load, PipelineState, Recorded, Topology, Vertices,
+};
 use crate::texels::Texels;
 use crate::texture::{TextureDescriptor, TextureFormat, TextureMemory, TextureStorage};
+use bytemuck::Zeroable;
 use mibri_macros::{function, kernel};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 type Value<T> = <T as KernelType>::Value;
@@ -48,6 +52,58 @@ struct Batch {
     summaries: u32,
 }
 
+impl Batch {
+    /// The tiles that a rectangle from x and y up to z and w touches, without
+    /// any triangles yet.
+    fn over([width, height]: [u32; 2], scissor: [u32; 4]) -> Self {
+        let [x, y, z, w] = scissor;
+        let start = [x / Rasterizer::TILE, y / Rasterizer::TILE];
+        let count = [z.div_ceil(Rasterizer::TILE) - start[0], w.div_ceil(Rasterizer::TILE) - start[1]];
+        Self {
+            size: Vector([width as f32, height as f32]),
+            scissor: Vector(scissor),
+            tiles: Vector([start[0], start[1], count[0], count[1]]),
+            first: 0,
+            instance: 0,
+            triangles: 1,
+            vertex: 0,
+            words: 0,
+            summaries: 0,
+        }
+    }
+
+    /// The same with room for so many triangles in the masks.
+    fn of(self, triangles: u32) -> Self {
+        Self { words: triangles.div_ceil(32), summaries: triangles.div_ceil(Rasterizer::SUMMARY), ..self }
+    }
+
+    /// One for each column and each row of tiles.
+    fn masks(&self) -> u64 {
+        self.tiles.0[2] as u64 + self.tiles.0[3] as u64
+    }
+}
+
+/// A draw among others that are done together.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, mibri_macros::KernelType)]
+struct Member {
+    /// As in [`Batch`].
+    scissor: UInt4,
+    /// The numbers of the vertices, if the draws have any.
+    indices: u64,
+    /// The argument blocks of its shaders.
+    vertex_arguments: u64,
+    fragment_arguments: u64,
+    count: u32,
+    /// The number of its first triangle among all.
+    first: u32,
+    instance: u32,
+    /// Triangles of an instance.
+    triangles: u32,
+    vertex: u32,
+    padding: u32,
+}
+
 /// Draws triangles with compute kernels, for devices without render pipelines.
 ///
 /// A draw is done in batches of two kernels. The first runs the vertex shader
@@ -76,6 +132,42 @@ struct Program {
     state: PipelineState,
     indexed: bool,
     varyings: u32,
+    /// Whether it draws several [`Member`]s.
+    together: bool,
+}
+
+/// What a batch draws.
+enum Source<'a> {
+    /// A part of a draw, with the numbers of its vertices if it has any.
+    Draw(Option<(&'a Arc<dyn Allocation>, u64, u32)>),
+    Draws {
+        /// The member that each triangle belongs to.
+        owners: Buffer<u32>,
+        members: Buffer<Member>,
+        /// The argument blocks of the members.
+        blocks: Buffer<UInt4>,
+        /// What the members use.
+        resources: Vec<(Resource, Access)>,
+    },
+}
+
+/// The same inside of the kernels.
+struct Members {
+    owners: View<u32>,
+    members: View<Member>,
+}
+
+impl Members {
+    fn parameters() -> Self {
+        Self { owners: View::parameter(Access::Read), members: View::parameter(Access::Read) }
+    }
+
+    /// The member that a triangle belongs to.
+    fn of(&self, triangle: Expr<u32>) -> Value<Member> {
+        // SAFETY: the host wrote an owner for each triangle, and everything
+        // about each owner.
+        unsafe { Language::unchecked(|| self.members.at(self.owners.at(triangle).get()).get()) }
+    }
 }
 
 /// A place in a multisampled pixel.
@@ -88,6 +180,12 @@ impl Rasterizer {
     const FOUND: u32 = 2 * Self::SUMMARY;
     /// Triangles in a word of a summary.
     const SUMMARY: u32 = 1024;
+    /// Draws of at most so many triangles are done together with others like
+    /// them, up to so many in all.
+    const SMALL: u32 = 1024;
+    const TOGETHER: u32 = 1 << 15;
+    /// The most draws that are done together, as each has arguments.
+    const MEMBERS: usize = 1 << 12;
     /// Triangles are taken in multiples of this.
     const STEP: u32 = 1024;
     /// Bits in the word that says how a triangle lies: which of its edges
@@ -125,8 +223,32 @@ impl Rasterizer {
             targets.push(Self::target(texture, 0, 0)?);
         }
         let mut scratch = Scratch::default();
-        for (state, draw) in draws {
-            Self::draw(device, commands, size, samples, &targets, state, draw, &mut scratch)?;
+        let mut draws = draws.into_iter().peekable();
+        while let Some(first) = draws.next() {
+            let mut count = Self::small(&first.1);
+            let most = match count {
+                Some(_) => {
+                    let varyings = device.varyings(&first.1.vertex, &first.1.fragment, &first.0)?;
+                    let whole = Batch::over(size, [0, 0, size[0], size[1]]);
+                    Self::most(device, &whole, varyings).min(Self::TOGETHER)
+                }
+                None => 0,
+            };
+            let mut group = vec![first];
+            while let Some(sum) = count
+                && let Some(next) = draws.peek()
+                && let Some(more) = Self::small(&next.1).filter(|more| sum + more <= most)
+                && group.len() < Self::MEMBERS
+                && Self::fit_together(&group[0], next)
+            {
+                count = Some(sum + more);
+                group.extend(draws.next());
+            }
+            if group.len() > 1 {
+                Self::draw_together(device, commands, size, samples, &targets, group, &mut scratch)?;
+            } else if let Some((state, draw)) = group.pop() {
+                Self::draw(device, commands, size, samples, &targets, state, draw, &mut scratch)?;
+            }
         }
         for color in colors {
             if let Some(resolve) = &color.resolve {
@@ -134,6 +256,39 @@ impl Rasterizer {
             }
         }
         Ok(())
+    }
+
+    /// How many triangles a draw has, if it is worth to be done together with
+    /// others.
+    fn small(draw: &Recorded) -> Option<u32> {
+        let (_, triangles) = Self::vertices(draw);
+        let all = triangles as u64 * draw.instances.len() as u64;
+        (all <= Self::SMALL as u64).then_some(all as u32)
+    }
+
+    /// Whether two draws only differ in what is in a [`Member`] and in the
+    /// arguments of their shaders.
+    fn fit_together(a: &(PipelineState, Recorded), b: &(PipelineState, Recorded)) -> bool {
+        let is_indexed = |draw: &Recorded| matches!(draw.vertices, Vertices::Indexed { .. });
+        a.0 == b.0
+            && a.1.vertex.is_like(&b.1.vertex)
+            && a.1.fragment.is_like(&b.1.fragment)
+            && is_indexed(&a.1) == is_indexed(&b.1)
+    }
+
+    /// The vertices of a draw, or their numbers, and the triangles they make.
+    fn vertices(draw: &Recorded) -> (u32, u32) {
+        let vertices = match &draw.vertices {
+            Vertices::Range(range) => range.len() as u32,
+            Vertices::Indexed { count, .. } => *count,
+            // Refused when they were recorded, see `DeviceInfo::indirect_draws`.
+            Vertices::Indirect { .. } | Vertices::IndexedIndirect { .. } => 0,
+        };
+        let triangles = match draw.state.topology {
+            Topology::Triangles => vertices / 3,
+            Topology::TriangleStrip => vertices.saturating_sub(2),
+        };
+        (vertices, triangles)
     }
 
     /// Where a level and layer of a texture is.
@@ -206,7 +361,7 @@ impl Rasterizer {
     fn draw(
         device: &Device,
         commands: &mut Commands,
-        [width, height]: [u32; 2],
+        size: [u32; 2],
         samples: u32,
         targets: &[(Target, Arc<dyn Allocation>)],
         state: PipelineState,
@@ -214,13 +369,11 @@ impl Rasterizer {
         scratch: &mut Scratch,
     ) -> Result<()> {
         let varyings = device.varyings(&draw.vertex, &draw.fragment, &state)?;
-        let (vertices, first, indices) = match &draw.vertices {
-            Vertices::Range(range) => (range.len() as u32, range.start, None),
-            Vertices::Indexed { memory, offset, count } => (*count, 0, Some((memory, *offset))),
-        };
-        let triangles = match state.draw.topology {
-            Topology::Triangles => vertices / 3,
-            Topology::TriangleStrip => vertices.saturating_sub(2),
+        let (_, triangles) = Self::vertices(&draw);
+        let (first, indices) = match &draw.vertices {
+            Vertices::Range(range) => (range.start, None),
+            Vertices::Indexed { memory, offset, count } => (0, Some((memory, *offset, *count))),
+            Vertices::Indirect { .. } | Vertices::IndexedIndirect { .. } => return Ok(()),
         };
         if triangles == 0 {
             return Ok(());
@@ -229,99 +382,200 @@ impl Rasterizer {
             return Err(Error::Invalid("a draw of more than 2^30 triangles".to_owned()));
         }
         let [x, y, w, h] = draw.scissor;
-        let start = [x / Self::TILE, y / Self::TILE];
-        let count = [(x + w).div_ceil(Self::TILE) - start[0], (y + h).div_ceil(Self::TILE) - start[1]];
-        // One for each column and each row of tiles.
-        let masks = count[0] as u64 + count[1] as u64;
-        let budget = device.raster_memory().min(1 << 31);
-        let record = Self::ROWS as u64 * size_of::<Float4>() as u64 + 4 + 12 * varyings.max(1) as u64;
-        // Of each mask a step takes a bit for a triangle, and a word before.
-        let step = Self::STEP as u64 * record + masks * (Self::STEP as u64 / 8 + 4);
-        let most = (budget / step).max(1) as u32 * Self::STEP;
-
+        let area = Batch::over(size, [x, y, x + w, y + h]);
+        let most = Self::most(device, &area, varyings);
         let all = triangles as u64 * draw.instances.len() as u64;
-        let program =
-            Program { vertex: draw.vertex, fragment: draw.fragment, state, indexed: indices.is_some(), varyings };
-        let largest = all.min(most as u64);
-        let words = largest.div_ceil(32) + largest.div_ceil(1024);
-        scratch.prepare(
-            device,
-            [
-                largest * Self::ROWS as u64 * 16,
-                largest * 4,
-                largest * 12 * varyings.max(1) as u64,
-                masks * words * 4,
-                Self::EXTENT as u64 * 4,
-            ],
-        )?;
-        let Scratch(Some([shapes, lies, passed, marks, extent])) = &*scratch else {
-            return Err(Error::Invalid("no scratch memory".to_owned()));
-        };
         if all.div_ceil(most as u64) > Commands::MOST_PARTS {
             return Err(Error::Invalid(format!("a draw of {all} triangles is too large")));
         }
+        let (vertex, fragment) = (draw.vertex, draw.fragment);
+        let program = Program { vertex, fragment, state, indexed: indices.is_some(), varyings, together: false };
+        scratch.prepare(device, all.min(most as u64), &area, varyings)?;
         let mut done = 0;
         while done < all {
             let now = (all - done).min(most as u64) as u32;
             let batch = Batch {
-                size: Vector([width as f32, height as f32]),
-                scissor: Vector([x, y, x + w, y + h]),
-                tiles: Vector([start[0], start[1], count[0], count[1]]),
                 first: (done % triangles as u64) as u32,
                 instance: draw.instances.start + (done / triangles as u64) as u32,
                 triangles,
                 vertex: first,
-                words: now.div_ceil(32),
-                summaries: now.div_ceil(1024),
+                ..area
             };
-            let bits = masks as u32 * (batch.words + batch.summaries);
-            commands.fill_bytes(marks.clone(), 0, bits as u64 * 4, 0);
-
-            let mut setup = Invocation::new(Stage::Compute, "setup", concat!(module_path!(), "::setup"));
-            setup.constant(&(program.state.draw, samples, program.indexed, varyings));
-            setup.data(&batch);
-            setup.memory::<Float4>(shapes, now * Self::ROWS, Access::ReadWrite);
-            setup.memory::<u32>(lies, now, Access::ReadWrite);
-            setup.memory::<u32>(passed, now * 3 * varyings.max(1), Access::ReadWrite);
-            setup.memory::<u32>(marks, bits, Access::ReadWrite);
-            if let Some((memory, offset)) = indices {
-                setup.memory_at::<u32>(memory, offset, vertices, Access::Read);
-            }
-            setup.include(&program.vertex);
-            let part = program.clone();
-            setup.body(move || part.setup());
-            commands.dispatch(setup, now)?;
-
-            let extent = Self::narrows(device.info().backend)
-                .then(|| Buffer::<u32>::from_memory(device, extent.clone(), Self::EXTENT as usize));
-            if let Some(extent) = &extent {
-                let marks = Buffer::from_memory(device, marks.clone(), bits as usize);
-                commands.dispatch(Self::measure(batch, &marks, extent), 1)?;
-            }
-
-            let mut fill = Invocation::new(Stage::Compute, "fill", concat!(module_path!(), "::fill"));
-            fill.constant(&(&program.state, varyings));
-            fill.data(&batch);
-            fill.memory::<Float4>(shapes, now * Self::ROWS, Access::Read);
-            fill.memory::<u32>(lies, now, Access::Read);
-            fill.memory::<u32>(passed, now * 3 * varyings.max(1), Access::Read);
-            fill.memory::<u32>(marks, bits, Access::Read);
-            if let Some(extent) = &extent {
-                fill.buffer(extent, Access::Read);
-            }
-            for target in targets {
-                Self::bind_target(&mut fill, target);
-            }
-            fill.include(&program.fragment);
-            let part = program.clone();
-            fill.body(move || part.fill());
-            let tiles = match extent {
-                Some(extent) => Dispatch::Indirect(extent),
-                None => Dispatch::Groups([count[0], count[1], 1]),
-            };
-            commands.dispatch(fill, tiles)?;
+            let source = Source::Draw(indices);
+            Self::step(device, commands, samples, targets, &program, batch.of(now), now, &source, scratch)?;
             done += now as u64;
         }
+        Ok(())
+    }
+
+    /// Draws that [fit together](Self::fit_together), in one batch. A page or
+    /// the interface of a game has thousands of small ones, and each batch looks
+    /// at all tiles.
+    fn draw_together(
+        device: &Device,
+        commands: &mut Commands,
+        size: [u32; 2],
+        samples: u32,
+        targets: &[(Target, Arc<dyn Allocation>)],
+        draws: Vec<(PipelineState, Recorded)>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        let (mut owners, mut members, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
+        let mut resources: HashMap<(usize, Option<(u64, u64)>, Access), (Resource, Access)> = HashMap::new();
+        let mut around = [u32::MAX, u32::MAX, 0, 0];
+        let mut program = None;
+        for (state, draw) in draws {
+            let varyings = device.varyings(&draw.vertex, &draw.fragment, &state)?;
+            let (_, triangles) = Self::vertices(&draw);
+            let (vertex, indices, count) = match &draw.vertices {
+                Vertices::Range(range) => (range.start, 0, 0),
+                Vertices::Indexed { memory, offset, count } => (0, memory.address() + offset, *count),
+                Vertices::Indirect { .. } | Vertices::IndexedIndirect { .. } => continue,
+            };
+            let [x, y, w, h] = draw.scissor;
+            let scissor = [x, y, x + w, y + h];
+            around = std::array::from_fn(|i| if i < 2 { around[i].min(scissor[i]) } else { around[i].max(scissor[i]) });
+            let first = owners.len() as u32;
+            owners.resize(owners.len() + triangles as usize * draw.instances.len(), members.len() as u32);
+            let instance = draw.instances.start;
+            let scissor = Vector(scissor);
+            let shaders = [&draw.vertex, &draw.fragment];
+            // Where they start among all, until it is known where these are.
+            let [vertex_arguments, fragment_arguments] = shaders.map(|shader| {
+                let start = blocks.len() * size_of::<UInt4>();
+                blocks.extend(shader.block().into_iter().map(Vector));
+                start as u64
+            });
+            let addresses = Member { indices, vertex_arguments, fragment_arguments, ..Member::zeroed() };
+            members.push(Member { scissor, count, first, instance, triangles, vertex, ..addresses });
+            for (resource, access) in shaders.into_iter().flat_map(|shader| &shader.resources) {
+                let key = match resource {
+                    Resource::Memory { memory, range } => (Arc::as_ptr(memory).cast::<()>() as usize, *range, *access),
+                    // Devices without rendering hardware have no others.
+                    Resource::Texture(_) | Resource::Sampler(_) => continue,
+                };
+                resources.entry(key).or_insert_with(|| (resource.clone(), *access));
+            }
+            program.get_or_insert_with(|| Program {
+                vertex: draw.vertex,
+                fragment: draw.fragment,
+                state,
+                indexed: matches!(draw.vertices, Vertices::Indexed { .. }),
+                varyings,
+                together: true,
+            });
+        }
+        let now = owners.len() as u32;
+        let (Some(program), 1..) = (program, now) else { return Ok(()) };
+        let area = Batch::over(size, around);
+        fn upload<T: Element>(device: &Device, commands: &mut Commands, list: &[T]) -> Result<Buffer<T>> {
+            let memory = device.scratch(size_of_val(list) as u64)?;
+            let buffer = Buffer::from_memory(device, memory, list.len());
+            commands.write(&buffer, list)?;
+            Ok(buffer)
+        }
+        let blocks = upload(device, commands, &blocks)?;
+        for member in &mut members {
+            member.vertex_arguments += blocks.pointer().address();
+            member.fragment_arguments += blocks.pointer().address();
+        }
+        let source = Source::Draws {
+            owners: upload(device, commands, &owners)?,
+            members: upload(device, commands, &members)?,
+            blocks,
+            resources: resources.into_values().collect(),
+        };
+        scratch.prepare(device, now as u64, &area, program.varyings)?;
+        Self::step(device, commands, samples, targets, &program, area.of(now), now, &source, scratch)
+    }
+
+    /// Bytes for each triangle besides its bits in the masks.
+    fn record_size(varyings: u32) -> u64 {
+        Self::ROWS as u64 * size_of::<Float4>() as u64 + 4 + 12 * varyings.max(1) as u64
+    }
+
+    /// The most triangles of a batch, by the memory they may take.
+    fn most(device: &Device, area: &Batch, varyings: u32) -> u32 {
+        let budget = device.raster_memory().min(1 << 31);
+        // Of each mask a step takes a bit for a triangle, and a word before.
+        let step = Self::STEP as u64 * Self::record_size(varyings) + area.masks() * (Self::STEP as u64 / 8 + 4);
+        (budget / step).max(1) as u32 * Self::STEP
+    }
+
+    /// Draws `now` triangles.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        device: &Device,
+        commands: &mut Commands,
+        samples: u32,
+        targets: &[(Target, Arc<dyn Allocation>)],
+        program: &Program,
+        batch: Batch,
+        now: u32,
+        source: &Source<'_>,
+        scratch: &Scratch,
+    ) -> Result<()> {
+        let Scratch(Some([shapes, lies, passed, marks, extent])) = scratch else {
+            return Err(Error::Invalid("no scratch memory".to_owned()));
+        };
+        let varyings = program.varyings;
+        let bits = batch.masks() as u32 * (batch.words + batch.summaries);
+        commands.fill_bytes(marks.clone(), 0, bits as u64 * 4, 0);
+
+        // The shader with its arguments, or the arguments of all members.
+        let include = |kernel: &mut Invocation, shader: &Invocation| match source {
+            Source::Draw(_) => kernel.include(shader),
+            Source::Draws { owners, members, blocks, resources } => {
+                kernel.buffer(owners, Access::Read);
+                kernel.buffer(members, Access::Read);
+                kernel.uses(blocks, Access::Read);
+                kernel.resources.extend(resources.iter().cloned());
+                kernel.include_program(shader);
+            }
+        };
+        let mut setup = Invocation::new(Stage::Compute, "setup", concat!(module_path!(), "::setup"));
+        setup.constant(&(program.state.draw, samples, program.indexed, varyings, program.together));
+        setup.data(&batch);
+        setup.memory::<Float4>(shapes, now * Self::ROWS, Access::ReadWrite);
+        setup.memory::<u32>(lies, now, Access::ReadWrite);
+        setup.memory::<u32>(passed, now * 3 * varyings.max(1), Access::ReadWrite);
+        setup.memory::<u32>(marks, bits, Access::ReadWrite);
+        if let Source::Draw(Some((memory, offset, count))) = source {
+            setup.memory_at::<u32>(memory, *offset, *count, Access::Read);
+        }
+        include(&mut setup, &program.vertex);
+        let part = program.clone();
+        setup.body(move || part.setup());
+        commands.dispatch(setup, now)?;
+
+        let extent = Self::narrows(device.info().backend)
+            .then(|| Buffer::<u32>::from_memory(device, extent.clone(), Self::EXTENT as usize));
+        if let Some(extent) = &extent {
+            let marks = Buffer::from_memory(device, marks.clone(), bits as usize);
+            commands.dispatch(Self::measure(batch, &marks, extent), 1)?;
+        }
+
+        let mut fill = Invocation::new(Stage::Compute, "fill", concat!(module_path!(), "::fill"));
+        fill.constant(&(&program.state, varyings, program.together));
+        fill.data(&batch);
+        fill.memory::<Float4>(shapes, now * Self::ROWS, Access::Read);
+        fill.memory::<u32>(lies, now, Access::Read);
+        fill.memory::<u32>(passed, now * 3 * varyings.max(1), Access::Read);
+        fill.memory::<u32>(marks, bits, Access::Read);
+        if let Some(extent) = &extent {
+            fill.buffer(extent, Access::Read);
+        }
+        for target in targets {
+            Self::bind_target(&mut fill, target);
+        }
+        include(&mut fill, &program.fragment);
+        let part = program.clone();
+        fill.body(move || part.fill());
+        let tiles = match extent {
+            Some(extent) => Dispatch::Indirect(extent),
+            None => Dispatch::Groups([batch.tiles.0[2], batch.tiles.0[3], 1]),
+        };
+        commands.dispatch(fill, tiles)?;
         Ok(())
     }
 
@@ -443,6 +697,7 @@ impl Rasterizer {
         #[constant] cull: Cull,
         #[constant] samples: u32,
         batch: Batch,
+        scissor: UInt4,
         masks: &mut [u32],
         triangle: u32,
         a: Float4,
@@ -465,8 +720,8 @@ impl Rasterizer {
             Cull::Clockwise => visible & front,
             Cull::CounterClockwise => visible & !front,
         };
-        let low_limit = batch.scissor.xy.cast::<i32>();
-        let high_limit = batch.scissor.zw.cast::<i32>() - 1;
+        let low_limit = scissor.xy.cast::<i32>();
+        let high_limit = scissor.zw.cast::<i32>() - 1;
         let mut low = low_limit;
         let mut high = high_limit;
         if a.w > 0.0 && b.w > 0.0 && c.w > 0.0 {
@@ -505,7 +760,16 @@ impl Rasterizer {
 struct Scratch(Option<[Arc<dyn Allocation>; 5]>);
 
 impl Scratch {
-    fn prepare(&mut self, device: &Device, sizes: [u64; 5]) -> Result<()> {
+    /// Makes room for batches of up to `most` triangles.
+    fn prepare(&mut self, device: &Device, most: u64, area: &Batch, varyings: u32) -> Result<()> {
+        let words = most.div_ceil(32) + most.div_ceil(Rasterizer::SUMMARY as u64);
+        let sizes = [
+            most * Rasterizer::ROWS as u64 * size_of::<Float4>() as u64,
+            most * 4,
+            most * 12 * varyings.max(1) as u64,
+            area.masks() * words * 4,
+            Rasterizer::EXTENT as u64 * 4,
+        ];
         // Only what is too small is replaced: work holds the old one until it
         // is done.
         let old = self.0.take().map(|memory| memory.map(Some)).unwrap_or_default();
@@ -551,11 +815,17 @@ impl Program {
         let lies = View::<u32>::parameter(Access::ReadWrite);
         let passed = View::<u32>::parameter(Access::ReadWrite);
         let masks = View::<u32>::parameter(Access::ReadWrite);
-        let indices = self.indexed.then(|| View::<u32>::parameter(Access::Read));
+        let indices = (self.indexed && !self.together).then(|| View::<u32>::parameter(Access::Read));
+        let members = self.together.then(Members::parameters);
         let id = Global::id().x();
-        let order = batch.first + id;
-        let instance = batch.instance + order / batch.triangles;
-        let number = order % batch.triangles;
+        let member = members.map(|members| members.of(id));
+        let (first, instance, triangles, first_vertex, scissor) = match &member {
+            Some(member) => (id - member.first, member.instance, member.triangles, member.vertex, member.scissor),
+            None => (batch.first + id, batch.instance, batch.triangles, batch.vertex, batch.scissor),
+        };
+        let instance = instance + first / triangles;
+        let number = first % triangles;
+        let arguments = member.as_ref().map(|member| member.vertex_arguments);
         let corners = Flow::array(Float4::splat(0.0).constant(), 3);
         Flow::for_each(Flow::range::<u32>(0, 3), |corner: Expr<u32>| {
             let place = match self.state.draw.topology {
@@ -566,11 +836,18 @@ impl Program {
                     number + odd.select::<u32>(3u32.constant() - corner, corner)
                 }
             };
-            let vertex = match indices {
-                Some(indices) => indices.at(place).get(),
-                None => batch.vertex + place,
+            let vertex = match (indices, &member) {
+                (Some(indices), _) => indices.at(place).get(),
+                // SAFETY: the member says how many there are, the buffer is
+                // among the resources, and a draw without any has no triangles.
+                (None, Some(member)) if self.indexed => unsafe {
+                    let indices = <Pointer<u32> as KernelType>::from_leaves(&[member.indices.id()]);
+                    indices.view(member.count).at(place).get()
+                },
+                _ => first_vertex + place,
             };
-            corners.at(corner).set(self.shade_vertex(vertex, instance, passed, (id * 3 + corner) * self.varyings));
+            let first = (id * 3 + corner) * self.varyings;
+            corners.at(corner).set(self.shade_vertex(batch, vertex, instance, passed, first, arguments));
         });
         let [a, b, c] = [0u32, 1, 2].map(|i| corners.at(i).get());
         // What follows multiplies up to three of them, and only ratios matter.
@@ -585,22 +862,41 @@ impl Program {
         shapes.at(id * Rasterizer::ROWS + 3).set(divisors);
         let [bc, ca, ab] = edges;
         let (cull, samples) = (self.state.draw.cull, self.state.samples);
-        lies.at(id).set(Rasterizer::bin(cull, samples, batch, masks, id, a, b, c, bc, ca, ab));
+        lies.at(id).set(Rasterizer::bin(cull, samples, batch, scissor, masks, id, a, b, c, bc, ca, ab));
+    }
+
+    /// Describes a shader, whose arguments are in a block at `arguments` or
+    /// among those of the kernel.
+    fn describe(shader: &Invocation, batch: Value<Batch>, arguments: Option<Expr<u64>>) {
+        let [width, height] = [batch.size.x(), batch.size.y()].map(|length| length.cast::<u32>().id());
+        let size = [width, height, 1u32.constant().id()];
+        Builder::with_size(size, || match arguments {
+            // SAFETY: the host wrote the blocks of the members there. All have
+            // the parameters of this one (`fit_together`), and what they name is
+            // among the resources of the kernel.
+            Some(address) => unsafe {
+                Builder::with_arguments_at(address.id(), shader.parameters(), || shader.describe());
+            },
+            None => shader.describe(),
+        });
     }
 
     fn shade_vertex(
         &self,
+        batch: Value<Batch>,
         vertex: Expr<u32>,
         instance: Expr<u32>,
         passed: View<u32>,
         first: Expr<u32>,
+        arguments: Option<Expr<u64>>,
     ) -> Value<Float4> {
         let [number, copy] = [vertex, instance].map(|value| {
             let id = Builder::with(|b| b.local(Scalar::U32, None));
             Self::store(id, value.id());
             id
         });
-        let (block, interface) = Self::inline(|| VertexContext::with(number, copy, || self.vertex.describe()));
+        let (block, interface) =
+            Self::inline(|| VertexContext::with(number, copy, || Self::describe(&self.vertex, batch, arguments)));
         Self::push(block);
         for (n, (id, varying)) in (0u32..).zip(&interface.varyings) {
             let value = Self::load(*id, varying.scalar);
@@ -627,6 +923,7 @@ impl Program {
         let extent = extent.then(|| View::<u32>::parameter(Access::Read));
         let formats: Vec<TextureFormat> = self.state.colors.iter().copied().chain(self.state.depth).collect();
         let targets: Vec<_> = formats.iter().map(|_| Shader::argument::<Target>()).collect();
+        let members = self.together.then(Members::parameters);
         let samples = Rasterizer::samples(self.state.samples);
 
         // The bits of the number take turns for x and y, so that the lowest
@@ -643,8 +940,10 @@ impl Program {
         let x = (batch.tiles.x() + tile.x()) * Rasterizer::TILE + x;
         let y = (batch.tiles.y() + tile.y()) * Rasterizer::TILE + y;
         let less = |a: Expr<u32>, b: Expr<u32>| a.compare(CompareOp::Lt, b);
-        let scissor = batch.scissor;
-        let inside = !less(x, scissor.x()) & !less(y, scissor.y()) & less(x, scissor.z()) & less(y, scissor.w());
+        let is_inside = |scissor: Value<UInt4>| {
+            !less(x, scissor.x()) & !less(y, scissor.y()) & less(x, scissor.z()) & less(y, scissor.w())
+        };
+        let inside = is_inside(batch.scissor);
         let pixel = uint2(x, y);
 
         let size = batch.words + batch.summaries;
@@ -714,7 +1013,11 @@ impl Program {
                     let shape = [0, 1, 2, 3].map(|row| shapes.at(triangle * Rasterizer::ROWS + row).get());
                     let lie = lies.at(triangle).get();
                     let first = triangle * 3 * self.varyings;
-                    let passes = self.shade_pixel(batch, pixel, inside, shape, lie, passed, first, &samples, &held);
+                    let member = members.as_ref().map(|members| members.of(triangle));
+                    let inside = member.as_ref().map_or(inside, |member| is_inside(member.scissor));
+                    let arguments = member.map(|member| member.fragment_arguments);
+                    let passes =
+                        self.shade_pixel(batch, pixel, inside, shape, lie, passed, first, &samples, &held, arguments);
                     touched.set(touched.get() | passes);
                 });
                 // The others may still read what the first subgroup found.
@@ -870,6 +1173,7 @@ impl Program {
         first: Expr<u32>,
         samples: &[Sample],
         held: &[Vec<<Float4 as KernelType>::Place>],
+        arguments: Option<Expr<u64>>,
     ) -> Expr<bool> {
         let zero = 0.0f32.constant();
         let has = |bit: u32| (lie & bit).compare(CompareOp::Ne, 0);
@@ -897,7 +1201,7 @@ impl Program {
         let depth_at = |weights| base + sum(weights, rest) / sum(weights, w);
 
         let fragment = &self.fragment;
-        let (block, interface) = Self::inline(|| FragmentContext::with(|| fragment.describe()));
+        let (block, interface) = Self::inline(|| FragmentContext::with(|| Self::describe(fragment, batch, arguments)));
         let test = self.state.draw.depth;
         let depths = self.state.depth.map(|_| &held[held.len() - 1]);
         let test_depth = |new: Expr<f32>, sample: usize| {
@@ -1009,11 +1313,24 @@ impl Program {
     }
 
     fn blend(blend: Blend, new: Value<Float4>, old: Value<Float4>) -> Value<Float4> {
-        match blend {
-            Blend::Replace => new,
-            Blend::Over => new + old * (1.0f32.constant() - new.w()),
-            Blend::Add => new + old,
-            Blend::Multiply => new * old,
+        let Some((source, target)) = blend.factors() else { return new };
+        let one = 1.0f32.constant();
+        let scaled = |color: Value<Float4>, factor: BlendFactor| match factor {
+            BlendFactor::Zero => None,
+            BlendFactor::One => Some(color),
+            BlendFactor::SourceColor => Some(color * new),
+            BlendFactor::OneMinusSourceColor => Some(color * (Float4::splat(1.0).constant() - new)),
+            BlendFactor::SourceAlpha => Some(color * new.w()),
+            BlendFactor::OneMinusSourceAlpha => Some(color * (one - new.w())),
+            BlendFactor::TargetColor => Some(color * old),
+            BlendFactor::OneMinusTargetColor => Some(color * (Float4::splat(1.0).constant() - old)),
+            BlendFactor::TargetAlpha => Some(color * old.w()),
+            BlendFactor::OneMinusTargetAlpha => Some(color * (one - old.w())),
+        };
+        match (scaled(new, source), scaled(old, target)) {
+            (Some(new), Some(old)) => new + old,
+            (Some(color), None) | (None, Some(color)) => color,
+            (None, None) => Float4::splat(0.0).constant(),
         }
     }
 

@@ -8,10 +8,11 @@
 
 mod analysis;
 mod emit;
+mod tile;
 
 use crate::device::BackendKind;
 use crate::error::{Error, Result};
-use crate::ir::Kernel;
+use crate::ir::{Kernel, TileShape};
 use analysis::Analysis;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{AbiParam, Signature, types};
@@ -21,6 +22,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use emit::Emitter;
+use tile::NativeTile;
 
 /// What a run of the code gets: a subgroup of a workgroup.
 #[repr(C)]
@@ -80,6 +82,11 @@ impl NativeProgram {
         {
             true
         }
+    }
+
+    /// The matrix products that kernels can use.
+    pub fn tiles() -> Vec<TileShape> {
+        NativeTile::shapes()
     }
 
     /// Whether the processor has the vector instructions the code needs.

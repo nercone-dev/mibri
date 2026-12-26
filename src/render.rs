@@ -1,12 +1,14 @@
-use crate::backend::{Allocation, Command, Program, Resource};
+use crate::backend::{Allocation, Program, Resource};
 use crate::buffer::Buffer;
 use crate::commands::Commands;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Stage, TextureModel};
+use crate::kernel::{Element, Global};
 use crate::program::Invocation;
 use crate::raster::Rasterizer;
 use crate::texture::{Texture, TextureFormat, TextureMemory};
+use mibri_macros::kernel;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -83,6 +85,41 @@ pub enum Blend {
     Add,
     /// `new * old`
     Multiply,
+    /// `new * source + old * target`, for each channel. The two factors give all
+    /// operators of Porter and Duff, `screen` (`One`, `OneMinusSourceColor`) and
+    /// more.
+    Factors { source: BlendFactor, target: BlendFactor },
+}
+
+/// What a colour is multiplied with when it is blended. "Source" is the new
+/// colour, "target" the one that is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    /// Each channel with the same channel, also alpha with alpha.
+    SourceColor,
+    OneMinusSourceColor,
+    SourceAlpha,
+    OneMinusSourceAlpha,
+    TargetColor,
+    OneMinusTargetColor,
+    TargetAlpha,
+    OneMinusTargetAlpha,
+}
+
+impl Blend {
+    /// The factors of the new and of the old colour. `None` if the new one just
+    /// replaces the old one.
+    pub const fn factors(self) -> Option<(BlendFactor, BlendFactor)> {
+        match self {
+            Self::Replace => None,
+            Self::Over => Some((BlendFactor::One, BlendFactor::OneMinusSourceAlpha)),
+            Self::Add => Some((BlendFactor::One, BlendFactor::One)),
+            Self::Multiply => Some((BlendFactor::TargetColor, BlendFactor::Zero)),
+            Self::Factors { source, target } => Some((source, target)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -197,6 +234,42 @@ pub enum Vertices {
         offset: u64,
         count: u32,
     },
+    /// As [`DrawArguments`] in memory say, which are `draws` draws.
+    Indirect {
+        memory: Arc<dyn Allocation>,
+        offset: u64,
+        draws: u32,
+    },
+    /// As [`IndexedDrawArguments`] in memory say.
+    IndexedIndirect {
+        indices: (Arc<dyn Allocation>, u64),
+        memory: Arc<dyn Allocation>,
+        offset: u64,
+        draws: u32,
+    },
+}
+
+/// A draw that a kernel can write to a buffer, for [`Pass::draw_indirect`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, mibri_macros::KernelType)]
+pub struct DrawArguments {
+    pub vertices: u32,
+    /// None if it is zero, which leaves out the draw.
+    pub instances: u32,
+    pub first_vertex: u32,
+    pub first_instance: u32,
+}
+
+/// The same for [`Pass::draw_indexed_indirect`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, mibri_macros::KernelType)]
+pub struct IndexedDrawArguments {
+    pub indices: u32,
+    pub instances: u32,
+    pub first_index: u32,
+    /// Added to each index.
+    pub vertex_offset: i32,
+    pub first_instance: u32,
 }
 
 /// A draw, as backends get it.
@@ -248,9 +321,14 @@ pub struct Pass<'a> {
     samples: u32,
     scissor: [u32; 4],
     draws: Vec<Recorded>,
+    /// Kernels that check indirect draws before the pass, and how many each has.
+    limits: Vec<(Invocation, u32)>,
 }
 
 impl<'a> Pass<'a> {
+    /// Resources that are compared with those of the next draw.
+    const RECENT: usize = 8;
+
     pub(crate) fn new(device: &'a Device, targets: &Targets<'a>) -> Result<Self> {
         let refused = |message: &str| Error::Invalid(format!("render pass: {message}"));
         if targets.misplaced {
@@ -325,6 +403,7 @@ impl<'a> Pass<'a> {
             samples,
             scissor: [0, 0, size[0], size[1]],
             draws: Vec::new(),
+            limits: Vec::new(),
         })
     }
 
@@ -372,6 +451,83 @@ impl<'a> Pass<'a> {
         vertex.uses(indices, Access::Read);
         let vertices = Vertices::Indexed { memory: indices.memory.clone(), offset: indices.offset, count };
         self.record(vertex, fragment, state, vertices, instances)
+    }
+
+    /// Draws what a buffer says when the pass runs: a draw for each of its
+    /// elements, one after the other. A kernel can write them, for example to
+    /// leave out what nobody sees. Needs [`DeviceInfo::indirect_draws`].
+    ///
+    /// [`DeviceInfo::indirect_draws`]: crate::DeviceInfo::indirect_draws
+    pub fn draw_indirect(
+        &mut self,
+        vertex: Invocation,
+        fragment: Invocation,
+        state: DrawState,
+        draws: &Buffer<DrawArguments>,
+    ) -> Result<()> {
+        let count = self.check_indirect(draws)?;
+        let mut vertex = vertex;
+        vertex.uses(draws, Access::Read);
+        let vertices = Vertices::Indirect { memory: draws.memory.clone(), offset: draws.offset, draws: count };
+        self.record(vertex, fragment, state, vertices, 0..1)
+    }
+
+    /// The same with the vertices an index buffer names. Of a draw that goes
+    /// beyond the end of `indices` only the part before is done.
+    pub fn draw_indexed_indirect(
+        &mut self,
+        vertex: Invocation,
+        fragment: Invocation,
+        state: DrawState,
+        indices: &Buffer<u32>,
+        draws: &Buffer<IndexedDrawArguments>,
+    ) -> Result<()> {
+        let count = self.check_indirect(draws)?;
+        if !indices.device.is(self.device) {
+            return Err(Error::Invalid("the index buffer belongs to another device".to_owned()));
+        }
+        let length = u32::try_from(indices.len()).map_err(|_| Error::Invalid("too many indices".to_owned()))?;
+        // Nobody else checks what the draws say.
+        let mut draws = draws.clone();
+        if self.device.backend().target().checked {
+            let memory = self.device.scratch(draws.size())?;
+            let limited = Buffer::from_memory(self.device, memory, draws.len());
+            self.limits.push((Self::limit(length, &draws, &limited), count));
+            draws = limited;
+        }
+        let mut vertex = vertex;
+        vertex.uses(indices, Access::Read);
+        vertex.uses(&draws, Access::Read);
+        let vertices = Vertices::IndexedIndirect {
+            indices: (indices.memory.clone(), indices.offset),
+            memory: draws.memory.clone(),
+            offset: draws.offset,
+            draws: count,
+        };
+        self.record(vertex, fragment, state, vertices, 0..1)
+    }
+
+    fn check_indirect<T: Element>(&self, draws: &Buffer<T>) -> Result<u32> {
+        if !self.device.info().indirect_draws {
+            return Err(Error::Unavailable(format!("{} draws nothing that a buffer says", self.device.info().name)));
+        }
+        if !draws.device.is(self.device) {
+            return Err(Error::Invalid("the buffer of draws belongs to another device".to_owned()));
+        }
+        if !(draws.pointer().address().is_multiple_of(4) && draws.offset.is_multiple_of(4)) {
+            return Err(Error::Invalid("draws start at a multiple of four bytes".to_owned()));
+        }
+        u32::try_from(draws.len()).map_err(|_| Error::Invalid("too many draws".to_owned()))
+    }
+
+    /// Keeps draws inside of `length` indices.
+    #[kernel]
+    fn limit(length: u32, draws: &[IndexedDrawArguments], limited: &mut [IndexedDrawArguments]) {
+        let i = Global::id().x;
+        let mut draw = draws[i];
+        draw.first_index = draw.first_index.min(length);
+        draw.indices = draw.indices.min(length - draw.first_index);
+        limited[i] = draw;
     }
 
     fn record(
@@ -425,14 +581,36 @@ impl<'a> Pass<'a> {
             let draws = self.draws.into_iter().map(|draw| (state(draw.state), draw)).collect();
             return Rasterizer::record(self.device, commands, self.size, self.samples, &colors, &depth, draws);
         }
+        for (kernel, draws) in self.limits {
+            commands.dispatch(kernel, draws)?;
+        }
         let mut resources: Vec<(Resource, Access)> = Vec::new();
         for texture in self.targets.textures() {
             resources.push((Resource::Texture(texture.memory.clone()), Access::ReadWrite));
         }
+        // Draws after each other mostly have the same shaders.
+        let mut programs: Vec<Arc<dyn Program>> = Vec::with_capacity(self.draws.len());
+        for (number, draw) in self.draws.iter().enumerate() {
+            let is_like = |before: &&Recorded| {
+                before.state == draw.state
+                    && before.vertex.is_like(&draw.vertex)
+                    && before.fragment.is_like(&draw.fragment)
+            };
+            let before = number.checked_sub(1).map(|before| &self.draws[before]).filter(is_like);
+            programs.push(match (before, programs.last()) {
+                (Some(_), Some(program)) => program.clone(),
+                _ => self.device.pipeline(&draw.vertex, &draw.fragment, &state(draw.state))?,
+            });
+        }
         let mut draws = Vec::with_capacity(self.draws.len());
-        for mut draw in self.draws {
-            let program = self.device.pipeline(&draw.vertex, &draw.fragment, &state(draw.state))?;
-            resources.extend(draw.vertex.resources.iter().chain(&draw.fragment.resources).cloned());
+        for (mut draw, program) in self.draws.into_iter().zip(programs) {
+            for (resource, access) in draw.vertex.resources.iter().chain(&draw.fragment.resources) {
+                // Most are what the draws right before used, too.
+                let recent = &resources[resources.len().saturating_sub(Self::RECENT)..];
+                if !recent.iter().any(|(known, how)| how == access && known.is_same(resource)) {
+                    resources.push((resource.clone(), *access));
+                }
+            }
             let size = Some([self.size[0], self.size[1], 1]);
             draws.push(Draw {
                 program,
@@ -443,8 +621,7 @@ impl<'a> Pass<'a> {
                 scissor: draw.scissor,
             });
         }
-        let pass = RenderPass { size: self.size, colors, depth, draws, resources: resources.clone() };
-        commands.push(Command::Render(pass), &resources);
+        commands.push_pass(RenderPass { size: self.size, colors, depth, draws, resources });
         Ok(())
     }
 }

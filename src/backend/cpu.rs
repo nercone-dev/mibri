@@ -139,6 +139,7 @@ impl CPUBackend {
             float16: true,
             atomic64: true,
             float32_filter: true,
+            indirect_draws: false,
         }
     }
 
@@ -172,7 +173,7 @@ impl CPUBackend {
             exact_fma: NativeProgram::has_fma(),
             own_reductions: false,
             float_atomics: false,
-            tiles: Vec::new(),
+            tiles: NativeProgram::tiles(),
             tile_alignment: 1,
             max_groups: [u32::MAX; 3],
             max_invocations: None,

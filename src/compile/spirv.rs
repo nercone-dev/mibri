@@ -1000,7 +1000,7 @@ impl<'a> SPIRVWriter<'a> {
                 let id = self.tiles[tile.0 as usize];
                 let tile = self.kernel.tiles[tile.0 as usize];
                 let ty = self.tile_type(&tile);
-                let zero = self.component_type(tile.scalar);
+                let zero = self.component_type(tile.scalar());
                 let zero = self.null(zero);
                 let zero = self.result(Code::CompositeConstruct, ty, &[zero]);
                 self.act(Code::Store, &[id, zero]);
@@ -1025,7 +1025,7 @@ impl<'a> SPIRVWriter<'a> {
                 self.act(Code::CooperativeMatrixStoreKHR, &operands);
             }
             Statement::TileMultiply { accumulator, a, b } => {
-                let kinds = [a, b, accumulator, accumulator].map(|tile| self.kernel.tiles[tile.0 as usize].scalar);
+                let kinds = [a, b, accumulator, accumulator].map(|tile| self.kernel.tiles[tile.0 as usize].scalar());
                 let [c, a, b] = [accumulator, a, b].map(|tile| {
                     let ty = self.tile_type(&self.kernel.tiles[tile.0 as usize]);
                     self.result(Code::Load, ty, &[self.tiles[tile.0 as usize]])
@@ -1065,11 +1065,11 @@ impl<'a> SPIRVWriter<'a> {
             TileUse::B => spirv::CooperativeMatrixUse::MatrixBKHR,
             TileUse::Accumulator => spirv::CooperativeMatrixUse::MatrixAccumulatorKHR,
         };
-        self.type_id(TypeKey::Matrix(tile.scalar, tile.rows, tile.columns, role as u32))
+        self.type_id(TypeKey::Matrix(tile.scalar(), tile.rows(), tile.columns(), role as u32))
     }
 
     fn tile_place(&mut self, place: &TilePlace, tile: &Tile, transposed: bool) -> (ID, Vec<u32>) {
-        let scalar = tile.scalar;
+        let scalar = tile.scalar();
         match place {
             TilePlace::Buffer(address) => {
                 // Matrices are loaded from arrays.
@@ -1084,7 +1084,7 @@ impl<'a> SPIRVWriter<'a> {
                 let first = self.word(0);
                 let pointer = self.result(Code::AccessChain, element, &[block, first, first]);
                 // As much as Vulkan asks for: a row (or column), or 16 bytes.
-                let line = if transposed { tile.rows } else { tile.columns };
+                let line = if transposed { tile.rows() } else { tile.columns() };
                 let alignment = (line * scalar.size()).min(Self::TILE_ALIGNMENT);
                 (pointer, self.visible(Some(alignment)))
             }

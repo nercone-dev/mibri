@@ -67,6 +67,25 @@ pub enum Resource {
     Sampler(SamplerStorage),
 }
 
+impl Resource {
+    /// Whether both are the same part of the same thing.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Memory { memory, range }, Self::Memory { memory: other, range: others }) => {
+                Arc::ptr_eq(memory, other) && range == others
+            }
+            (Self::Texture(texture), Self::Texture(other)) => texture.is(other),
+            (Self::Sampler(SamplerStorage::Object(own)), Self::Sampler(SamplerStorage::Object(other))) => {
+                Arc::ptr_eq(own, other)
+            }
+            (Self::Sampler(SamplerStorage::Memory(own)), Self::Sampler(SamplerStorage::Memory(other))) => {
+                Arc::ptr_eq(own, other)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// How many workgroups run.
 #[derive(Clone)]
 pub enum GroupCount {

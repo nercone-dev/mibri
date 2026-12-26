@@ -1,6 +1,6 @@
 //! What every test needs: all devices of this machine.
 
-use mibri::{BackendKind, Device, DeviceKind, DeviceOptions};
+use mibri::{BackendKind, Device, DeviceKind, DeviceOptions, FileCache};
 use std::sync::OnceLock;
 
 pub struct Devices;
@@ -14,7 +14,9 @@ impl Devices {
                 BackendKind::from_name(&name).unwrap_or_else(|| panic!("MIBRI_BACKEND names no backend: {name}"))
             });
             let list = Device::list().into_iter().filter(|info| wanted.is_none_or(|b| info.backend == b));
-            let options = DeviceOptions { validation: true, ..DeviceOptions::default() };
+            // HIP takes minutes to compile all kernels of the tests.
+            let cache = std::env::var_os("MIBRI_TEST_CACHE").map(|path| FileCache::open(path).unwrap());
+            let options = DeviceOptions { validation: true, program_cache: cache, ..DeviceOptions::default() };
             let devices: Vec<_> = list
                 .map(|info| {
                     Device::open(&info, options.clone())

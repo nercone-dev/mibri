@@ -43,6 +43,7 @@ These remain although the source is the same:
 | `mul_add` | Vulkan devices without `VK_KHR_shader_fma` may round twice |
 | Accuracy of `sin`, `exp`, ... | Differs in the last bits |
 | Rendering | In hardware on Metal and Vulkan, by kernels on CPU, CUDA and HIP. Pixels at the very edge of a triangle can differ |
+| Draws that a buffer describes | On Metal, and on Vulkan devices with `drawIndirectFirstInstance` (`DeviceInfo::indirect_draws`) |
 | Order of invocations | Undefined, and really different |
 | Work after a failure | A fault on a CUDA device makes the driver refuse all later work of the process |
 

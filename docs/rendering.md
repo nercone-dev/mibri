@@ -55,6 +55,14 @@ says how colours are blended (`Blend`), whether and how the depth is tested
 triangles (`Topology`). In a strip the index `u32::MAX` is reserved: some devices start a new
 strip there. `pass.scissor` limits the following draws to a rectangle.
 
+Colours have premultiplied alpha. `Blend::Over`, `Add` and `Multiply` are what most pictures need;
+`Blend::Factors` takes any two factors, for the other operators of Porter and Duff or for `screen`.
+
+`pass.draw_indirect` and `pass.draw_indexed_indirect` take the numbers of vertices and instances from a
+buffer of `DrawArguments` or `IndexedDrawArguments`, a draw for each element. A kernel can write them,
+for example to leave out what nobody sees. They need rendering hardware: `DeviceInfo::indirect_draws`
+says whether the device has it.
+
 Draws take effect in order, also where they overlap in a pixel.
 
 `Shader::discard()` keeps a pixel from being written, and `Shader::set_depth` replaces
@@ -170,6 +178,6 @@ or Vulkan device that has one, which costs time for each frame.
 
 ## Not available
 
-Points and lines, geometry and tessellation shaders, stencil buffers, draws whose size
-comes from a buffer, and writing to memory from shaders. Lines and points are drawn
+Points and lines, geometry and tessellation shaders, stencil buffers, compressed
+textures, and writing to memory from shaders. Lines and points are drawn
 as triangles; the rest is usually better done by a kernel.
