@@ -4,9 +4,9 @@
 mod common;
 
 use common::Devices;
-use mibri::ir::{Access, CompareOp, Stage};
+use mibri::ir::{Access, CompareOp, Scalar, Stage, TileShape};
 use mibri::prelude::*;
-use mibri::{Buffer, Commands, Device, Invocation, MemoryLocation, QueueKind};
+use mibri::{Buffer, Commands, Device, Error, Invocation, MemoryLocation, QueueKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -516,5 +516,58 @@ fn kernels_can_only_be_so_deep() {
             assert_eq!(result.is_ok(), works, "{depth}");
         }
         assert_eq!(out.read().unwrap(), [1]);
+    });
+}
+
+#[kernel(workgroup = 4)]
+fn smuggled_variable(texture: Texture2D, on: u32, out: &mut [f32]) {
+    let slot = host!(std::cell::Cell::new(None));
+    if on != 0 {
+        host!(slot.set(Some(Flow::variable(texture))));
+    }
+    let texture = host!(slot.get().unwrap().get());
+    out[Global::id().x] = texture.load(uint2(1, 1), 0).x;
+}
+
+#[kernel(workgroup = 4)]
+fn smuggled_array(texture: Texture2D, on: u32, out: &mut [f32]) {
+    let slot = host!(std::cell::Cell::new(None));
+    if on != 0 {
+        host!(slot.set(Some(Flow::array(texture, 4))));
+    }
+    let texture = host!(slot.get().unwrap().at(1u32).get());
+    out[Global::id().x] = texture.load(uint2(1, 1), 0).x;
+}
+
+/// Where the block did not run they were never written, and a handle that is
+/// zero, or left over, leads anywhere.
+#[test]
+fn variables_do_not_leave_their_block() {
+    Devices::each(|device| {
+        let texture = device.texture(TextureDescriptor::new(TextureFormat::R8Unorm, 4, 4)).unwrap();
+        let out = device.buffer::<f32>(4).unwrap();
+        for kernel in [smuggled_variable(&texture, 0, &out), smuggled_array(&texture, 0, &out)] {
+            let error = device.run(kernel, 4).unwrap_err();
+            assert!(matches!(&error, Error::Kernel(message) if message.contains("block")), "{error}");
+        }
+    });
+}
+
+#[kernel(workgroup = 32)]
+fn tile_to_what_is_read(#[constant] shape: TileShape, from: &[f32]) {
+    let tile = Tile::<f32>::accumulator(shape);
+    // SAFETY: never run.
+    unsafe { tile.store(from, 0u32, shape.columns) };
+}
+
+/// Nobody would wait for such a write.
+#[test]
+fn tiles_are_not_stored_to_buffers_that_are_read() {
+    Devices::each(|device| {
+        let shapes = device.backend().target().tiles.clone();
+        let Some(shape) = shapes.into_iter().find(|shape| shape.accumulator == Scalar::F32) else { return };
+        let from = device.buffer::<f32>((shape.rows * shape.columns) as usize).unwrap();
+        let error = device.run(tile_to_what_is_read(shape, &from), 32).unwrap_err();
+        assert!(matches!(&error, Error::Kernel(message) if message.contains("&mut")), "{error}");
     });
 }

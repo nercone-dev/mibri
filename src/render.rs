@@ -1,4 +1,4 @@
-use crate::backend::{Allocation, Program, Resource};
+use crate::backend::{Allocation, Command, Program, Resource};
 use crate::buffer::Buffer;
 use crate::commands::Commands;
 use crate::device::Device;
@@ -621,7 +621,7 @@ impl<'a> Pass<'a> {
                 scissor: draw.scissor,
             });
         }
-        commands.push_pass(RenderPass { size: self.size, colors, depth, draws, resources });
+        commands.push(Command::Render(RenderPass { size: self.size, colors, depth, draws, resources }));
         Ok(())
     }
 }

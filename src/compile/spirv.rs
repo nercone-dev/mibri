@@ -29,6 +29,11 @@ pub struct SPIRVOptions {
     /// Whether rounding and subnormals may differ between the types.
     pub independent_floats: bool,
     pub maximal_reconvergence: bool,
+    /// The version of the modules: 5 for 1.5, or 6 for 1.6. What 1.6 made a part
+    /// of itself is an extension before.
+    pub minor_version: u32,
+    /// Whether there are instructions for products of packed bytes.
+    pub dot_products: bool,
     /// Whether `f32` in shared memory can be loaded, stored, exchanged and
     /// added to atomically. Without it such arrays hold bits.
     pub shared_float_atomics: bool,
@@ -181,7 +186,7 @@ impl<'a> SPIRVWriter<'a> {
         if self.vulkan_memory() {
             self.capability(Capability::VulkanMemoryModel);
         }
-        let mut out = vec![spirv::MAGIC_NUMBER, 0x0001_0600, 0, self.next, 0];
+        let mut out = vec![spirv::MAGIC_NUMBER, 0x0001_0000 | self.options.minor_version << 8, 0, self.next, 0];
         for capability in &self.capabilities {
             Self::instruction(&mut out, Code::Capability, &[*capability]);
         }
@@ -229,6 +234,13 @@ impl<'a> SPIRVWriter<'a> {
 
     fn capability(&mut self, capability: Capability) {
         self.capabilities.insert(capability as u32);
+    }
+
+    /// Names the extension of something that is a part of version 1.6.
+    fn before_1_6(&mut self, extension: &'static str) {
+        if self.options.minor_version < 6 {
+            self.extensions.insert(extension);
+        }
     }
 
     fn id(&mut self) -> ID {
@@ -537,7 +549,7 @@ impl<'a> SPIRVWriter<'a> {
             && !self.options.shared_float_atomics
             && self.kernel.uses(&|op| {
                 let (Op::Atomic { place, .. } | Op::CompareExchange { place, .. }) = op else { return false };
-                matches!(place, AtomicPlace::Shared { id: used, .. } if *used == id)
+                matches!(place, MemoryPlace::Shared { id: used, .. } if *used == id)
             })
     }
 
@@ -984,6 +996,7 @@ impl<'a> SPIRVWriter<'a> {
             }
             Statement::Discard => {
                 self.capability(Capability::DemoteToHelperInvocation);
+                self.before_1_6("SPV_EXT_demote_to_helper_invocation");
                 self.act(Code::DemoteToHelperInvocation, &[]);
             }
             Statement::Barrier => {
@@ -1068,10 +1081,10 @@ impl<'a> SPIRVWriter<'a> {
         self.type_id(TypeKey::Matrix(tile.scalar(), tile.rows(), tile.columns(), role as u32))
     }
 
-    fn tile_place(&mut self, place: &TilePlace, tile: &Tile, transposed: bool) -> (ID, Vec<u32>) {
+    fn tile_place(&mut self, place: &MemoryPlace, tile: &Tile, transposed: bool) -> (ID, Vec<u32>) {
         let scalar = tile.scalar();
         match place {
-            TilePlace::Buffer(address) => {
+            MemoryPlace::Buffer(address) => {
                 // Matrices are loaded from arrays.
                 let class = StorageClass::PhysicalStorageBuffer;
                 let ty = self.scalar_type(scalar);
@@ -1088,7 +1101,7 @@ impl<'a> SPIRVWriter<'a> {
                 let alignment = (line * scalar.size()).min(Self::TILE_ALIGNMENT);
                 (pointer, self.visible(Some(alignment)))
             }
-            TilePlace::Shared { id, index } => {
+            MemoryPlace::Shared { id, index } => {
                 let (_, array) = self.shared[id.0 as usize];
                 (self.element(StorageClass::Workgroup, array, Some(*index), scalar), self.visible(None))
             }
@@ -1228,7 +1241,7 @@ impl<'a> SPIRVWriter<'a> {
             self.capability(Capability::VulkanMemoryModelDeviceScope);
         }
         match place {
-            AtomicPlace::Buffer(address) => self.guarded(address, Some(scalar), |this| {
+            MemoryPlace::Buffer(address) => self.guarded(address, Some(scalar), |this| {
                 let place = this.place(address);
                 // Only additions need to know that the bits are a float.
                 let adds = matches!(op, Op::Atomic { op: AtomicOp::Add, .. });
@@ -1236,7 +1249,7 @@ impl<'a> SPIRVWriter<'a> {
                 let pointer = this.buffer_pointer(place, seen);
                 Some(this.atomic_at(op, pointer, scalar, seen))
             }),
-            AtomicPlace::Shared { id, index } => {
+            MemoryPlace::Shared { id, index } => {
                 let (of, array) = self.shared[id.0 as usize];
                 let pointer = self.element(StorageClass::Workgroup, array, Some(*index), of);
                 self.atomic_at(op, pointer, scalar, of)
@@ -1348,7 +1361,20 @@ impl<'a> SPIRVWriter<'a> {
                 let a = self.value(*a);
                 self.bitcast(from, scalar, a)
             }
+            Op::Dot4 { signed, a, b } if !self.options.dot_products => {
+                let code = if *signed { Code::BitFieldSExtract } else { Code::BitFieldUExtract };
+                let (a, b, size) = (self.value(*a), self.value(*b), self.word(8));
+                let mut sum = self.word(0);
+                for start in [0, 8, 16, 24] {
+                    let start = self.word(start);
+                    let [a, b] = [a, b].map(|bytes| self.result(code, ty, &[bytes, start, size]));
+                    let product = self.result(Code::IMul, ty, &[a, b]);
+                    sum = self.result(Code::IAdd, ty, &[sum, product]);
+                }
+                sum
+            }
             Op::Dot4 { signed, a, b } => {
+                self.before_1_6("SPV_KHR_integer_dot_product");
                 self.capability(Capability::DotProduct);
                 self.capability(Capability::DotProductInput4x8BitPacked);
                 let code = if *signed { Code::SDot } else { Code::UDot };

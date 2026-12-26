@@ -854,7 +854,7 @@ fn passes_draw_to_levels_layers_and_formats() {
                             near(texel[2], red) && [texel[0], texel[1], texel[3]] == [level as u8 * 255, 255, 255]
                         }
                         _ => {
-                            let half = |i| f16::from_le_bytes([texel[i], texel[i + 1]]).to_f32();
+                            let half = |i| f16::from_ne_bytes([texel[i], texel[i + 1]]).to_f32();
                             (half(0) - red).abs() < 1e-3 && half(2) == 1.0
                         }
                     };

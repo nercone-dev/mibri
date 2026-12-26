@@ -184,12 +184,9 @@ impl Optimizer {
                 _ => {}
             }
             if statement.blocks().into_iter().flatten().next().is_some() {
-                unread.retain(|id, _| {
-                    !statement.contains(&|s| match s {
-                        Statement::Let(_, Op::LoadLocal { id: read, .. }) => read == id,
-                        s => matches!(s, Statement::Break | Statement::Continue | Statement::Return),
-                    })
-                });
+                for block in statement.blocks().into_iter().flatten() {
+                    Self::forget_read(block, &mut unread);
+                }
             }
         }
         removed.sort_unstable();
@@ -199,6 +196,21 @@ impl Optimizer {
             index += 1;
             removed.next_if_eq(&(index - 1)).is_none()
         });
+    }
+
+    /// Takes out the variables that a block, or one inside of it, may read. If
+    /// it can be left early, what comes after may read any.
+    fn forget_read(block: &Block, unread: &mut HashMap<LocalID, usize>) {
+        for statement in block {
+            match statement {
+                Statement::Let(_, Op::LoadLocal { id, .. }) => {
+                    unread.remove(id);
+                }
+                Statement::Break | Statement::Continue | Statement::Return => unread.clear(),
+                _ => {}
+            }
+            statement.blocks().into_iter().flatten().for_each(|b| Self::forget_read(b, unread));
+        }
     }
 
     fn remove_unused(kernel: &mut Kernel) {

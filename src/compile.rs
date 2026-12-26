@@ -3,7 +3,7 @@
 #[cfg(any(feature = "metal", feature = "hip"))]
 pub mod c;
 #[cfg(feature = "cpu")]
-pub mod native;
+pub mod processor;
 #[cfg(feature = "cuda")]
 pub mod ptx;
 #[cfg(feature = "vulkan")]

@@ -1,6 +1,7 @@
 //! What every test needs: all devices of this machine.
 
-use mibri::{BackendKind, Device, DeviceKind, DeviceOptions, FileCache};
+use mibri::compile::processor::Way;
+use mibri::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, FileCache};
 use std::sync::OnceLock;
 
 pub struct Devices;
@@ -17,9 +18,23 @@ impl Devices {
             // HIP takes minutes to compile all kernels of the tests.
             let cache = std::env::var_os("MIBRI_TEST_CACHE").map(|path| FileCache::open(path).unwrap());
             let options = DeviceOptions { validation: true, program_cache: cache, ..DeviceOptions::default() };
+            // The processor runs kernels in two ways, if it can. One of them has
+            // rows that not every subgroup fills.
+            let ways = |info: DeviceInfo| {
+                let mut ways = vec![(info.clone(), options.clone())];
+                if info.backend == BackendKind::CPU {
+                    let interpreted = DeviceOptions { interpret: true, ..options.clone() };
+                    ways.push((info.clone(), DeviceOptions { cpu_subgroup_size: Some(8), ..interpreted.clone() }));
+                    if Way::best() == Way::Native {
+                        ways.push((info, interpreted));
+                    }
+                }
+                ways
+            };
             let devices: Vec<_> = list
-                .map(|info| {
-                    Device::open(&info, options.clone())
+                .flat_map(ways)
+                .map(|(info, options)| {
+                    Device::open(&info, options)
                         .unwrap_or_else(|error| panic!("{} {}: {error}", info.backend, info.name))
                 })
                 .collect();
@@ -41,7 +56,8 @@ impl Devices {
     #[track_caller]
     pub fn each(test: impl Fn(&Device)) {
         for device in Self::all() {
-            let name = format!("{} on {}", device.info().backend, device.info().name);
+            let (info, lanes) = (device.info(), device.info().subgroup_size);
+            let name = format!("{} on {} with {lanes} lanes", info.backend, info.name);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 test(device);
                 // Also so that no work is left when the process ends.

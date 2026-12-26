@@ -104,8 +104,13 @@ pub struct DeviceInfo {
 pub struct DeviceOptions {
     /// Threads the CPU backend uses; [`DeviceOptions::usual_threads`] if `None`.
     pub threads: Option<usize>,
-    /// Lanes in a subgroup on the CPU backend, a power of two from 4 to 16.
-    pub cpu_subgroup_size: u32,
+    /// Lanes in a subgroup on the CPU backend, a power of two from 4 to 32. If
+    /// `None`, as many as are fastest: 8 for machine code, 32 without it.
+    pub cpu_subgroup_size: Option<u32>,
+    /// Keeps the CPU backend from making machine code: it takes kernels step by
+    /// step instead, which is several times as slow. It does so by itself
+    /// where the processor or the system allows nothing else.
+    pub interpret: bool,
     /// Turns on the validation layer of Vulkan, where it is installed; other
     /// backends have none. Slow; for finding mistakes in Mibri itself.
     pub validation: bool,
@@ -184,7 +189,8 @@ impl Default for DeviceOptions {
     fn default() -> Self {
         Self {
             threads: None,
-            cpu_subgroup_size: 8,
+            cpu_subgroup_size: None,
+            interpret: false,
             validation: false,
             raster_memory: 32 << 20,
             kept_memory: 64 << 20,
@@ -346,10 +352,10 @@ impl Pool {
     }
 
     fn take(&self, device: &Device, size: u64) -> Result<Arc<dyn Allocation>> {
-        if size > self.most {
+        let rounded = self.rounded(size);
+        if rounded > self.most {
             return device.allocate(size, self.location);
         }
-        let rounded = self.rounded(size);
         if let Some(memory) = self.find(rounded) {
             return Ok(memory);
         }

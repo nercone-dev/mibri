@@ -44,19 +44,27 @@ mibri-macros = { path = "crates/mibri-macros", version = "0.5.0" }
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 half = { version = "2.7", features = ["bytemuck"] }
 spirv = { version = "0.4", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
+# Where there is a compiler that suits the processor, and programs may make code
+# (src/compile/processor.rs says the same). Elsewhere kernels are interpreted.
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(windows, all(unix, not(target_vendor = "apple")), target_os = "macos")))'.dependencies]
 cranelift-codegen = { version = "0.139", optional = true }
 cranelift-frontend = { version = "0.139", optional = true }
 cranelift-jit = { version = "0.139", optional = true }
 cranelift-module = { version = "0.139", optional = true }
 cranelift-native = { version = "0.139", optional = true }
-libloading = { version = "0.9", optional = true }
-raw-window-handle = { version = "0.6", optional = true }
 
-[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+# Where drivers of CUDA and HIP exist.
+[target.'cfg(all(any(target_os = "linux", windows), target_pointer_width = "64"))'.dependencies]
+libloading = { version = "0.9", optional = true }
+
+[target.'cfg(any(windows, all(unix, not(target_vendor = "apple"))))'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"], optional = true }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"], optional = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# (watchOS has no Metal.)
+[target.'cfg(all(target_vendor = "apple", not(target_os = "watchos")))'.dependencies]
 objc2 = { version = "0.6", optional = true }
 block2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
@@ -75,7 +83,8 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 
-[dev-dependencies]
+# (For the example with a window, where winit has any.)
+[target.'cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))'.dev-dependencies]
 # The default features, but window decorations without a title on Wayland: drawing the
 # title needs ttf-parser, which is unmaintained (RUSTSEC-2026-0192).
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }

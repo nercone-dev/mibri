@@ -1,21 +1,29 @@
 //! Matrix products for processors, in vectors as wide as they have. Cranelift
-//! has no instructions for more than 128 bits, but this code comes from the
-//! compiler of the library, once for each kind of processor.
+//! has no instructions for more than 128 bits, and the interpreter takes a step
+//! for each operation, but this code comes from the compiler of the library,
+//! once for each kind of processor.
 
 use crate::ir::{Scalar, Tile, TileShape};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
+#[cfg(target_arch = "x86")]
+use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+
+/// `sum += a * b` for three tiles.
+pub(super) type Multiply = unsafe extern "C" fn(sum: *mut f32, a: *const f32, b: *const f32) -> u64;
+
+/// Reads a tile from memory, or writes it there. The stride is in elements.
+pub(super) type Transfer = unsafe extern "C" fn(tile: *mut f32, memory: *mut u8, stride: u64) -> u64;
 
 /// Writes a function that multiplies tiles with one kind of vectors, of `$lanes`
 /// numbers. `$rows` and `$vectors` of columns are what the registers can hold
 /// the sums of. The instructions are named, and loops count by themselves:
 /// whether the compiler finds vectors in plainer code depends on how a program
 /// is built.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! multiply {
     (
         $(#[$feature:meta])* $name:ident, $register:ty, $lanes:literal, $rows:literal x $vectors:literal,
@@ -24,19 +32,19 @@ macro_rules! multiply {
         $(#[$feature])*
         unsafe extern "C" fn $name(sum: *mut f32, a: *const f32, b: *const f32) -> u64 {
             const WIDTH: usize = $lanes * $vectors;
-            const { assert!(NativeTile::ROWS.is_multiple_of($rows) && NativeTile::COLUMNS.is_multiple_of(WIDTH)) };
+            const { assert!(ProcessorTile::ROWS.is_multiple_of($rows) && ProcessorTile::COLUMNS.is_multiple_of(WIDTH)) };
             let (mut row, mut column) = (0, 0);
-            while column < NativeTile::COLUMNS {
+            while column < ProcessorTile::COLUMNS {
                 // SAFETY: the caller gives three whole tiles, and the processor
                 // has the instructions.
                 unsafe {
                     let mut held: [[$register; $vectors]; $rows] = [[$zero; $vectors]; $rows];
                     let mut k = 0;
-                    while k < NativeTile::INNER {
-                        let right = b.add(k * NativeTile::COLUMNS + column);
+                    while k < ProcessorTile::INNER {
+                        let right = b.add(k * ProcessorTile::COLUMNS + column);
                         let mut r = 0;
                         while r < $rows {
-                            let left = $splat(*a.add((row + r) * NativeTile::INNER + k));
+                            let left = $splat(*a.add((row + r) * ProcessorTile::INNER + k));
                             let mut v = 0;
                             while v < $vectors {
                                 held[r][v] = $add_product(held[r][v], left, $load(right.add(v * $lanes)));
@@ -49,13 +57,13 @@ macro_rules! multiply {
                     let mut n = 0;
                     while n < $rows * $vectors {
                         let (r, v) = (n / $vectors, n % $vectors);
-                        let place = sum.add((row + r) * NativeTile::COLUMNS + column + v * $lanes);
+                        let place = sum.add((row + r) * ProcessorTile::COLUMNS + column + v * $lanes);
                         $store(place, $add($load(place), held[r][v]));
                         n += 1;
                     }
                 }
                 row += $rows;
-                if row == NativeTile::ROWS {
+                if row == ProcessorTile::ROWS {
                     row = 0;
                     column += WIDTH;
                 }
@@ -66,9 +74,9 @@ macro_rules! multiply {
 }
 
 /// Tiles of the CPU backend. Each subgroup keeps its own as rows of `f32`.
-pub(super) struct NativeTile;
+pub(super) struct ProcessorTile;
 
-impl NativeTile {
+impl ProcessorTile {
     const ROWS: usize = 12;
     const INNER: usize = 64;
     const COLUMNS: usize = 32;
@@ -79,9 +87,6 @@ impl NativeTile {
 
     /// The products there is code for, the fastest first.
     pub fn shapes() -> Vec<TileShape> {
-        if !Self::is_supported() {
-            return Vec::new();
-        }
         let sizes = [
             #[cfg(target_vendor = "apple")]
             Self::WIDE,
@@ -103,44 +108,48 @@ impl NativeTile {
         tile.rows() * tile.columns() * size_of::<f32>() as u32
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn is_supported() -> bool {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-            && std::arch::is_x86_feature_detected!("f16c")
+    /// Whether there is code for the vectors of this processor, and not only
+    /// what works on every one.
+    pub fn has_vectors() -> bool {
+        cfg_select! {
+            any(target_arch = "x86", target_arch = "x86_64") => {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                    && std::arch::is_x86_feature_detected!("f16c")
+            }
+            _ => { cfg!(target_arch = "aarch64") }
+        }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    fn is_supported() -> bool {
-        cfg!(target_arch = "aarch64")
-    }
-
-    /// `extern "C" fn(sum, a, b) -> 0`: `sum += a * b` for three tiles.
-    pub fn multiply(shape: &TileShape) -> usize {
+    pub fn multiply(shape: &TileShape) -> Multiply {
         #[cfg(target_vendor = "apple")]
         if [shape.rows, shape.columns] == Self::WIDE.map(|n| n as u32) {
-            return Self::multiply_wide as *const () as usize;
+            return Self::multiply_wide;
         }
         debug_assert_eq!([shape.rows, shape.columns], [Self::ROWS as u32, Self::COLUMNS as u32]);
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx512f") {
-                Self::multiply_avx512 as *const () as usize
-            } else {
-                Self::multiply_avx2 as *const () as usize
+        cfg_select! {
+            any(target_arch = "x86", target_arch = "x86_64") => {
+                match Self::has_vectors() {
+                    #[cfg(target_arch = "x86_64")]
+                    true if std::arch::is_x86_feature_detected!("avx512f") => Self::multiply_avx512,
+                    true => Self::multiply_avx2,
+                    false => Self::multiply_any,
+                }
             }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            Self::multiply_neon as *const () as usize
-        }
-        // There are no kernels for other processors, but the library is built
-        // for them.
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            unreachable!("processors without `shapes`")
+            target_arch = "aarch64" => { Self::multiply_neon }
+            _ => { Self::multiply_any }
         }
     }
+
+    // Few sums at a time: some processors have eight registers.
+    #[cfg(not(target_arch = "aarch64"))]
+    multiply!(
+        multiply_any, [f32; 4], 4, 2 x 2,
+        [0.0; 4], |from: *const f32| from.cast::<[f32; 4]>().read(), |value: f32| [value; 4],
+        |sum: [f32; 4], a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| sum[i] + a[i] * b[i]),
+        |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i] + b[i]),
+        |to: *mut f32, value: [f32; 4]| to.cast::<[f32; 4]>().write(value)
+    );
 
     #[cfg(target_arch = "aarch64")]
     multiply!(
@@ -152,6 +161,15 @@ impl NativeTile {
     multiply!(
         #[target_feature(enable = "avx2,fma")]
         multiply_avx2, __m256, 8, 6 x 2,
+        _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
+        |sum, a, b| _mm256_fmadd_ps(a, b, sum), _mm256_add_ps, _mm256_storeu_ps
+    );
+
+    // (With 32 bits there are only eight registers.)
+    #[cfg(target_arch = "x86")]
+    multiply!(
+        #[target_feature(enable = "avx2,fma")]
+        multiply_avx2, __m256, 8, 3 x 2,
         _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
         |sum, a, b| _mm256_fmadd_ps(a, b, sum), _mm256_add_ps, _mm256_storeu_ps
     );
@@ -190,45 +208,49 @@ impl NativeTile {
         0
     }
 
-    /// `extern "C" fn(tile, elements) -> 0`: sets the sums to zero.
-    pub fn clear() -> usize {
-        unsafe extern "C" fn clear(tile: *mut f32, elements: u64) -> u64 {
-            // SAFETY: the caller gives a tile of so many sums.
-            unsafe { tile.write_bytes(0, elements as usize) };
-            0
-        }
-        clear as *const () as usize
+    /// Sets the sums to zero.
+    ///
+    /// # Safety
+    ///
+    /// The tile has so many sums.
+    pub unsafe extern "C" fn clear(tile: *mut f32, elements: u64) -> u64 {
+        // SAFETY: the caller vouches for the tile.
+        unsafe { tile.write_bytes(0, elements as usize) };
+        0
     }
 
-    /// `extern "C" fn(tile, memory, stride) -> 0`: reads the tile from memory, or
-    /// writes it there.
-    pub fn transfer(tile: &Tile, is_load: bool, transposed: bool) -> usize {
+    pub fn transfer(tile: &Tile, is_load: bool, transposed: bool) -> Transfer {
         macro_rules! choose {
-            ($($rows:literal x $columns:literal),*) => {
+            ($half:ty: $($rows:literal x $columns:literal),*) => {
                 match (tile.rows(), tile.columns(), tile.scalar(), is_load, transposed) {
                     $(
-                        ($rows, $columns, Scalar::F16, true, false) => Self::load::<f16, $rows, $columns, false> as *const (),
-                        ($rows, $columns, Scalar::F16, true, true) => Self::load::<f16, $rows, $columns, true> as *const (),
-                        ($rows, $columns, Scalar::F16, false, false) => Self::store::<f16, $rows, $columns, false> as *const (),
-                        ($rows, $columns, Scalar::F16, false, true) => Self::store::<f16, $rows, $columns, true> as *const (),
-                        ($rows, $columns, _, true, false) => Self::load::<f32, $rows, $columns, false> as *const (),
-                        ($rows, $columns, _, true, true) => Self::load::<f32, $rows, $columns, true> as *const (),
-                        ($rows, $columns, _, false, false) => Self::store::<f32, $rows, $columns, false> as *const (),
-                        ($rows, $columns, _, false, true) => Self::store::<f32, $rows, $columns, true> as *const (),
+                        ($rows, $columns, Scalar::F16, true, false) => Self::load::<$half, $rows, $columns, false>,
+                        ($rows, $columns, Scalar::F16, true, true) => Self::load::<$half, $rows, $columns, true>,
+                        ($rows, $columns, Scalar::F16, false, false) => Self::store::<$half, $rows, $columns, false>,
+                        ($rows, $columns, Scalar::F16, false, true) => Self::store::<$half, $rows, $columns, true>,
+                        ($rows, $columns, _, true, false) => Self::load::<f32, $rows, $columns, false>,
+                        ($rows, $columns, _, true, true) => Self::load::<f32, $rows, $columns, true>,
+                        ($rows, $columns, _, false, false) => Self::store::<f32, $rows, $columns, false>,
+                        ($rows, $columns, _, false, true) => Self::store::<f32, $rows, $columns, true>,
                     )*
                     _ => unreachable!("tiles of other shapes than `shapes` says"),
                 }
             };
         }
         // Factors and sums of every shape.
-        choose!(12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64) as usize
+        if Self::has_vectors() {
+            choose!(f16: 12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64)
+        } else {
+            choose!(PlainHalf: 12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64)
+        }
     }
 
     unsafe extern "C" fn load<T: Stored, const R: usize, const C: usize, const TRANSPOSED: bool>(
         tile: *mut f32,
-        from: *const T,
+        from: *mut u8,
         stride: u64,
     ) -> u64 {
+        let from = from.cast::<T>();
         // SAFETY: the caller gives a tile of this size, and memory where all of
         // its rows, or columns, can be read. Elements are at multiples of their
         // size.
@@ -252,10 +274,11 @@ impl NativeTile {
     }
 
     unsafe extern "C" fn store<T: Stored, const R: usize, const C: usize, const TRANSPOSED: bool>(
-        tile: *const f32,
-        to: *mut T,
+        tile: *mut f32,
+        to: *mut u8,
         stride: u64,
     ) -> u64 {
+        let to = to.cast::<T>();
         // SAFETY: as in `load`, for writing.
         unsafe {
             let tile = &*tile.cast::<[[f32; C]; R]>();
@@ -321,12 +344,10 @@ impl Stored for f32 {
     }
 }
 
+/// On processors with vectors of their own ([`ProcessorTile::has_vectors`]).
 impl Stored for f16 {
     fn widen(from: &[Self], to: &mut [f32]) {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let whole = Halves::widen_all(from, to);
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let whole = 0;
         from[whole..].convert_to_f32_slice(&mut to[whole..]);
     }
 
@@ -335,11 +356,32 @@ impl Stored for f16 {
     }
 }
 
+/// A half on all other processors.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PlainHalf(f16);
+
+impl Stored for PlainHalf {
+    fn widen(from: &[Self], to: &mut [f32]) {
+        from.iter().zip(to).for_each(|(from, to)| *to = from.0.to_f32());
+    }
+
+    fn narrow(from: &[f32], to: &mut [Self]) {
+        from.iter().zip(to).for_each(|(from, to)| to.0 = f16::from_f32(*from));
+    }
+}
+
 /// Some halves at a time.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct Halves;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+impl Halves {
+    fn widen_all(_from: &[f16], _to: &mut [f32]) -> usize {
+        0
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 impl Halves {
     const LANES: usize = 8;
 
@@ -381,8 +423,8 @@ impl Halves {
 
     /// # Safety
     ///
-    /// As above, and the processor has the instructions, as for every tile.
-    #[cfg(target_arch = "x86_64")]
+    /// As above, and the processor has the instructions.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx,f16c")]
     unsafe fn widen(from: *const f16, to: *mut f32) {
         // SAFETY: the caller vouches for the memory.

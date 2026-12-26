@@ -39,7 +39,6 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
     let types: Vec<_> = fields.named.iter().map(|f| &f.ty).collect();
     let field_visibilities: Vec<_> = fields.named.iter().map(|f| &f.vis).collect();
     let converters: Vec<_> = field_names.iter().map(|f| format_ident!("__value_{f}")).collect();
-    let indices = (0..field_names.len()).map(syn::Index::from);
     // `value.x` is a call in a kernel, as for vectors, so fields with such
     // names need the method too.
     let component_like: Vec<_> = field_names
@@ -89,6 +88,16 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
             )*
         }
 
+        // (Always so if the host has 64 bits.)
+        const _: () = assert!(
+            ::core::mem::size_of::<#name>() as u32
+                % <#name as ::mibri::kernel::KernelType>::ALIGN == 0
+                #(&& ::core::mem::offset_of!(#name, #field_names) as u32
+                    % <#types as ::mibri::kernel::KernelType>::ALIGN == 0)*,
+            "devices need every field of a KernelType at a multiple of its size, and this processor does not: \
+             put larger fields first, and fill the end",
+        );
+
         const _: () = assert!(
             0 #(+ ::core::mem::size_of::<#types>())* == ::core::mem::size_of::<#name>(),
             "a KernelType cannot have padding: reorder its fields or add one for the gap",
@@ -108,6 +117,16 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
         // SAFETY: the leaves are those of the fields, in their order, which
         // lie where `repr(C)` puts them.
         unsafe impl ::mibri::kernel::KernelType for #name {
+            const ALIGN: u32 = {
+                let mut most = 1;
+                #(
+                    if <#types as ::mibri::kernel::KernelType>::ALIGN > most {
+                        most = <#types as ::mibri::kernel::KernelType>::ALIGN;
+                    }
+                )*
+                most
+            };
+
             type Value = #value;
             type Place = #place;
 
@@ -179,24 +198,6 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
 
             fn stage(self) -> #value {
                 self
-            }
-        }
-
-        impl ::mibri::kernel::Merge for #value {
-            type Slot = (#(<<#types as ::mibri::kernel::KernelType>::Value as ::mibri::kernel::Merge>::Slot,)*);
-
-            fn reserve() -> Self::Slot {
-                (#(<<#types as ::mibri::kernel::KernelType>::Value as ::mibri::kernel::Merge>::reserve(),)*)
-            }
-
-            fn store(self, slot: &Self::Slot) {
-                let (#(#converters,)*) = slot;
-                #(::mibri::kernel::Merge::store(self.#field_names, #converters);)*
-            }
-
-            unsafe fn load(slot: &Self::Slot) -> Self {
-                // SAFETY: passed on to the caller.
-                unsafe { #value { #(#field_names: ::mibri::kernel::Merge::load(&slot.#indices)),* } }
             }
         }
 

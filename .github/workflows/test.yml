@@ -53,7 +53,17 @@ jobs:
       rust-target-checks: |
         x86_64-linux aarch64-linux-android --lib
         x86_64-linux x86_64-unknown-freebsd --lib
+        x86_64-linux i686-unknown-linux-gnu --lib
+        x86_64-linux armv7-unknown-linux-gnueabihf --lib
+        x86_64-linux riscv64gc-unknown-linux-gnu --lib
+        x86_64-linux s390x-unknown-linux-gnu --lib
+        x86_64-linux wasm32-wasip1 --lib
+        x86_64-linux wasm32-unknown-unknown --lib
+        x86_64-windows i686-pc-windows-msvc --lib
         aarch64-macos aarch64-apple-ios --lib
+        aarch64-macos aarch64-apple-tvos --lib
+        aarch64-macos aarch64-apple-watchos --lib
+        aarch64-macos aarch64-apple-visionos --lib
       test-rust-features: true
       rust-each-feature: true
       test-rust-deny: true

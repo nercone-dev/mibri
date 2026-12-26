@@ -31,7 +31,7 @@ fn main() -> mibri::Result<()> {
   HIP) draw with a rasterizer that is itself written as Mibri kernels.
 - **Nothing to install for building.** No SDK, no shader compiler, no build
   script. Drivers are looked for at run time, and a program without any still
-  runs on the CPU.
+  runs on the CPU, also where the system lets no program make machine code.
 - **Safe by default.** Indices are kept inside of buffers, buffers live as long as
   work uses them, and commands wait for the ones they depend on.
 - **Fast.** Kernels are compiled for the constants and types they are used with.
@@ -44,11 +44,11 @@ fn main() -> mibri::Result<()> {
 
 | Backend | Runs on | Needs at run time |
 |---|---|---|
-| CPU | x86_64 and AArch64 | Nothing |
-| Metal | macOS, iOS | Nothing |
-| Vulkan | Linux, Windows, Android, FreeBSD | A driver for Vulkan 1.3 |
-| CUDA | Linux, Windows | NVIDIA's driver |
-| HIP | Linux, Windows | ROCm's HIP runtime with HIPRTC |
+| CPU | Everything that Rust's standard library runs on, 32-bit processors, watches and WebAssembly included | Nothing |
+| Metal | macOS, iOS, tvOS, visionOS, Mac Catalyst | Nothing |
+| Vulkan | Linux, Windows, Android, BSDs and other Unix systems | A driver for Vulkan 1.3, or for 1.2 with some extensions |
+| CUDA | Linux, Windows (64 bits) | NVIDIA's driver |
+| HIP | Linux, Windows (64 bits) | ROCm's HIP runtime with HIPRTC |
 
 [docs/platforms.md](docs/platforms.md) says what was tested on which hardware, and
 where backends differ.

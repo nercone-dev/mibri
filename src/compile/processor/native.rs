@@ -1,0 +1,142 @@
+//! Machine code, made with Cranelift.
+//!
+//! A subgroup is a vector: every value that differs between its lanes becomes
+//! a few vectors of 128 bits, and every value that does not stays a scalar.
+//! Conditions that differ between lanes turn into masks. A barrier ends the
+//! function, which the caller enters again at that point once every subgroup
+//! of the workgroup has come so far.
+
+mod emit;
+#[cfg(target_os = "macos")]
+mod memory;
+
+use super::Frame;
+use super::analysis::Analysis;
+use crate::ir::{Block, Kernel, Stage, Statement};
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::{AbiParam, Signature, types};
+use cranelift_codegen::isa::OwnedTargetIsa;
+use cranelift_codegen::settings::{self, Configurable, Flags};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Linkage, Module};
+use emit::Emitter;
+
+/// Memory with code, which is given back when it is dropped: Cranelift itself
+/// does not know whether the code still runs.
+struct Code(Option<JITModule>);
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // SAFETY: whoever runs the code holds a reference to the program
+            // that this is a part of.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+/// Compiled code of a kernel.
+pub(super) struct Native {
+    _code: Code,
+    entry: extern "C" fn(*const Frame, u32) -> u32,
+}
+
+// SAFETY: finished code is only read.
+unsafe impl Send for Native {}
+// SAFETY: as above.
+unsafe impl Sync for Native {}
+
+impl Native {
+    /// Whether the processor multiplies and adds in one instruction.
+    pub fn has_fma() -> bool {
+        cfg_select! {
+            target_arch = "x86_64" => { std::arch::is_x86_feature_detected!("fma") }
+            _ => { true }
+        }
+    }
+
+    /// Whether the processor has the vector instructions the code needs, and
+    /// the system gives the program memory for code: one that is hardened or
+    /// sandboxed may get none.
+    pub fn is_supported() -> bool {
+        let has_vectors = cfg_select! {
+            target_arch = "x86_64" => {
+                std::arch::is_x86_feature_detected!("sse4.2") && std::arch::is_x86_feature_detected!("ssse3")
+            }
+            _ => { true }
+        };
+        has_vectors && Self::compile(&Self::nothing(), 4).is_ok()
+    }
+
+    /// A kernel that does nothing.
+    fn nothing() -> Kernel {
+        Kernel {
+            name: "nothing".to_owned(),
+            stage: Stage::Compute,
+            workgroup: [1; 3],
+            parameters: Vec::new(),
+            argument_size: Kernel::HEADER,
+            values: Vec::new(),
+            locals: Vec::new(),
+            shared: Vec::new(),
+            tiles: Vec::new(),
+            interface: Default::default(),
+            collective: false,
+            body: Block::from([Statement::Return]),
+        }
+    }
+
+    fn isa() -> Result<OwnedTargetIsa, String> {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+        flags
+            .set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })
+            .map_err(|e| e.to_string())?;
+        flags.set("is_pic", "false").map_err(|e| e.to_string())?;
+        flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
+        cranelift_native::builder()?.finish(Flags::new(flags)).map_err(|e| e.to_string())
+    }
+
+    /// Compiles a kernel for subgroups of `lanes`, a power of two from 4 on, and
+    /// tells how many bytes of context the code needs.
+    pub fn compile(kernel: &Kernel, lanes: u32) -> Result<(Self, u32), String> {
+        #[allow(unused_mut)]
+        let mut builder = JITBuilder::with_isa(Self::isa()?, cranelift_module::default_libcall_names());
+        #[cfg(target_os = "macos")]
+        builder.memory_provider(Box::new(memory::CodeMemory::default()));
+        let mut code = Code(Some(JITModule::new(builder)));
+        let Some(module) = &mut code.0 else { unreachable!("the module was just made") };
+        let pointer = module.target_config().pointer_type();
+        if pointer != types::I64 {
+            return Err("only processors with 64-bit addresses are supported".to_owned());
+        }
+        let mut signature = Signature::new(module.target_config().default_call_conv);
+        signature.params.extend([AbiParam::new(pointer), AbiParam::new(types::I32)]);
+        signature.returns.push(AbiParam::new(types::I32));
+        let mut context: Context = module.make_context();
+        context.func.signature = signature.clone();
+        let id = module.declare_function("kernel", Linkage::Export, &signature).map_err(|e| format!("{e:?}"))?;
+        let analysis = Analysis::new(kernel, lanes);
+        let mut builders = FunctionBuilderContext::new();
+        let builder = FunctionBuilder::new(&mut context.func, &mut builders);
+        let context_size = Emitter::emit(kernel, &analysis, lanes, builder, module.target_config());
+        module.define_function(id, &mut context).map_err(|e| format!("{e:?}"))?;
+        module.finalize_definitions().map_err(|e| format!("{e:?}"))?;
+        let start = module.get_finalized_function(id);
+        // SAFETY: the function was defined with this signature, and the module
+        // that holds its code is kept as long as the pointer.
+        let entry = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const Frame, u32) -> u32>(start) };
+        Ok((Self { _code: code, entry }, context_size))
+    }
+
+    /// Runs a subgroup from `state` on, 0 at first, and gives the state at the
+    /// next barrier, or 0 at the end.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ProcessorProgram::run`](super::ProcessorProgram::run).
+    pub unsafe fn run(&self, frame: &Frame, state: u32) -> u32 {
+        (self.entry)(frame, state)
+    }
+}

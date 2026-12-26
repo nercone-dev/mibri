@@ -1,7 +1,7 @@
 # Testing
 
-`cargo test` runs every test on every device of the machine. `MIBRI_BACKEND` limits it to
-one backend.
+`cargo test` runs every test on every device of the machine, and on processors that can both with machine code
+and interpreted. `MIBRI_BACKEND` limits it to one backend.
 
 | File | Subject |
 |---|---|
@@ -30,7 +30,7 @@ on:
 | Backend | Needs |
 |---|---|
 | Metal, CPU on AArch64 | A Mac |
-| Vulkan, CPU on x86-64 | Linux with any GPU for Vulkan 1.3. Install the validation layers: tests turn them on, and any message is a mistake to look into |
+| Vulkan, CPU on x86-64 | Linux with any GPU for Vulkan 1.3 (and once as 1.2, see backends.md). Install the validation layers: tests turn them on, and any message is a mistake to look into |
 | HIP | An AMD GPU with ROCm |
 | CUDA | An NVIDIA GPU, or an AMD GPU with [ZLUDA](https://github.com/vosen/ZLUDA) in `LD_LIBRARY_PATH` |
 
@@ -51,6 +51,35 @@ ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through N
 `cargo run --example window -- <backend> <frames>` checks windows, and
 `cargo run --release --example benchmark` speed: all of it, or only `matrices` or `many` (small pieces of
 work). `MIBRI_BACKEND` chooses the backend there, too.
+
+## Other processors and systems
+
+The CPU backend has to be tested where it is interpreted, too, above all with 32 bits, with the bytes of numbers
+the other way round, and without atomic operations of 64 bits. On Linux with QEMU registered for foreign programs
+(`binfmt_misc`), nothing else is needed for targets whose C library comes with Rust:
+
+```bash
+rustup target add armv7-unknown-linux-musleabihf
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-Ctarget-feature=+crt-static -Clink-self-contained=yes -Clinker-flavor=ld.lld"
+cargo test --target armv7-unknown-linux-musleabihf --no-default-features --features cpu --tests
+```
+
+The same works for `i686-unknown-linux-musl`, `riscv64gc-unknown-linux-musl`, `powerpc64le-unknown-linux-musl` and
+`loongarch64-unknown-linux-musl`. `s390x-unknown-linux-gnu` and `powerpc-unknown-linux-gnu` (big-endian) and
+`armv5te-unknown-linux-gnueabi` need a C compiler for them, as Debian has, and `QEMU_LD_PREFIX`.
+
+| System | How |
+|---|---|
+| Simulators of iOS, tvOS, watchOS, visionOS | `CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn <device>"`, and `cargo test --target aarch64-apple-ios-sim --tests` |
+| Android | Push the test programs to `/data/local/tmp` with `adb` and run them there, with `TMPDIR` set to it |
+| WebAssembly | `wasm32-wasip1` in Node.js (`node:wasi`). Tests that need threads or files fail |
+
+32-bit programs run out of addresses when many tests open devices at the same time. Mesa's llvmpipe
+then gives pointers that lead nowhere, and the program crashes: use `RUST_TEST_THREADS=2`.
+
+Comparing the two ways of the CPU backend finds more than either alone: 15,000 random kernels with nested
+loops, `break`, `return`, arrays and barriers gave the same results before the interpreter was first released.
 
 ## What was learned
 

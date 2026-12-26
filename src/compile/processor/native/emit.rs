@@ -1,6 +1,7 @@
-use super::Frame;
-use super::analysis::{Analysis, Shape};
-use super::tile::NativeTile;
+use super::super::Frame;
+use super::super::analysis::{Analysis, Shape};
+use super::super::tile::ProcessorTile;
+use super::Native;
 use crate::ir::*;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::V128Imm;
@@ -364,7 +365,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         for tile in &self.kernel.tiles {
             let offset = self.context_size.next_multiple_of(64);
-            self.context_size = offset + NativeTile::size(tile);
+            self.context_size = offset + ProcessorTile::size(tile);
             self.tiles.push(offset);
         }
     }
@@ -657,7 +658,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let kind = &self.kernel.tiles[tile.0 as usize];
                 let elements = self.b.ins().iconst(types::I64, (kind.rows() * kind.columns()) as i64);
                 let tile = self.tile(*tile);
-                self.call_host(NativeTile::clear(), &[tile, elements]);
+                self.call_host(ProcessorTile::clear as *const () as usize, &[tile, elements]);
             }
             Statement::TileLoad { tile, place, stride, transposed } => {
                 self.move_tile(*tile, place, *stride, *transposed, true);
@@ -668,7 +669,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Statement::TileMultiply { accumulator, a, b } => {
                 let tiles = [accumulator, a, b].map(|tile| self.tile(*tile));
                 let shape = &self.kernel.tiles[accumulator.0 as usize].shape;
-                self.call_host(NativeTile::multiply(shape), &tiles);
+                self.call_host(ProcessorTile::multiply(shape) as *const () as usize, &tiles);
             }
         }
         Next::Statement
@@ -680,10 +681,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     /// Loads or stores a tile, with what the first lane says: all have to say the
     /// same.
-    fn move_tile(&mut self, id: TileID, place: &TilePlace, stride: ValueID, transposed: bool, is_load: bool) {
+    fn move_tile(&mut self, id: TileID, place: &MemoryPlace, stride: ValueID, transposed: bool, is_load: bool) {
         let kind = &self.kernel.tiles[id.0 as usize];
         let memory = match place {
-            TilePlace::Buffer(address) => {
+            MemoryPlace::Buffer(address) => {
                 let root = match address.root {
                     Root::Pointer(pointer) => self.first_lane(pointer),
                     Root::Parameter(_) => match self.root(address) {
@@ -695,7 +696,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let index = self.first_lane(address.index);
                 self.element(address, root, base, index)
             }
-            TilePlace::Shared { id, index } => {
+            MemoryPlace::Shared { id, index } => {
                 let (scalar, base) = self.shared_array(*id);
                 let index = self.first_lane(*index);
                 self.array_element(base, index, scalar.size())
@@ -704,7 +705,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let stride = self.first_lane(stride);
         let stride = self.b.ins().uextend(types::I64, stride);
         let tile = self.tile(id);
-        self.call_host(NativeTile::transfer(kind, is_load, transposed), &[tile, memory, stride]);
+        self.call_host(
+            ProcessorTile::transfer(kind, is_load, transposed) as *const () as usize,
+            &[tile, memory, stride],
+        );
     }
 
     fn first_lane(&mut self, id: ValueID) -> Value {
@@ -749,18 +753,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.assign(mask, &new);
     }
 
-    /// Whether lanes can leave the block around `statement` inside of it.
-    fn leaves(statement: &Statement, in_loop: bool) -> bool {
-        match statement {
-            Statement::Return => true,
-            Statement::Break | Statement::Continue => !in_loop,
-            _ => {
-                let in_loop = in_loop || matches!(statement, Statement::For { .. } | Statement::While { .. });
-                statement.blocks().into_iter().flatten().flatten().any(|s| Self::leaves(s, in_loop))
-            }
-        }
-    }
-
     /// Finds out which lanes are still there after a statement that some may
     /// have left the block in.
     fn after(&mut self, statement: &Statement, reached: bool) -> Next {
@@ -771,7 +763,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Some(innermost) => innermost.masks.as_ref().map(|[_, round]| round.clone()),
             None => self.alive.clone(),
         };
-        let Some(staying) = staying.filter(|_| Self::leaves(statement, false)) else { return Next::Statement };
+        let Some(staying) = staying.filter(|_| Analysis::leaves(statement, false)) else { return Next::Statement };
         let mut mask = self.read(&staying);
         if self.active.is_some() {
             let active = self.active_mask();
@@ -1639,17 +1631,17 @@ impl<'a, 'b> Emitter<'a, 'b> {
     // Atomic operations.
 
     /// The address for each lane, or the sink for lanes that change nothing.
-    fn atomic_places(&mut self, place: &AtomicPlace, scalar: Scalar) -> Vec<Value> {
+    fn atomic_places(&mut self, place: &MemoryPlace, scalar: Scalar) -> Vec<Value> {
         match place {
-            AtomicPlace::Buffer(address) => self.lane_addresses(address, self.context),
-            AtomicPlace::Shared { id, index } => {
+            MemoryPlace::Buffer(address) => self.lane_addresses(address, self.context),
+            MemoryPlace::Shared { id, index } => {
                 let (_, base) = self.shared_array(*id);
                 self.shared_places(base, scalar, *index)
             }
         }
     }
 
-    fn atomic(&mut self, id: ValueID, op: AtomicOp, place: &AtomicPlace, value: ValueID) -> Data {
+    fn atomic(&mut self, id: ValueID, op: AtomicOp, place: &MemoryPlace, value: ValueID) -> Data {
         let scalar = self.kernel.scalar(id);
         let signed = scalar.is_signed();
         let rmw = match op {
@@ -1672,7 +1664,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let values = self.varying(value);
         // Lanes that only add to one place do it together.
         if let (Some((rmw, reduction)), false) = (rmw, op == AtomicOp::Exchange || self.used.contains(&id))
-            && let AtomicPlace::Buffer(address) = place
+            && let MemoryPlace::Buffer(address) = place
             && let Reach::Same(place, inside) = self.reach(address, scalar.size())
         {
             let total = self.reduce(reduction, scalar, &values);
@@ -1715,7 +1707,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.b.ins().select(missed, zero, old)
     }
 
-    fn compare_exchange(&mut self, id: ValueID, place: &AtomicPlace, expected: ValueID, value: ValueID) -> Data {
+    fn compare_exchange(&mut self, id: ValueID, place: &MemoryPlace, expected: ValueID, value: ValueID) -> Data {
         let scalar = self.kernel.scalar(id);
         let flags = Self::flags().with_aligned(true);
         let places = self.atomic_places(place, scalar);
@@ -2018,7 +2010,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             Op::Fma(a, b, c) => {
                 let [a, b, c] = [a, b, c].map(|v| self.operand(width, *v));
-                if super::NativeProgram::has_fma() {
+                if Native::has_fma() {
                     return (0..a.len()).map(|i| self.b.ins().fma(a[i], b[i], c[i])).collect();
                 }
                 let address =

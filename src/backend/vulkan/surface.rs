@@ -52,6 +52,19 @@ impl VulkanSurface {
         if !context.abilities.can_present() {
             return Err(Error::Unavailable("the Vulkan device cannot draw to windows".to_owned()));
         }
+        // The functions of an extension that is missing must not be called.
+        let (system, wanted) = match window {
+            RawWindowHandle::Wayland(_) => ("Wayland", ash::khr::wayland_surface::NAME),
+            RawWindowHandle::Xlib(_) => ("Xlib", ash::khr::xlib_surface::NAME),
+            RawWindowHandle::Xcb(_) => ("XCB", ash::khr::xcb_surface::NAME),
+            RawWindowHandle::Win32(_) => ("Windows", ash::khr::win32_surface::NAME),
+            RawWindowHandle::AndroidNdk(_) => ("Android", ash::khr::android_surface::NAME),
+            _ => return Err(Error::Unavailable("Vulkan cannot draw to windows of this system".to_owned())),
+        };
+        if ![ash::khr::surface::NAME, wanted].iter().all(|name| context.instance.has(name)) {
+            return Err(Error::Unavailable(format!("Vulkan's drivers cannot draw to windows of {system}")));
+        }
+        let gone = || Error::Invalid("the window has no connection to its display".to_owned());
         // SAFETY: the caller gives valid handles; the structures live until
         // after each call.
         let surface = unsafe {
@@ -63,12 +76,12 @@ impl VulkanSurface {
                     ash::khr::wayland_surface::Instance::new(entry, instance).create_wayland_surface(&info, None)
                 }
                 (RawDisplayHandle::Xlib(display), RawWindowHandle::Xlib(window)) => {
-                    let display = display.display.map_or(std::ptr::null_mut(), |d| d.as_ptr());
+                    let display = display.display.ok_or_else(gone)?.as_ptr();
                     let info = vk::XlibSurfaceCreateInfoKHR::default().dpy(display.cast()).window(window.window);
                     ash::khr::xlib_surface::Instance::new(entry, instance).create_xlib_surface(&info, None)
                 }
                 (RawDisplayHandle::Xcb(display), RawWindowHandle::Xcb(window)) => {
-                    let connection = display.connection.map_or(std::ptr::null_mut(), |c| c.as_ptr());
+                    let connection = display.connection.ok_or_else(gone)?.as_ptr();
                     let info = vk::XcbSurfaceCreateInfoKHR::default()
                         .connection(connection.cast())
                         .window(window.window.get());
@@ -85,7 +98,7 @@ impl VulkanSurface {
                         vk::AndroidSurfaceCreateInfoKHR::default().window(window.a_native_window.as_ptr().cast());
                     ash::khr::android_surface::Instance::new(entry, instance).create_android_surface(&info, None)
                 }
-                _ => return Err(Error::Unavailable("Vulkan cannot draw to windows of this system".to_owned())),
+                _ => return Err(Error::Invalid("the window belongs to another display".to_owned())),
             }
         };
         let surface = surface.map_err(Context::error)?;
@@ -153,9 +166,7 @@ impl VulkanSurface {
         }
         std::mem::replace(&mut self.swapchain, vk::SwapchainKHR::null())
     }
-}
 
-impl VulkanSurface {
     /// Gives back an image that cannot be shown, which is only possible with
     /// the whole swapchain. The next `acquire` asks for another one.
     fn give_up(&mut self) {
@@ -167,10 +178,9 @@ impl VulkanSurface {
 
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
-        let old = self.retire();
+        self.give_up();
         // SAFETY: the device is idle, and nothing else uses these.
         unsafe {
-            self.swapchains.destroy_swapchain(old, None);
             self.context.device.destroy_fence(self.free, None);
             self.functions.destroy_surface(self.surface, None);
         }
@@ -310,6 +320,8 @@ impl SurfaceObject for VulkanSurface {
             return Err(Context::failed("a queue of another device"));
         }
         let drawn = [self.images[index as usize].drawn];
+        // Before the image is handed over: others may still have the texture.
+        self.release();
         let handed = queue.run(&[], texture.begun(), &drawn, |encoder| {
             encoder.hand_over(&texture);
             Ok(())
@@ -318,7 +330,6 @@ impl SurfaceObject for VulkanSurface {
             self.give_up();
             return Err(error);
         }
-        self.release();
         let (swapchains, indices) = ([self.swapchain], [index]);
         let info =
             vk::PresentInfoKHR::default().wait_semaphores(&drawn).swapchains(&swapchains).image_indices(&indices);

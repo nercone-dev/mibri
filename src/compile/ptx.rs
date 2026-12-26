@@ -346,12 +346,12 @@ impl<'a> PTXWriter<'a> {
     }
 
     /// Loads or stores a tile.
-    fn move_tile(&mut self, id: TileID, place: &TilePlace, stride: ValueID, transposed: bool, load: bool) {
+    fn move_tile(&mut self, id: TileID, place: &MemoryPlace, stride: ValueID, transposed: bool, load: bool) {
         let tile = self.kernel.tiles[id.0 as usize];
         let size = tile.scalar().size();
         let (space, base) = match place {
-            TilePlace::Buffer(address) => ("global", self.place(address).0),
-            TilePlace::Shared { id, index } => ("shared", self.element(&format!("s{}", id.0), *index, tile.scalar())),
+            MemoryPlace::Buffer(address) => ("global", self.place(address).0),
+            MemoryPlace::Shared { id, index } => ("shared", self.element(&format!("s{}", id.0), *index, tile.scalar())),
         };
         let stride = self.value(stride);
         let index = self.index();
@@ -562,11 +562,11 @@ impl<'a> PTXWriter<'a> {
             unreachable!("only atomic operations come here")
         };
         let (space, place, guard) = match place {
-            AtomicPlace::Buffer(address) => {
+            MemoryPlace::Buffer(address) => {
                 let (place, guard) = self.place(address);
                 ("global", place, guard)
             }
-            AtomicPlace::Shared { id, index } => {
+            MemoryPlace::Shared { id, index } => {
                 ("shared", self.element(&format!("s{}", id.0), *index, scalar), String::new())
             }
         };

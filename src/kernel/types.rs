@@ -15,13 +15,18 @@ pub struct Leaf {
 ///
 /// # Safety
 ///
-/// `leaves` must list scalars that lie inside of the type's memory, aligned and
-/// without overlapping, and always the same ones. `from_leaves`, `to_leaves`
+/// `leaves` must list scalars that lie inside of the type's memory, at multiples
+/// of their size and without overlapping, and always the same ones. The size of
+/// the type is a multiple of [`ALIGN`](Self::ALIGN). `from_leaves`, `to_leaves`
 /// and `place` must follow that order.
 pub unsafe trait KernelType: Copy + Send + Sync + 'static {
     /// Whether any bits make a value of the type that is safe to use. Those of
     /// textures and samplers are not: they have to come from an argument.
     const PLAIN: bool = true;
+
+    /// What the type's addresses are multiples of on every device: the size of
+    /// its largest scalar. Processors with 32 bits may ask for less.
+    const ALIGN: u32;
 
     /// What a value of the type is inside a kernel.
     type Value: Copy + IntoValue<Self> + super::Merge + Staged<Type = Self> + 'static;
@@ -76,7 +81,7 @@ pub trait Argument: KernelType {
     fn parameter() -> Self::Value {
         let leaves = Self::leaf_list();
         let ids: Vec<_> = Builder::with(|b| {
-            let offset = b.data_parameter(size_of::<Self>() as u32, align_of::<Self>() as u32);
+            let offset = b.data_parameter(size_of::<Self>() as u32, Self::ALIGN);
             leaves.iter().map(|leaf| b.argument(leaf.scalar, offset + leaf.offset)).collect()
         });
         // SAFETY: the caller of the kernel gave a value of the type.
@@ -126,6 +131,8 @@ macro_rules! primitive {
     ($type:ty, $scalar:ident, |$value:ident| $constant:expr) => {
         // SAFETY: the type is its only leaf.
         unsafe impl KernelType for $type {
+            const ALIGN: u32 = Scalar::$scalar.size();
+
             type Value = Expr<Self>;
             type Place = Place<Self>;
 

@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::ir::Access;
 use crate::kernel::{Element, Global, Integer, UInt2, UInt3, Vector};
 use crate::program::Invocation;
-use crate::render::{Load, Pass, RenderPass, Targets};
+use crate::render::{Load, Pass, Targets};
 use crate::texels::Texels;
 use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureMemory, TextureRegion, TextureStorage};
 use mibri_macros::kernel;
@@ -312,12 +312,19 @@ impl Activity {
     /// `None` if something runs, or is about to: who submits may take long.
     pub fn while_idle<R>(&self, memory: &Arc<dyn Allocation>, copy: impl FnOnce() -> R) -> Option<R> {
         let id = Place::address(memory);
+        let queues;
         let _copying = {
             let mut presence = Lock::get(&self.presence);
             while presence.copying.contains(&id) {
                 presence = self.changed.wait(presence).unwrap_or_else(PoisonError::into_inner);
             }
-            if presence.submitting > 0 || !self.queues().iter().all(|queue| queue.is_idle()) {
+            if presence.submitting > 0 {
+                return None;
+            }
+            // (Dropped after the lock: with the last hold on a queue goes all of
+            // its work, and nobody could submit until that is done.)
+            queues = self.queues();
+            if !queues.iter().all(|queue| queue.is_idle()) {
                 return None;
             }
             presence.copying.push(id);
@@ -406,32 +413,11 @@ impl Queue {
         &self.object
     }
 
-    fn submit(&self, commands: Vec<Command>, waits: &[Fence]) -> Result<Fence> {
-        self.turn().submit(commands, waits)
-    }
-
     /// Keeps everyone else from submitting until it is dropped.
     pub fn turn(&self) -> Turn<'_> {
         let alone = Lock::get(&self.turn);
         Lock::get(&self.activity.presence).submitting += 1;
         Turn { queue: self, _alone: alone }
-    }
-
-    /// Submits; for whoever has the [`Turn`].
-    fn start(&self, commands: Vec<Command>, waits: &[Fence]) -> Result<Fence> {
-        self.activity.wait_for_host(&commands);
-        // What others did before this counts as done before it.
-        self.activity.release_finished();
-        let commands = Arc::new(commands);
-        // Without the lock of `running`: some backends wait here, and others
-        // may ask how far the work is. The turn keeps the order.
-        // SAFETY: `Commands` only makes commands that were checked, and they
-        // are kept until they are done.
-        let submission = unsafe { self.object.submit(commands.clone(), waits) }?;
-        let waits = waits.to_vec();
-        Lock::get(&self.running).push_back(Running { submission, commands, waits });
-        self.release_finished();
-        Ok(Fence { queue: self.object.clone(), owner: self.this.clone(), submission })
     }
 
     /// Lets go of what finished work used, and remembers if any of it failed.
@@ -517,7 +503,20 @@ impl Drop for Turn<'_> {
 
 impl Turn<'_> {
     fn submit(&self, commands: Vec<Command>, waits: &[Fence]) -> Result<Fence> {
-        self.queue.start(commands, waits)
+        let queue = self.queue;
+        queue.activity.wait_for_host(&commands);
+        // What others did before this counts as done before it.
+        queue.activity.release_finished();
+        let commands = Arc::new(commands);
+        // Without the lock of `running`: some backends wait here, and others
+        // may ask how far the work is. The turn keeps the order.
+        // SAFETY: `Commands` only makes commands that were checked, and they
+        // are kept until they are done.
+        let submission = unsafe { queue.object.submit(commands.clone(), waits) }?;
+        let waits = waits.to_vec();
+        Lock::get(&queue.running).push_back(Running { submission, commands, waits });
+        queue.release_finished();
+        Ok(Fence { queue: queue.object.clone(), owner: queue.this.clone(), submission })
     }
 }
 
@@ -568,17 +567,23 @@ impl Hazards {
     /// them.
     const MOST: usize = 256;
 
-    fn entry(resource: &Resource, access: Access) -> Option<(usize, u64, u64, Access)> {
-        Place::of(resource).map(|place| (place.id, place.start, place.end, access))
-    }
-
-    /// Notes the resources of the next command and says whether a barrier has
-    /// to come before it.
-    fn add(&mut self, resources: &[(Resource, Access)]) -> bool {
-        let entries: Vec<_> = resources.iter().filter_map(|(r, access)| Self::entry(r, *access)).collect();
-        let conflict = self.touched.len() > Self::MOST
-            || entries.iter().any(|(id, start, end, access)| {
-                self.touched.iter().any(|(other, other_start, other_end, other_access)| {
+    /// Notes what the next command touches and says whether a barrier has to
+    /// come before it.
+    fn add(&mut self, command: &Command) -> bool {
+        let before = self.touched.len();
+        command.places(&mut |place, usage| {
+            let access = if usage == Usage::Read { Access::Read } else { Access::ReadWrite };
+            // Commands for different levels of a texture take turns, too.
+            let (start, end) = match place.owner {
+                Owner::Memory(_) => (place.start, place.end),
+                Owner::Texture(_) => (0, u64::MAX),
+            };
+            self.touched.push((place.id, start, end, access));
+        });
+        let (old, new) = self.touched.split_at(before);
+        let conflict = before > Self::MOST
+            || new.iter().any(|(id, start, end, access)| {
+                old.iter().any(|(other, other_start, other_end, other_access)| {
                     id == other
                         && start < other_end
                         && other_start < end
@@ -586,9 +591,8 @@ impl Hazards {
                 })
             });
         if conflict {
-            self.touched.clear();
+            self.touched.drain(..before);
         }
-        self.touched.extend(entries);
         conflict
     }
 }
@@ -691,18 +695,11 @@ impl Commands {
         &self.device
     }
 
-    pub(crate) fn push(&mut self, command: Command, resources: &[(Resource, Access)]) {
-        if self.hazards.add(resources) {
+    pub(crate) fn push(&mut self, command: Command) {
+        if self.hazards.add(&command) {
             self.list.push(Command::Barrier);
         }
         self.list.push(command);
-    }
-
-    pub(crate) fn push_pass(&mut self, pass: RenderPass) {
-        if self.hazards.add(&pass.resources) {
-            self.list.push(Command::Barrier);
-        }
-        self.list.push(Command::Render(pass));
     }
 
     /// Records several commands that belong together. If one fails, none of
@@ -786,12 +783,13 @@ impl Commands {
         };
         let program = compiled.program;
         let copies = kind == Kind::Copy;
-        let part = |arguments: Vec<u8>, groups: GroupCount, resources: Vec<(Resource, Access)>| Command::Dispatch {
+        let resources: Arc<[(Resource, Access)]> = resources.into();
+        let part = |arguments: Vec<u8>, groups: GroupCount| Command::Dispatch {
             program: program.clone(),
             arguments,
             workgroup,
             groups,
-            resources,
+            resources: resources.clone(),
             copies,
         };
         let most = self.device.backend().target().groups_at_once(workgroup);
@@ -804,18 +802,16 @@ impl Commands {
         if parts > Self::MOST_PARTS {
             return Err(Error::Invalid(format!("{}: a dispatch of {parts} parts is too large", invocation.name)));
         }
-        if self.hazards.add(&resources) {
-            self.list.push(Command::Barrier);
-        }
         let groups = match groups {
             GroupCount::Direct(groups) if parts > 1 => groups,
             whole => {
                 let arguments = std::mem::take(invocation.arguments(invocations, [0; 3]));
-                self.list.push(part(arguments, whole, resources));
+                self.push(part(arguments, whole));
                 return Ok(self);
             }
         };
         // The parts belong to one dispatch, so nothing is between them.
+        let mut is_first = true;
         let starts = |axis: usize| (0..groups[axis]).step_by(most[axis] as usize);
         for z in starts(2) {
             for y in starts(1) {
@@ -823,7 +819,12 @@ impl Commands {
                     let first = [x, y, z];
                     let count = std::array::from_fn(|axis| (groups[axis] - first[axis]).min(most[axis]));
                     let arguments = invocation.arguments(invocations, first).clone();
-                    self.list.push(part(arguments, GroupCount::Direct(count), resources.clone()));
+                    let part = part(arguments, GroupCount::Direct(count));
+                    if std::mem::take(&mut is_first) {
+                        self.push(part);
+                    } else {
+                        self.list.push(part);
+                    }
                 }
             }
         }
@@ -872,11 +873,7 @@ impl Commands {
     }
 
     fn copy_bytes(&mut self, from: (Arc<dyn Allocation>, u64), to: (Arc<dyn Allocation>, u64), size: u64) {
-        let resources = [
-            (Resource::Memory { memory: from.0.clone(), range: Some((from.1, from.1 + size)) }, Access::Read),
-            (Resource::Memory { memory: to.0.clone(), range: Some((to.1, to.1 + size)) }, Access::ReadWrite),
-        ];
-        self.push(Command::Copy { from, to, size }, &resources);
+        self.push(Command::Copy { from, to, size });
     }
 
     /// Copies `data`, as it is now, to the start of the buffer.
@@ -915,15 +912,11 @@ impl Commands {
 
     /// Sets every byte to zero. The size must be a multiple of four bytes.
     pub fn clear<T: Element>(&mut self, buffer: &Buffer<T>) -> Result<&mut Self> {
-        self.fill_words(buffer, 0)
+        self.fill(buffer, 0)
     }
 
     /// Sets every four bytes to `value`.
     pub fn fill<T: Element>(&mut self, buffer: &Buffer<T>, value: u32) -> Result<&mut Self> {
-        self.fill_words(buffer, value)
-    }
-
-    fn fill_words<T: Element>(&mut self, buffer: &Buffer<T>, value: u32) -> Result<&mut Self> {
         self.check_device(&buffer.device)?;
         if !buffer.offset.is_multiple_of(4) || !buffer.size().is_multiple_of(4) {
             return Err(Error::Invalid("only whole groups of four bytes can be filled".to_owned()));
@@ -933,9 +926,7 @@ impl Commands {
     }
 
     pub(crate) fn fill_bytes(&mut self, memory: Arc<dyn Allocation>, offset: u64, size: u64, value: u32) {
-        let range = Some((offset, offset + size));
-        let resources = [(Resource::Memory { memory: memory.clone(), range }, Access::ReadWrite)];
-        self.push(Command::Fill { memory, offset, size, value }, &resources);
+        self.push(Command::Fill { memory, offset, size, value });
     }
 
     fn check_region(texture: &TextureDescriptor, region: &TextureRegion, size: u64) -> Result<()> {
@@ -1003,10 +994,7 @@ impl Commands {
             let (packed, inside) = Rows::of(texture.descriptor(), &region, from.1);
             return self.copy_rows((from.0, packed), (texels.clone(), inside), texture.descriptor(), region);
         }
-        let size = texture.descriptor().region_size(&region);
-        let memory = Resource::Memory { memory: from.0.clone(), range: Some((from.1, from.1 + size)) };
-        let resources = [(memory, Access::Read), (Resource::Texture(texture.memory.clone()), Access::ReadWrite)];
-        self.push(Command::CopyToTexture { from, texture: texture.memory.clone(), region }, &resources);
+        self.push(Command::CopyToTexture { from, texture: texture.memory.clone(), region });
         Ok(())
     }
 
@@ -1031,10 +1019,7 @@ impl Commands {
             self.copy_rows((texels.clone(), inside), (to.0, packed), texture.descriptor(), region)?;
             return Ok(self);
         }
-        let size = texture.descriptor().region_size(&region);
-        let memory = Resource::Memory { memory: to.0.clone(), range: Some((to.1, to.1 + size)) };
-        let resources = [(Resource::Texture(texture.memory.clone()), Access::Read), (memory, Access::ReadWrite)];
-        self.push(Command::CopyFromTexture { texture: texture.memory.clone(), region, to }, &resources);
+        self.push(Command::CopyFromTexture { texture: texture.memory.clone(), region, to });
         Ok(self)
     }
 
@@ -1124,7 +1109,7 @@ impl Commands {
                 *last = Some(upload);
             }
         }
-        self.queue.submit(self.list, &self.waits)
+        self.queue.turn().submit(self.list, &self.waits)
     }
 
     /// Submits something that other queues have to see without being told.

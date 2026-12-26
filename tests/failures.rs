@@ -3,6 +3,7 @@
 mod common;
 
 use common::Devices;
+use mibri::algorithm::{MatMul, Operation, Scan, Sort};
 use mibri::backend::{Allocation, Backend, Backends, Command, Program, QueueObject, TextureObject};
 use mibri::ir::{Kernel, Target};
 use mibri::prelude::*;
@@ -10,7 +11,7 @@ use mibri::{DeviceInfo, DeviceOptions, Error, Fence, MemoryLocation, QueueKind, 
 use std::any::Any;
 use std::collections::HashSet;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -129,14 +130,15 @@ fn waiting_reports_failures_of_earlier_work() {
 /// A backend with little memory, which starts one workgroup at a time.
 struct Small {
     backend: Arc<dyn Backend>,
+    info: DeviceInfo,
     target: Target,
-    left: Arc<AtomicU64>,
+    left: Arc<AtomicUsize>,
 }
 
 struct SmallAllocation {
     memory: Arc<dyn Allocation>,
     size: u64,
-    left: Arc<AtomicU64>,
+    left: Arc<AtomicUsize>,
 }
 
 impl Small {
@@ -144,7 +146,9 @@ impl Small {
         let options = DeviceOptions::default();
         let backend = Backends::open(device.info(), &options, true).unwrap();
         let target = Target { max_groups: [1; 3], ..backend.target().clone() };
-        let small = Self { backend, target, left: Arc::new(AtomicU64::new(memory)) };
+        // The least that Vulkan lets a device have.
+        let info = DeviceInfo { max_shared_memory: 16384, ..backend.info().clone() };
+        let small = Self { backend, info, target, left: Arc::new(AtomicUsize::new(memory as usize)) };
         // SAFETY: it does what Mibri's own backend does, or less.
         unsafe { Device::from_backend(Arc::new(small), &options) }.unwrap()
     }
@@ -152,7 +156,7 @@ impl Small {
 
 impl Backend for Small {
     fn info(&self) -> &DeviceInfo {
-        self.backend.info()
+        &self.info
     }
 
     fn target(&self) -> &Target {
@@ -160,7 +164,7 @@ impl Backend for Small {
     }
 
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
-        let taken = self.left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(size));
+        let taken = self.left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(size as usize));
         taken.map_err(|_| Error::OutOfMemory { bytes: size })?;
         let memory = self.backend.allocate(size, location)?;
         Ok(Arc::new(SmallAllocation { memory, size, left: self.left.clone() }))
@@ -203,7 +207,7 @@ impl Allocation for SmallAllocation {
 
 impl Drop for SmallAllocation {
     fn drop(&mut self) {
-        self.left.fetch_add(self.size, Ordering::SeqCst);
+        self.left.fetch_add(self.size as usize, Ordering::SeqCst);
     }
 }
 
@@ -415,5 +419,40 @@ fn few_kernels_are_enough() {
             }
         }
         assert_eq!(out.read().unwrap(), [count * (count - 1); 4]);
+    });
+}
+
+/// Products, sums and sorts fit into what a workgroup can share, however little
+/// that is.
+#[test]
+fn algorithms_share_no_more_memory_than_there_is() {
+    Devices::each(|device| {
+        let device = Small::device(device, 256 << 20);
+        for size in [1u32, 33, 200] {
+            let length = (size * size) as usize;
+            let a: Vec<f32> = (0..length).map(|i| (i % 7) as f32 - 3.0).collect();
+            let b: Vec<f32> = (0..length).map(|i| (i % 5) as f32 - 2.0).collect();
+            let (x, y) = (device.buffer_from(&a).unwrap(), device.buffer_from(&b).unwrap());
+            let product = device.buffer::<f32>(length).unwrap();
+            let keys: Vec<u32> = (0..length as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+            let (sorted, sums) = (device.buffer_from(&keys).unwrap(), device.buffer::<u32>(length).unwrap());
+            let mut commands = device.commands();
+            MatMul::new(size, size, size).record(&mut commands, &x, &y, &product).unwrap();
+            Sort::ascending().record(&mut commands, &sorted).unwrap();
+            Scan::inclusive(Operation::Sum).record(&mut commands, &x.cast::<u32>().unwrap(), &sums).unwrap();
+            commands.submit().unwrap();
+            let expected = |i: usize| -> f32 {
+                let (row, column) = (i / size as usize, i % size as usize);
+                (0..size as usize).map(|k| a[row * size as usize + k] * b[k * size as usize + column]).sum()
+            };
+            let found = product.read().unwrap();
+            assert!((0..length).all(|i| (found[i] - expected(i)).abs() < 1e-3), "product of {size}");
+            let mut keys = keys;
+            keys.sort_unstable();
+            assert_eq!(sorted.read().unwrap(), keys);
+            let mut sum = 0u32;
+            let expected: Vec<u32> = a.iter().map(|v| (sum = sum.wrapping_add(v.to_bits()), sum).1).collect();
+            assert_eq!(sums.read().unwrap(), expected);
+        }
     });
 }

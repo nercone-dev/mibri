@@ -82,6 +82,7 @@ impl<'a> Validator<'a> {
             }
             Statement::Store { address, value } => {
                 self.address(address)?;
+                self.writable(address)?;
                 if !compute {
                     return Err("shaders cannot write to buffers".to_owned());
                 }
@@ -152,9 +153,9 @@ impl<'a> Validator<'a> {
             Statement::TileLoad { tile, place, stride, .. } | Statement::TileStore { tile, place, stride, .. } => {
                 let scalar = self.tile(tile)?.scalar();
                 self.expect(*stride, Scalar::U32)?;
-                match place {
-                    TilePlace::Buffer(address) => self.address(address)?,
-                    TilePlace::Shared { id, index } => self.shared(*id, *index, scalar)?,
+                self.place(place, scalar)?;
+                if let (Statement::TileStore { .. }, MemoryPlace::Buffer(address)) = (statement, place) {
+                    self.writable(address)?;
                 }
             }
             Statement::TileMultiply { accumulator, a, b } => {
@@ -226,6 +227,25 @@ impl<'a> Validator<'a> {
         }
     }
 
+    fn place(&self, place: &MemoryPlace, scalar: Scalar) -> Result<(), String> {
+        match place {
+            MemoryPlace::Buffer(address) => self.address(address),
+            MemoryPlace::Shared { id, index } => self.shared(*id, *index, scalar),
+        }
+    }
+
+    /// Checks that a buffer may be written to. Whoever runs the kernel waits
+    /// only for work that says it writes.
+    fn writable(&self, address: &Address) -> Result<(), String> {
+        let Root::Parameter(index) = address.root else { return Ok(()) };
+        match self.kernel.parameters.get(index as usize) {
+            Some(Parameter::Buffer { access: Access::Read, .. }) => {
+                Err("a kernel writes to a buffer it takes as `&[T]`; take it as `&mut [T]`".to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn address(&self, address: &Address) -> Result<(), String> {
         self.expect(address.index, Scalar::U32)?;
         if let Some(base) = address.base {
@@ -291,12 +311,12 @@ impl<'a> Validator<'a> {
                     self.expect(*expected, result)?;
                 }
                 match place {
-                    AtomicPlace::Buffer(address) => self.address(address),
-                    AtomicPlace::Shared { id, index } => {
+                    MemoryPlace::Buffer(address) => self.address(address).and_then(|()| self.writable(address)),
+                    MemoryPlace::Shared { id, .. } => {
                         // A float can be exchanged as its bits.
                         let held = self.kernel.shared.get(id.0 as usize).map(|shared| shared.scalar);
                         let same_bits = held == Some(Scalar::F32) && result == Scalar::U32;
-                        self.shared(*id, *index, if same_bits { Scalar::F32 } else { result })
+                        self.place(place, if same_bits { Scalar::F32 } else { result })
                     }
                 }
             }

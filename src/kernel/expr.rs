@@ -1,5 +1,5 @@
 use super::{
-    Element, Float, Flow, Integer, IntoValue, KernelType, Math, Number, Place, Primitive, Staged, Variable, Vector,
+    Element, Float, Flow, Integer, IntoValue, KernelType, Math, Number, Place, PlaceBase, Primitive, Staged, Variable,
 };
 use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Op, Scalar, Statement, UnaryOp, ValueID};
 use half::f16;
@@ -513,8 +513,8 @@ impl Condition for Expr<bool> {
         if let Some(known) = self.known() {
             return if known.bits == 1 { then() } else { otherwise() };
         }
-        Builder::with(Builder::open);
         let slot = R::reserve();
+        Builder::with(Builder::open);
         then().store(&slot);
         let then = Builder::with(Builder::close);
         Builder::with(Builder::open);
@@ -565,38 +565,26 @@ impl Merge for () {
     unsafe fn load((): &()) {}
 }
 
-impl<T: Primitive> Merge for Expr<T> {
-    type Slot = Place<T>;
+impl<V: Staged + IntoValue<<V as Staged>::Type>> Merge for V
+where
+    V::Type: KernelType<Value = V>,
+{
+    type Slot = PlaceBase;
 
-    fn reserve() -> Place<T> {
-        Flow::uninitialized::<T>()
+    const PLAIN: bool = <V::Type as KernelType>::PLAIN;
+
+    fn reserve() -> PlaceBase {
+        Flow::reserve::<V::Type>()
     }
 
-    fn store(self, slot: &Place<T>) {
-        slot.set(self);
+    fn store(self, slot: &PlaceBase) {
+        // SAFETY: the variables were reserved for this type.
+        unsafe { <V::Type as KernelType>::place(*slot) }.set(self);
     }
 
-    unsafe fn load(slot: &Place<T>) -> Self {
-        slot.get()
-    }
-}
-
-impl<T: Merge, const N: usize> Merge for Vector<T, N> {
-    type Slot = [T::Slot; N];
-
-    const PLAIN: bool = T::PLAIN;
-
-    fn reserve() -> Self::Slot {
-        std::array::from_fn(|_| T::reserve())
-    }
-
-    fn store(self, slot: &Self::Slot) {
-        self.0.into_iter().zip(slot).for_each(|(value, slot)| value.store(slot));
-    }
-
-    unsafe fn load(slot: &Self::Slot) -> Self {
-        // SAFETY: passed on to the caller.
-        Self(std::array::from_fn(|i| unsafe { T::load(&slot[i]) }))
+    unsafe fn load(slot: &PlaceBase) -> V {
+        // SAFETY: as above.
+        unsafe { <V::Type as KernelType>::place(*slot) }.get()
     }
 }
 

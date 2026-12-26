@@ -1,8 +1,9 @@
 use super::*;
+use crate::atomic::AtomicU64;
 use crate::device::BackendKind;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// How kernels reach textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,11 +32,15 @@ pub struct Target {
     pub fma: bool,
     /// Whether that is sure to round only once.
     pub exact_fma: bool,
-    /// Whether subgroup reductions are made of shuffles.
-    pub own_reductions: bool,
+    /// The types whose values the lanes of a subgroup can put together at
+    /// once. Others are made of shuffles.
+    pub reductions: &'static [Scalar],
     /// Whether 32-bit float atomic addition exists; otherwise it is a loop of
     /// compare-exchanges.
     pub float_atomics: bool,
+    /// Whether one invocation that goes through a long piece of memory is as good
+    /// as many that share it.
+    pub long_loops: bool,
     /// Matrix tile products the target has instructions for.
     pub tiles: Vec<TileShape>,
     /// What the address of a tile in a buffer and the bytes from row to row (or
@@ -51,6 +56,10 @@ pub struct Target {
 }
 
 impl Target {
+    /// The types of 32 bits, which most GPUs have [`reductions`](Self::reductions)
+    /// for.
+    pub const WORDS: &[Scalar] = &[Scalar::I32, Scalar::U32, Scalar::F32];
+
     /// Most workgroups of a size that the device starts at once.
     pub fn groups_at_once(&self, workgroup: [u32; 3]) -> [u32; 3] {
         std::array::from_fn(|axis| {
@@ -79,6 +88,10 @@ pub struct Builder {
     kernel: Kernel,
     target: Target,
     blocks: Vec<Block>,
+    /// A number for each of them, which no other block of the kernel has.
+    open: Vec<u32>,
+    /// The last of these numbers.
+    opened: u32,
     /// The pure operation each value is the result of.
     definitions: Vec<Option<Op>>,
     /// Known maximums of values, from the bounds of loops.
@@ -153,6 +166,8 @@ impl Builder {
             },
             target: target.clone(),
             blocks: vec![Vec::new()],
+            open: vec![0],
+            opened: 0,
             definitions: Vec::new(),
             limits: HashMap::new(),
             precise: false,
@@ -445,6 +460,8 @@ impl Builder {
             BinaryOp::Mul | BinaryOp::And if integer && is(y, 0) => return b,
             BinaryOp::Mul | BinaryOp::And if integer && is(x, 0) => return a,
             BinaryOp::Div if is(y, 1) => return a,
+            // (Division by zero gives zero, too.)
+            BinaryOp::Div | BinaryOp::Rem if integer && is(x, 0) => return a,
             BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr if integer && is(y, 0) => return a,
             BinaryOp::Shl | BinaryOp::Shr if integer => {
                 let mask = self.constant(Constant::integer(scalar, scalar.bits() as i128 - 1));
@@ -814,6 +831,23 @@ impl Builder {
             self.error("branches and loops lie too deep inside of each other");
         }
         self.blocks.push(Vec::new());
+        self.opened += 1;
+        self.open.push(self.opened);
+    }
+
+    /// The number of the block that statements are added to.
+    pub(crate) fn innermost(&self) -> u32 {
+        self.open.last().copied().unwrap_or_default()
+    }
+
+    /// Reports the use of a variable that was declared in `block`, if that is
+    /// not around the current statement. What it holds may never have been
+    /// written, which matters for handles.
+    pub(crate) fn expect_open(&mut self, block: u32) {
+        // (Later blocks have larger numbers.)
+        if self.open.binary_search(&block).is_err() {
+            self.error("a variable is used outside of the block it was declared in");
+        }
     }
 
     /// Turns every `Return` in `block` into leaving the block.
@@ -882,6 +916,7 @@ impl Builder {
     }
 
     pub fn close(&mut self) -> Block {
+        self.open.pop();
         self.blocks.pop().unwrap_or_default()
     }
 }

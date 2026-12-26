@@ -7,6 +7,7 @@
 extern crate self as mibri;
 
 pub mod algorithm;
+mod atomic;
 pub mod backend;
 mod buffer;
 mod cache;

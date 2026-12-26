@@ -43,8 +43,8 @@ impl Reference {
 
     fn decode(format: TextureFormat, bytes: &[u8]) -> [f32; 4] {
         let unorm = |i: usize| bytes[i] as f32 / 255.0;
-        let half = |i: usize| f16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]).to_f32();
-        let float = |i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+        let half = |i: usize| f16::from_ne_bytes([bytes[2 * i], bytes[2 * i + 1]]).to_f32();
+        let float = |i: usize| f32::from_ne_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
         let srgb = |i: usize| Self::linear(unorm(i));
         match format {
             TextureFormat::R8Unorm => [unorm(0), 0.0, 0.0, 1.0],
@@ -69,12 +69,12 @@ impl Reference {
         let texels = count * format.size() as usize;
         match format {
             TextureFormat::R16Float | TextureFormat::RG16Float | TextureFormat::RGBA16Float => {
-                (0..texels / 2).flat_map(|i| f16::from_f32(number(i)).to_le_bytes()).collect()
+                (0..texels / 2).flat_map(|i| f16::from_f32(number(i)).to_ne_bytes()).collect()
             }
             TextureFormat::R32Float
             | TextureFormat::RG32Float
             | TextureFormat::RGBA32Float
-            | TextureFormat::Depth32Float => (0..texels / 4).flat_map(|i| number(i).to_le_bytes()).collect(),
+            | TextureFormat::Depth32Float => (0..texels / 4).flat_map(|i| number(i).to_ne_bytes()).collect(),
             _ => (0..texels).map(|i| (i * 37 % 256) as u8).collect(),
         }
     }

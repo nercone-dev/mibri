@@ -142,12 +142,19 @@ impl Benchmark {
         Ok(())
     }
 
-    /// `matrices` or `many` as an argument measures only these.
+    /// Whether the program was given this argument.
+    fn is_asked(what: &str) -> bool {
+        std::env::args().skip(1).any(|argument| argument == what)
+    }
+
+    /// `matrices` or `many` as an argument measures only these, and `interpret`
+    /// the CPU without machine code.
     fn run(&self) -> Result<()> {
-        match std::env::args().nth(1).as_deref() {
-            Some("matrices") => return self.products(),
-            Some("many") => return self.many(),
-            _ => {}
+        if Self::is_asked("matrices") {
+            return self.products();
+        }
+        if Self::is_asked("many") {
+            return self.many();
         }
         let count = 1usize << 24;
         let a = self.device.buffer_from(&vec![1.0f32; count])?;
@@ -252,8 +259,9 @@ fn main() -> Result<()> {
         if wanted.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&info.backend.to_string())) {
             continue;
         }
-        println!("{}: {}", info.backend, info.name);
-        let device = Device::open(&info, DeviceOptions::default())?;
+        let options = DeviceOptions { interpret: Benchmark::is_asked("interpret"), ..DeviceOptions::default() };
+        let device = Device::open(&info, options)?;
+        println!("{}: {}, subgroups of {}", info.backend, info.name, device.info().subgroup_size);
         Benchmark { device }.run()?;
     }
     Ok(())

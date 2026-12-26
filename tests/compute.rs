@@ -446,8 +446,9 @@ fn waiting_has_a_limit() {
         let numbers = device.buffer_from(&[27u32; 64]).unwrap();
         // The first run compiles the kernel.
         device.run(collatz(&numbers), 64).unwrap().wait_for(Duration::MAX).unwrap();
-        let in_time = (0..100).any(|_| {
-            numbers.write(&[27u32; 64]).unwrap();
+        let in_time = (0..100).any(|round| {
+            // (111 steps, and 7 for processors that take long, as emulated ones.)
+            numbers.write(&[if round < 50 { 27u32 } else { 3 }; 64]).unwrap();
             let fence = device.run(collatz(&numbers), 64).unwrap();
             let result = fence.wait_for(Duration::from_micros(900));
             fence.wait().unwrap();
@@ -547,7 +548,7 @@ fn threads_that_end_can_wait() {
 }
 
 /// A program may let its threads take subnormal numbers for zero.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "x86", target_feature = "sse")))]
 #[test]
 fn the_processor_computes_the_same_whoever_waits() {
     Devices::each(|device| {
@@ -570,7 +571,7 @@ fn the_processor_computes_the_same_whoever_waits() {
                 result.unwrap();
             }
             // SAFETY: as above.
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
             unsafe {
                 let (mode, flushing) = (0x1f80u32, 0x9fc0u32);
                 std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const flushing);

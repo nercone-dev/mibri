@@ -71,7 +71,7 @@ assert_eq!(out.read()?, [64.0, 64.0]);
 ```
 
 Subgroups have 32 lanes on NVIDIA, Apple and most AMD GPUs, 8 to 32 on Intel, and by
-default 8 on the CPU (`DeviceOptions::cpu_subgroup_size`).
+default 8 on the CPU, or 32 where it interprets (`DeviceOptions::cpu_subgroup_size`).
 
 ## Matrix units
 
@@ -82,7 +82,7 @@ default 8 on the CPU (`DeviceOptions::cpu_subgroup_size`).
 | Metal | 8 x 8 x 8 of `f32` or `f16`. From the M5 on also 32 x 32 x 32 of `f16`, and of `i8` and `u8` with sums of 32 bits, and 16 x 32 x 32 of `f32`, which are much faster (macOS 26.2 or newer) |
 | Vulkan | What the driver reports (`VK_KHR_cooperative_matrix`), of floats and 8-bit integers |
 | HIP on AMD's gfx1200 and gfx1201 | 16 x 16 x 16 of `f16` with sums of `f32`, and of `i8` with sums of `i32` |
-| CPU with AVX2 and FMA, or AArch64 | 12 x 64 x 32 of `f32`, and of `f16` with sums of `f32`. On Apple's systems first 32 x 64 x 64 of `f32`, which Accelerate computes |
+| CPU with AVX2 and FMA, or AArch64, or any that interprets | 12 x 64 x 32 of `f32`, and of `f16` with sums of `f32`. On Apple's systems first 32 x 64 x 64 of `f32`, which Accelerate computes |
 | CUDA from `sm_80` on | 16 x 16 x 8 of `f16` with sums of `f32`, and 16 x 32 x 8 of `i8` with sums of `i32` |
 
 There may be none, and shapes need not be cubes. Tiles are loaded fastest if the numbers that
@@ -100,6 +100,11 @@ Threads look for more work for a tenth of a millisecond before they sleep.
 `Fence::wait`, and whatever else waits for results, runs work that nobody started yet on the
 thread that calls it: that is sooner than to wake another. (Except with a time limit.) It
 computes with the usual float mode there, and leaves the thread's own as it was.
+
+Without machine code ([platforms.md](platforms.md#the-two-ways-of-the-cpu-backend)) each operation of a
+kernel is a step for 32 lanes at once. There, what matters is how many steps a kernel takes, and that all
+lanes have something to do: use workgroups of whole subgroups, and `MatMul` or `Tile` for products,
+which are as fast as ever.
 
 Products of bytes (`dot4_signed`) are the fastest arithmetic of processors, most of all if the
 bytes of one factor are known to be below 128, as after `& 0x7f7f_7f7f`.

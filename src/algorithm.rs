@@ -135,7 +135,7 @@ impl Long {
     const BLOCK: u32 = 1 << 15;
 
     fn suits(device: &Device) -> bool {
-        device.info().kind == DeviceKind::CPU
+        device.backend().target().long_loops
     }
 }
 
@@ -901,6 +901,15 @@ impl MatMul {
             let is_large = down.saturating_mul(across) >= Self::MANY;
             [down, across].map(|count| if is_large && count > 0 { Self::TILES } else { 1 })
         };
+        // Not every device has room for the sums of the largest.
+        let is_direct = Self::stores_tiles(commands.device(), O::SCALAR, shape);
+        let has_room = |[down, across]: &[u32; 2]| {
+            let sums = (shape.rows * down) as u64 * (shape.columns * across) as u64;
+            is_direct || sums * shape.accumulator.size() as u64 <= commands.device().info().max_shared_memory as u64
+        };
+        let Some(tiles) = [tiles, [1, tiles[1]], [tiles[0], 1], [1; 2]].into_iter().find(has_room) else {
+            return self.cover(commands, smaller, part, a, b, c);
+        };
         let (height, width) = (shape.rows * tiles[0], shape.columns * tiles[1]);
         let inside = Part { rows: part.rows / height * height, columns: part.columns / width * width, ..part };
         // A processor is not that much slower without tiles, and loses more time
@@ -936,6 +945,14 @@ impl MatMul {
             self.cover(commands, shapes, Part { row, rows, columns: inside.columns, ..part }, a, b, c)?;
         }
         Ok(())
+    }
+
+    /// Whether tiles are stored to `c` themselves. Sums that it can hold as they
+    /// are need no way through shared memory. The lanes of AMD's and NVIDIA's units
+    /// hold columns, though: written from there, products took up to twice as long
+    /// as with whole rows.
+    fn stores_tiles(device: &Device, output: Scalar, shape: &TileShape) -> bool {
+        output == shape.accumulator && matches!(device.info().backend, BackendKind::Metal | BackendKind::CPU)
     }
 
     fn arguments<T: Float, O: Float>(kernel: &mut Invocation, part: Part, a: &Buffer<T>, b: &Buffer<T>, c: &Buffer<O>) {
@@ -1154,6 +1171,7 @@ impl MatMul {
     /// them to the others when it is their turn.
     fn outer_kernel<T: Float, O: Float, S: Float>(panel: Panel) {
         let (lane, lanes) = (Subgroup::lane(), Subgroup::size());
+        let shared = Self::room_for_parts::<S>(panel, lanes);
         Self::panels::<T, O>(panel, lanes * panel.columns, |factors, output| {
             let rows: Vec<_> = (0..panel.rows).map(|row| factors.row(row.constant())).collect();
             let sums = Self::sums::<S>(rows.len(), panel.columns as usize);
@@ -1191,7 +1209,7 @@ impl MatMul {
             });
             let sums: Vec<_> = sums.iter().flatten().map(|sum| sum.get()).collect();
             // Each lane has sums of its own, which the subgroups add up.
-            let sums = Self::add_parts(panel, &sums, lanes);
+            let sums = Self::add_parts(panel, shared, &sums, lanes);
             Flow::if_then(Subgroup::id().compare(CompareOp::Eq, 0), || {
                 for (n, sum) in (0u32..).zip(sums) {
                     let (row, i) = (n / panel.columns, n % panel.columns);
@@ -1205,6 +1223,7 @@ impl MatMul {
     /// end.
     fn inner_kernel<T: Float, O: Float, S: Float>(panel: Panel) {
         let (lane, lanes) = (Subgroup::lane(), Subgroup::size());
+        let shared = Self::room_for_parts::<S>(panel, 1);
         Self::panels::<T, O>(panel, panel.columns, |factors, output| {
             let rows: Vec<_> = (0..panel.rows).map(|row| factors.row(row.constant())).collect();
             let columns: Vec<_> = (0..panel.columns).map(|column| factors.column(column.constant())).collect();
@@ -1220,7 +1239,7 @@ impl MatMul {
             let last = from + blocks * lanes + lane;
             Flow::if_then(last.compare(CompareOp::Lt, to), || step(last));
             let sums: Vec<_> = sums.iter().flatten().map(|sum| Subgroup::add(sum.get())).collect();
-            let sums = Self::add_parts(panel, &sums, 1);
+            let sums = Self::add_parts(panel, shared, &sums, 1);
             let first = Subgroup::id().compare(CompareOp::Eq, 0) & lane.compare(CompareOp::Eq, 0);
             Flow::if_then(first, || {
                 for (n, sum) in (0u32..).zip(sums) {
@@ -1231,14 +1250,17 @@ impl MatMul {
         });
     }
 
+    /// Memory for [`add_parts`](Self::add_parts), if there is something to add. The
+    /// kernels ask for it once, although they describe the product twice.
+    fn room_for_parts<S: Float>(panel: Panel, lanes: u32) -> Option<View<S>> {
+        (panel.parts > 1).then(|| Group::shared(panel.parts * panel.rows * panel.columns * lanes))
+    }
+
     /// Adds up what the subgroups of a workgroup have, each of the first `lanes`
     /// lanes for itself. The first subgroup gets the result.
-    fn add_parts<S: Float>(panel: Panel, sums: &[Expr<S>], lanes: u32) -> Vec<Expr<S>> {
-        if panel.parts == 1 {
-            return sums.to_vec();
-        }
+    fn add_parts<S: Float>(panel: Panel, shared: Option<View<S>>, sums: &[Expr<S>], lanes: u32) -> Vec<Expr<S>> {
+        let Some(shared) = shared else { return sums.to_vec() };
         let count = sums.len() as u32;
-        let shared = Group::shared::<S>(panel.parts * count * lanes);
         let place = |part: Expr<u32>, n: u32| (part * count + n) * lanes + Subgroup::lane();
         let takes_part = Subgroup::lane().compare(CompareOp::Lt, lanes);
         Flow::if_then(takes_part, || {
@@ -1269,27 +1291,20 @@ impl MatMul {
         c: &Buffer<O>,
     ) -> Result<()> {
         let (accumulate, transposed) = (self.accumulate, self.transposed);
-        // Sums that `c` can hold as they are need no way through shared memory.
-        // The lanes of AMD's and NVIDIA's units hold columns, though: written from
-        // there, products took up to twice as long as with whole rows.
-        let backend = commands.device().info().backend;
-        let is_direct = O::SCALAR == S::SCALAR && matches!(backend, BackendKind::Metal | BackendKind::CPU);
+        let is_direct = Self::stores_tiles(commands.device(), O::SCALAR, &shape);
         let mut kernel = Invocation::new(Stage::Compute, "matmul_tiles", concat!(module_path!(), "::matmul_tiles"));
         kernel.workgroup(commands.device().info().subgroup_size);
         kernel.constant(&(shape, tiles, O::SCALAR, transposed, accumulate, is_direct));
         Self::arguments(&mut kernel, part, a, b, c);
-        if is_direct {
-            // SAFETY: the matrices are inside of the buffers.
-            kernel.body(move || unsafe {
-                Language::unchecked(|| Self::direct_kernel::<T, S>(shape, tiles, transposed, accumulate))
-            });
-            let groups = [part.columns / (shape.columns * tiles[1]), part.rows / (shape.rows * tiles[0]), 1];
-            commands.dispatch(kernel, Dispatch::Groups(groups))?;
-            return Ok(());
-        }
         // SAFETY: the matrices are inside of the buffers.
         kernel.body(move || unsafe {
-            Language::unchecked(|| Self::tile_kernel::<T, O, S>(shape, tiles, transposed, accumulate))
+            Language::unchecked(|| {
+                if is_direct {
+                    Self::direct_kernel::<T, S>(shape, tiles, transposed, accumulate);
+                } else {
+                    Self::tile_kernel::<T, O, S>(shape, tiles, transposed, accumulate);
+                }
+            })
         });
         let groups = [part.columns / (shape.columns * tiles[1]), part.rows / (shape.rows * tiles[0]), 1];
         commands.dispatch(kernel, Dispatch::Groups(groups))?;

@@ -4,9 +4,10 @@ mod float;
 mod team;
 
 use super::{Allocation, Backend, Command, GroupCount, Program, QueueObject};
+use crate::atomic::AtomicU64;
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
-use crate::compile::native::{Frame, NativeProgram};
+use crate::compile::processor::{Frame, ProcessorProgram, Way};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target, TextureModel};
@@ -21,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -98,7 +99,13 @@ impl Allocation for CPUAllocation {
     }
 }
 
-impl Program for NativeProgram {
+struct CPUProgram {
+    code: ProcessorProgram,
+    /// Nanoseconds that a workgroup took last, or 0.
+    time: Mutex<f64>,
+}
+
+impl Program for CPUProgram {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -107,20 +114,24 @@ impl Program for NativeProgram {
 pub struct CPUBackend {
     info: DeviceInfo,
     target: Target,
+    way: Way,
     team: Arc<Team>,
 }
 
 impl CPUBackend {
     fn name() -> String {
-        #[cfg(target_vendor = "apple")]
-        let name = System::text(c"machdep.cpu.brand_string");
-        #[cfg(target_os = "linux")]
-        let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|text| {
-            let line = text.lines().find(|line| line.starts_with("model name"))?;
-            line.split_once(':').map(|(_, name)| name.to_owned())
-        });
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-        let name = std::env::var("PROCESSOR_IDENTIFIER").ok();
+        let name = cfg_select! {
+            target_vendor = "apple" => { System::text(c"machdep.cpu.brand_string") }
+            any(target_os = "linux", target_os = "android") => {
+                std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|text| {
+                    // (What it is called depends on the architecture.)
+                    let is_name = |key: &str| ["model name", "uarch", "Hardware", "cpu"].contains(&key.trim());
+                    let (_, name) = text.lines().filter_map(|line| line.split_once(':')).find(|(key, _)| is_name(key))?;
+                    Some(name.to_owned())
+                })
+            }
+            _ => { std::env::var("PROCESSOR_IDENTIFIER").ok() }
+        };
         name.map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| std::env::consts::ARCH.to_owned())
@@ -141,46 +152,42 @@ impl CPUBackend {
             max_allocation: isize::MAX as u64,
             float64: true,
             float16: true,
-            atomic64: true,
+            atomic64: cfg!(target_has_atomic = "64"),
             float32_filter: true,
             indirect_draws: false,
         }
     }
 
     pub fn list() -> Vec<DeviceInfo> {
-        if !NativeProgram::is_supported() {
-            return Vec::new();
-        }
-        vec![Self::describe(DeviceOptions::default().cpu_subgroup_size)]
+        vec![Self::describe(Way::best().usual_lanes())]
     }
 
-    pub fn open(options: &DeviceOptions, checked: bool) -> Result<Self> {
-        let lanes = options.cpu_subgroup_size;
-        if ![4, 8, 16].contains(&lanes) {
-            return Err(Error::Invalid(format!("subgroups on the CPU have 4, 8 or 16 lanes, not {lanes}")));
+    pub fn open(_index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
+        let way = if options.interpret { Way::Interpreted } else { Way::best() };
+        let lanes = options.cpu_subgroup_size.unwrap_or(way.usual_lanes());
+        if !ProcessorProgram::LANES.contains(&lanes) {
+            let known = ProcessorProgram::LANES;
+            return Err(Error::Invalid(format!("subgroups on the CPU have one of {known:?} lanes, not {lanes}")));
         }
-        if !NativeProgram::is_supported() {
-            return Err(Error::Unavailable("the processor lacks vector instructions".to_owned()));
-        }
-        let threads = options.threads.unwrap_or_else(DeviceOptions::usual_threads);
-        let team =
-            Team::new(threads.max(1)).map_err(|e| Error::Unavailable(format!("no threads could be started: {e}")))?;
+        let team = Team::new(options.threads.unwrap_or_else(DeviceOptions::usual_threads).max(1));
         let target = Target {
             backend: BackendKind::CPU,
             checked,
             subgroup_size: lanes,
             textures: TextureModel::Memory,
-            own_math: true,
-            fma: NativeProgram::has_fma(),
-            exact_fma: NativeProgram::has_fma(),
-            own_reductions: false,
+            // (A step of the interpreter is best spent on all of a function.)
+            own_math: way == Way::Native,
+            fma: way.has_fma(),
+            exact_fma: way == Way::Interpreted || way.has_fma(),
+            reductions: way.reductions(),
             float_atomics: false,
-            tiles: NativeProgram::tiles(),
+            long_loops: way == Way::Native,
+            tiles: way.tiles(),
             tile_alignment: 1,
             max_groups: [u32::MAX; 3],
             max_invocations: None,
         };
-        Ok(Self { info: Self::describe(lanes), target, team: Arc::new(team) })
+        Ok(Arc::new(Self { info: Self::describe(lanes), target, way, team: Arc::new(team) }))
     }
 }
 
@@ -208,11 +215,12 @@ impl Backend for CPUBackend {
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
-        Ok(Arc::new(NativeProgram::compile(kernel, self.info.subgroup_size)?))
+        let code = ProcessorProgram::compile(kernel, self.info.subgroup_size, self.way)?;
+        Ok(Arc::new(CPUProgram { code, time: Mutex::default() }))
     }
 
     fn queue(&self, _kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
-        Ok(Arc::new(CPUQueue::new(self.team.clone())?))
+        Ok(Arc::new(CPUQueue::new(self.team.clone())))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -311,19 +319,18 @@ impl Jobs {
 
 struct CPUQueue {
     jobs: Arc<Jobs>,
+    /// `None` where no thread could be started. Then whoever submits does the
+    /// work.
     worker: Option<JoinHandle<()>>,
 }
 
 impl CPUQueue {
-    fn new(team: Arc<Team>) -> Result<Self> {
+    fn new(team: Arc<Team>) -> Self {
         let jobs = Jobs { team, progress: Mutex::default(), arrived: Condvar::new(), changed: Condvar::new() };
         let jobs = Arc::new(jobs);
         let shared = jobs.clone();
-        let worker = std::thread::Builder::new()
-            .name("mibri-queue".to_owned())
-            .spawn(move || shared.work())
-            .map_err(|e| Error::Unavailable(format!("no thread could be started: {e}")))?;
-        Ok(Self { jobs, worker: Some(worker) })
+        let worker = std::thread::Builder::new().name("mibri-queue".to_owned()).spawn(move || shared.work()).ok();
+        Self { jobs, worker }
     }
 }
 
@@ -346,8 +353,15 @@ impl QueueObject for CPUQueue {
         progress.last += 1;
         let submission = progress.last;
         progress.pending.push_back(Job { submission, commands, waits: waits.to_vec() });
-        drop(progress);
-        self.jobs.arrived.notify_one();
+        if self.worker.is_some() {
+            drop(progress);
+            self.jobs.arrived.notify_one();
+        } else {
+            let mut has_run = true;
+            while has_run {
+                (has_run, progress) = self.jobs.run_next(progress);
+            }
+        }
         Ok(submission)
     }
 
@@ -358,8 +372,12 @@ impl QueueObject for CPUQueue {
     }
 
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut progress = Lock::get(&self.jobs.progress);
+        if progress.done >= submission {
+            // (Without asking for the time, which not every system knows.)
+            return progress.outcome(submission);
+        }
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         while progress.done < submission {
             let Some(deadline) = deadline else {
                 let has_run;
@@ -423,7 +441,7 @@ impl Worker {
         match command {
             Command::Barrier => Ok(()),
             Command::Dispatch { program, arguments, groups, .. } => {
-                let Some(program) = program.as_any().downcast_ref::<NativeProgram>() else {
+                let Some(program) = program.as_any().downcast_ref::<CPUProgram>() else {
                     return Err(Self::failed("a program of another backend"));
                 };
                 let groups = match groups {
@@ -490,7 +508,7 @@ impl Worker {
         });
     }
 
-    fn dispatch(team: &Team, program: &NativeProgram, arguments: &[u8], count: [u32; 3]) -> Result<()> {
+    fn dispatch(team: &Team, program: &CPUProgram, arguments: &[u8], count: [u32; 3]) -> Result<()> {
         let total = count.iter().try_fold(1u64, |product, n| product.checked_mul(*n as u64));
         let total = total.ok_or_else(|| Self::failed("more than 2^64 workgroups"))?;
         if total == 0 {
@@ -504,7 +522,11 @@ impl Worker {
         let threads = (team.size() as u64).min(total);
         let next = AtomicU64::new(0);
         let work = Work { program, arguments: block, count, total, threads, next, failure: Mutex::new(None) };
-        team.lead(&|| work.help(), |others| work.lead(others));
+        if threads == 1 {
+            work.help();
+        } else {
+            team.lead(&|| work.help(), |others| work.lead(others));
+        }
         match work.failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(error) => Err(error),
             None => Ok(()),
@@ -512,9 +534,9 @@ impl Worker {
     }
 
     /// Calls `f` with shared memory and contexts for a workgroup.
-    fn with_scratch(program: &NativeProgram, f: impl FnOnce(*mut u8, *mut u8)) -> Result<()> {
-        let shared = program.shared_size();
-        let size = shared + program.context_size() * program.subgroups() as usize;
+    fn with_scratch(program: &CPUProgram, f: impl FnOnce(*mut u8, *mut u8)) -> Result<()> {
+        let shared = program.code.shared_size();
+        let size = shared + program.code.context_size() * program.code.subgroups() as usize;
         // (A thread that ends may wait for work after it lost what it kept.)
         let kept = SCRATCH.try_with(RefCell::take).ok().flatten();
         let memory = match kept {
@@ -534,7 +556,7 @@ impl Worker {
 
 /// The workgroups of a dispatch, which threads take in parts.
 struct Work<'a> {
-    program: &'a NativeProgram,
+    program: &'a CPUProgram,
     arguments: Span,
     count: [u32; 3],
     total: u64,
@@ -572,18 +594,17 @@ impl Work<'_> {
         (start < self.total).then(|| start..self.total.min(start.saturating_add(part)))
     }
 
-    /// Runs some workgroups. `false` if one of them failed.
-    fn run(&self, groups: Range<u64>, shared: *mut u8, context: *mut u8) -> bool {
+    /// Runs some workgroups with memory from `with_scratch`. `false` if one of
+    /// them failed.
+    fn run(&self, groups: Range<u64>, frame: Frame) -> bool {
         let [width, height, _] = self.count.map(u64::from);
         for index in groups {
             let (row, x) = (index / width, index % width);
             let group = [x as u32, (row % height) as u32, (row / height) as u32];
-            let arguments = self.arguments.from(0);
-            let frame = Frame { arguments, shared, context, group, count: self.count, subgroup: 0 };
-            // SAFETY: the frontend made the arguments for this kernel and
-            // keeps its buffers alive; the memory has the sizes the program
-            // asks for.
-            if !unsafe { self.program.run(frame) } {
+            let frame = Frame { group, ..frame };
+            // SAFETY: the frame was prepared, and the frontend keeps the
+            // buffers alive.
+            if !unsafe { self.program.code.run(frame) } {
                 self.next.store(self.total, Ordering::Relaxed);
                 let message = "not all invocations of a workgroup came to the same barrier";
                 Lock::get(&self.failure).get_or_insert(Worker::failed(message));
@@ -593,9 +614,18 @@ impl Work<'_> {
         true
     }
 
-    /// Calls `f` with memory for a workgroup.
-    fn with_scratch(&self, f: impl FnOnce(*mut u8, *mut u8)) {
-        if let Err(error) = Worker::with_scratch(self.program, f) {
+    /// Calls `f` with memory that is ready for workgroups.
+    fn with_scratch(&self, f: impl FnOnce(Frame)) {
+        let run = |shared, context| {
+            let arguments = self.arguments.from(0);
+            let frame = Frame { arguments, shared, context, group: [0; 3], count: self.count, subgroup: 0 };
+            // SAFETY: the frontend made the arguments for this kernel and
+            // keeps its buffers alive; the memory has the sizes the program
+            // asks for, and was zero when it was new.
+            unsafe { self.program.code.prepare(frame) };
+            f(frame);
+        };
+        if let Err(error) = Worker::with_scratch(self.program, run) {
             *Lock::get(&self.failure) = Some(error);
         }
     }
@@ -604,7 +634,7 @@ impl Work<'_> {
     /// at first by what the kernel took last time, and then by what it takes
     /// now, as that depends on loops and data.
     fn lead(&self, others: &Invitations<'_>) {
-        self.with_scratch(|shared, context| {
+        self.with_scratch(|frame| {
             let mut helpers = 0;
             let mut call = |time: f64| {
                 let wanted = self.wanted(time);
@@ -614,12 +644,12 @@ impl Work<'_> {
                 }
                 helpers == self.threads - 1
             };
-            let mut has_all = call(self.program.time_of_group());
+            let mut has_all = call(*Lock::get(&self.program.time));
             let (mut part, mut start) = (if has_all { self.share() } else { 1 }, Instant::now());
             let (mut groups, mut time) = (0, 0.0);
             while let Some(taken) = self.take(part) {
                 let size = taken.end - taken.start;
-                if !self.run(taken, shared, context) {
+                if !self.run(taken, frame) {
                     return;
                 }
                 if has_all && groups > 0 {
@@ -636,16 +666,16 @@ impl Work<'_> {
                 part = if last * 4 < Self::WORTH { part * 2 } else { part }.min(self.share());
             }
             if groups > 0 {
-                self.program.took(time / groups as f64);
+                *Lock::get(&self.program.time) = time / groups as f64;
             }
         });
     }
 
     /// Does a part of the work after the other until nothing is left.
     fn help(&self) {
-        self.with_scratch(|shared, context| {
+        self.with_scratch(|frame| {
             while let Some(groups) = self.take(self.share()) {
-                if !self.run(groups, shared, context) {
+                if !self.run(groups, frame) {
                     return;
                 }
             }

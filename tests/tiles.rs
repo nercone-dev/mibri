@@ -105,7 +105,7 @@ impl Moves {
         let size = LINE * lines.next_multiple_of(16) as usize;
         // The ends of the range of small integers, and small numbers of others.
         let element = |scalar: Scalar, i: usize| -> f64 {
-            let mixed = (i * 2_654_435_761) >> 7;
+            let mixed = ((i as u64 * 2_654_435_761) >> 7) as usize;
             match scalar {
                 Scalar::I8 => [-128, 127, -1, 0, 1, 55, -99][mixed % 7] as f64,
                 Scalar::U8 => [0, 255, 1, 128, 77][mixed % 5] as f64,

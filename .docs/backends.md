@@ -13,7 +13,14 @@ this: its base has to keep to the same limit.
 
 ## CPU
 
-`compile/native` translates to Cranelift. A subgroup is one call of the compiled
+There are two ways (`compile::processor::Way`): machine code from Cranelift, and an interpreter. Both run a
+subgroup at a time, and share the analysis, the tiles and the loop over the subgroups of a workgroup. Their results
+differ in the last bits of functions like `sin`, and where only one of them has `Target::fma`. The tests run both on
+processors that can, and the interpreter also with subgroups that do not fill its rows.
+
+### Machine code
+
+`compile/processor/native` translates to Cranelift. A subgroup is one call of the compiled
 function, and each value is a vector with a part for each lane.
 
 - `Analysis` finds values that are the same in all lanes (kept as one scalar) or grow
@@ -35,8 +42,52 @@ function, and each value is a vector with a part for each lane.
 Cranelift was chosen over LLVM because it is a crate: nothing has to be installed, and it
 compiles a kernel in about a millisecond. LLVM would make better loops.
 
+Whether the system lets a program run code that it makes is only known after trying, so `Native::is_supported`
+compiles an empty kernel, once. A single kernel that Cranelift does not manage is interpreted.
+
+macOS needs memory that was made for code (`CodeMemory`, `MAP_JIT`). With Cranelift's own, which becomes executable
+later, everything seems to work, but the system ends a program with the hardened runtime when it runs the code.
+`codesign -f -s - -o runtime <program>` shows what happens there, without and with
+`com.apple.security.cs.allow-jit`. Mac Catalyst lacks the function that such memory needs, and interprets.
+
+RISC-V is interpreted, although Cranelift knows it. Without the vector extension Cranelift has no vectors for
+it at all. With it (0.139, in QEMU 11 with `v=true,vlen=128`) `remainders_of_far_numbers` always crashed, and tests
+of rendering gave wrong pixels when others ran at the same time. Try again with a later version: every test
+has to pass many times, and on real hardware.
+
+### The interpreter
+
+`compile/processor/interpret` turns a kernel into a list of steps (`Writer`). A step is a function of the
+library, chosen when the kernel is compiled, that does one operation for 32 lanes in a loop that the compiler of
+the library made vectors of. So looking for the next step, which makes interpreters slow, happens once for 32
+invocations.
+
+- Every value is a row of 32 elements in the context (`Slot`). Rows are used again after the last use of what
+  is in them (`Lifetimes`): what a loop uses from outside lives until its end.
+- What is the same in all lanes is computed once and written to the whole row, so that nobody who reads it
+  has to know.
+- Numbers, addresses, and positions in the workgroup are the same for every workgroup, and are written once
+  for a dispatch (`ProcessorProgram::prepare`). That made short kernels a third faster.
+- Masks work as in machine code. All state is in the context, so a barrier only gives back the number of
+  the next step.
+- A subgroup may have fewer than 32 lanes. Then the others compute something that nobody looks at. No operation
+  can end the program, whatever they hold.
+- Functions like `sin` are the standard library's: one step instead of the dozens that a polynomial takes
+  (`Target::own_math`).
+
+Considered and not chosen:
+
+- **Cranelift's own interpreter (Pulley)**: its vectors have 128 bits, so four times as many steps, and it
+  would keep Cranelift among the dependencies where the point is to do without.
+- **A compiler of our own for 32-bit x86 and Arm**: much code for processors that few still use for this,
+  and no help for systems that allow no code.
+- **All invocations of a workgroup at once**, which would need no barriers: the rows of large workgroups leave
+  the cache.
+
+### Both
+
 Cranelift has no vectors of more than 128 bits. Matrix products are therefore a unit of their own
-(`native/tile.rs`): code of the library for AVX2, AVX-512 or NEON, which kernels call for the tile
+(`processor/tile.rs`): code of the library for AVX2, AVX-512 or NEON, which kernels call for the tile
 operations. A tile is 12 x 64 x 32 elements, copied out of the matrices as `f32`, which also undoes
 strides that would fall on the same places of a cache. Products became four times as fast on a Ryzen
 9 5900XT. The instructions are named and loops count by themselves: written with iterators, the same
@@ -48,7 +99,7 @@ units there. It is listed first; the smaller one stays for `f16` and for few row
 
 Workgroups are taken by threads in parts (`Work`), which get smaller towards the end. Each thread
 keeps its shared memory and contexts. Who leads a dispatch starts alone, and asks others for help
-(`Team`) if a workgroup took long enough the last time (`NativeProgram::took`), or as soon as the first ones do.
+(`Team`) if a workgroup took long enough the last time (`CPUProgram::time`), or as soon as the first ones do.
 Waking all threads for each dispatch took 190 microseconds of processor time for 16
 small workgroups, instead of 8. How long a kernel takes cannot be told from its code, as it
 depends on loops and data; the measurement is repeated until all threads are there, because later
@@ -97,6 +148,9 @@ its vector (`lane_addresses`).
   that could be measured, where a counter of 64 bits took 40 to 100 % more time in short loops and
   a `volatile` variable 90 %. That the fence is still there after compiling shows in empty loops,
   which take twice as long. Do not test it with an endless loop: it stops the screen.
+- Simulators have GPUs of the family Apple2 with argument buffers of tier 1: sampling through a table of
+  resource ids gave 0, without an error. They are not listed, and neither are Apple TVs before the third 4K one.
+- On systems other than macOS a layer does not follow its view, so `configure` moves it.
 - A queue may have 1024 submissions under way. Metal's own limit of 64 made the next one wait.
 - GPUs from the M5 on have matrix units in their cores, which Metal 4 offers as tensor operations.
   Their source code comes with the system (`MetalPerformancePrimitives`) and is compiled into the
@@ -123,7 +177,7 @@ its vector (`lane_addresses`).
 
 ## Vulkan
 
-- Version 1.3 with buffer addresses, descriptor indexing, timeline
+- Version 1.3, or 1.2 with extensions (below), with buffer addresses, descriptor indexing, timeline
   semaphores, dynamic rendering and `synchronization2`.
 - Arguments go through push constants when they fit, and through a buffer otherwise.
 - One descriptor set holds all textures and samplers for the life of the device.
@@ -160,6 +214,16 @@ its vector (`lane_addresses`).
 - The counts of an indirect dispatch are held to `maxComputeWorkGroupCount` by a small kernel
   (`Commands::limited`), because nobody else would check them. Splitting such a dispatch
   would need as many commands as the largest one, and refusing it is too late on the device.
+
+- What 1.3 took over from extensions is asked for with the structures of the extensions (`Later`), which work in
+  both versions, so there is one way through the code. Only names of functions differ (`Later::FUNCTIONS`):
+  `ash` puts a function that ends the program in place of one it does not find. Modules are SPIR-V 1.5 for 1.2,
+  and name the extensions that 1.6 contains. Version 1.1 was considered: drivers that stayed there mostly lack
+  buffer addresses, without which nothing works.
+- To test the way for 1.2 on a newer driver, let `Instance::new` ask for 1.2 (`version.min(..)`). The validation
+  layers then report every use of what is not in it.
+- There is no `VkPipelineCache`: it only grows, while Mibri lets go of kernels, and drivers keep their own.
+- The functions of an extension for windows are only called if the loader has it (`Instance::has`).
 
 Known limit: copying from a render target on one queue while another queue samples it
 changes the image's layout under the sampling queue. Keeping every render target in the
@@ -205,6 +269,8 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
 - HIP's driver multiplies groups by their size with 32 bits, and starts what is left of that
   (`Target::max_invocations`).
 - HIP's compiler is told `-fno-finite-loops` (see Metal).
+- On Windows `long` has 32 bits, and HIP's compiler takes that over for the device. Kernels use types of
+  their own (`mibri_long`), made of `long long`.
 - The thread that calls Mibri has this device as its current one afterwards. Programs that use CUDA or
   HIP themselves set theirs again.
 - Textures live in plain memory in packed rows, and sampling is code (`texels.rs`). CUDA's

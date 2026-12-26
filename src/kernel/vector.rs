@@ -142,6 +142,8 @@ constants_into!(f32, f64, u32, i32, u64, i64, u16, i16, u8, i8, half::f16);
 
 // SAFETY: transparent over an array of scalars.
 unsafe impl<T: Number, const N: usize> KernelType for Vector<T, N> {
+    const ALIGN: u32 = T::ALIGN;
+
     type Value = Vector<Expr<T>, N>;
     type Place = Place<Self>;
 

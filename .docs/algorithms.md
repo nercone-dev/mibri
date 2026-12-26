@@ -6,13 +6,16 @@ They are written in the kernel language and use only the public API.
 
 Kernels for GPUs make many invocations work together, with barriers and counts in shared memory. A
 processor is better at one long loop. For the CPU backend reductions, scans and sorts therefore have
-kernels of their own (`long_*`), with blocks of 2^15 elements. Those of scans and sorts have a single
+kernels of their own (`long_*`, where `Target::long_loops` is true), with blocks of 2^15 elements. Those of scans and sorts have a single
 invocation for each workgroup, for which the CPU backend makes scalar code. They sort with digits of
 eight bits, in half as many passes. Together that takes a quarter of the time, and half for scans.
 
 Such loops add up floats in short runs, and then the sums of the runs. Added one by one to what came
 before, small numbers are lost once the sum is large: a running sum of ones stood still at 2^24 for
 a whole block.
+
+The interpreter gains nothing from a single invocation: 31 of its 32 lanes would wait. It takes the
+kernels for GPUs.
 
 ## Reduce
 
@@ -39,7 +42,7 @@ Four kernels cover a product (`MatMul::cover`, `MatMul::general`):
 
 - The **tile kernel** computes whole tiles with the device's matrix units: tensor operations or
   SIMD-group matrices on Metal, cooperative matrices on Vulkan, WMMA with HIP on AMD's gfx12,
-  `mma.sync` with CUDA, and vectors of full width on processors (`NativeTile`). The largest shape
+  `mma.sync` with CUDA, and vectors of full width on processors (`ProcessorTile`). The largest shape
   comes first, and the edges are covered by the smaller ones. What is left of the inner dimension
   is added afterwards by one of the other kernels.
 - The **outer kernel** is for GPUs without a shape for the types, and for edges. Lanes are columns of
@@ -57,6 +60,10 @@ Four kernels cover a product (`MatMul::cover`, `MatMul::general`):
   blocks of 256, so that the rows of `b` stay in the cache. Halves are converted to `f32` before
   (`MatMul::widened`), a block of both factors at a time: Cranelift has no arithmetic for them, and
   the kernel would convert each element many times.
+
+Kernels ask for shared memory once, although they describe a product twice (`MatMul::room_for_parts`), and
+take fewer tiles, or none, if their sums do not fit (`MatMul::stores_tiles`). Vulkan allows a device to have
+16 KiB; before, 64 were needed, which only showed on one with 32.
 
 A row vector times a matrix gives few workgroups, each of which waits for its loads. If there are
 less than `BUSY` subgroups, several of them share the inner dimension and add up their parts in shared

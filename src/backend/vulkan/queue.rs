@@ -1,5 +1,6 @@
 use super::context::Context;
 use super::{TextureRemains, VulkanAllocation, VulkanProgram, VulkanTexture};
+use crate::atomic::AtomicU64;
 use crate::backend::{Allocation, Command, GroupCount, QueueObject, Resource};
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
@@ -10,7 +11,7 @@ use crate::texture::{TextureKind, TextureMemory, TextureRegion, TextureStorage};
 use ash::vk;
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -136,7 +137,7 @@ impl VulkanQueue {
                 return begun(texture).unwrap_or(0);
             }
             Command::Dispatch { resources, .. } => resources,
-            Command::Render(pass) => &pass.resources,
+            Command::Render(pass) => &pass.resources[..],
             _ => return 0,
         };
         let textures = resources.iter().filter_map(|(resource, _)| match resource {

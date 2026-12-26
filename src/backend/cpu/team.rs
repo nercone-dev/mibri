@@ -1,9 +1,9 @@
 use super::float::FloatMode;
+use crate::atomic::AtomicU64;
 use crate::device::Lock;
 use std::any::Any;
-use std::io;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -172,15 +172,16 @@ impl Shared {
 
 impl Team {
     /// A team in which `size` threads work together, one of which is the one
-    /// that leads.
-    pub fn new(size: usize) -> io::Result<Self> {
-        let mut team = Self { shared: Arc::default(), threads: Vec::new() };
-        for index in 1..size {
-            let shared = team.shared.clone();
-            // (If this fails, the threads so far end with the team.)
-            team.threads.push(std::thread::Builder::new().name(format!("mibri-{index}")).spawn(move || shared.work())?);
-        }
-        Ok(team)
+    /// that leads. If the system does not give that many, or none, they are
+    /// fewer.
+    pub fn new(size: usize) -> Self {
+        let shared: Arc<Shared> = Arc::default();
+        let start = |index| {
+            let shared = shared.clone();
+            std::thread::Builder::new().name(format!("mibri-{index}")).spawn(move || shared.work()).ok()
+        };
+        let threads = (1..size).map_while(start).collect();
+        Self { shared, threads }
     }
 
     /// How many threads work together at most.
@@ -252,13 +253,14 @@ impl Drop for Invitations<'_> {
     }
 }
 
-#[cfg(test)]
+// (WebAssembly may have no threads.)
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
 
     #[test]
     fn everything_is_done_once_by_as_many_as_are_invited() {
-        let team = Team::new(4).unwrap();
+        let team = Team::new(4);
         for round in 0..2000usize {
             let next = AtomicUsize::new(0);
             let done: Vec<AtomicUsize> = (0..100).map(|_| AtomicUsize::new(0)).collect();
@@ -281,7 +283,7 @@ mod tests {
 
     #[test]
     fn many_can_lead_at_the_same_time() {
-        let team = Team::new(3).unwrap();
+        let team = Team::new(3);
         std::thread::scope(|scope| {
             for _ in 0..2 * Shared::CALLS {
                 scope.spawn(|| {
@@ -310,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_leader_sleeps_while_others_work_and_leaves_no_panic_behind() {
-        let team = Team::new(2).unwrap();
+        let team = Team::new(2);
         for _ in 0..20 {
             let (came, done) = (AtomicBool::new(false), AtomicBool::new(false));
             let help = || {
@@ -337,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_panic_reaches_the_leader_and_the_team_goes_on() {
-        let team = Team::new(2).unwrap();
+        let team = Team::new(2);
         let came = AtomicBool::new(false);
         let help = || {
             came.store(true, Ordering::SeqCst);

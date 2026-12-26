@@ -120,10 +120,7 @@ impl<T: Element> Buffer<T> {
     pub fn cast<U: Element>(&self) -> Result<Buffer<U>> {
         let bytes = self.size() as usize;
         let address = self.memory.address() + self.offset;
-        if size_of::<U>() == 0
-            || !bytes.is_multiple_of(size_of::<U>())
-            || !address.is_multiple_of(align_of::<U>() as u64)
-        {
+        if size_of::<U>() == 0 || !bytes.is_multiple_of(size_of::<U>()) || !address.is_multiple_of(U::ALIGN as u64) {
             return Err(Error::Invalid("the buffer is not a whole number of aligned elements of that type".to_owned()));
         }
         Ok(Buffer {
@@ -161,6 +158,9 @@ impl<T: Element> Buffer<T> {
     /// If the device runs out of memory on the way, a part of a large buffer
     /// may have been written.
     pub fn write(&self, data: &[T]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
         if let Some(mapped) = self.mapped()
             && data.len() <= self.length
         {
@@ -202,7 +202,8 @@ impl<T: Element> Buffer<T> {
     /// Gives the error of the last work that should have written them, if it
     /// failed. Reading them once more gives whatever is there.
     pub fn read(&self) -> Result<Vec<T>> {
-        let mut out = Vec::with_capacity(self.length);
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.length).map_err(|_| Error::OutOfMemory { bytes: self.size() })?;
         // SAFETY: the vector has room for all elements, and all are there once
         // this succeeds.
         unsafe {

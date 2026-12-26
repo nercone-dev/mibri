@@ -48,6 +48,10 @@ unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFMAFeatures {}
 pub struct Instance {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
+    /// The version that was asked for: no device is used as a newer one.
+    version: u32,
+    /// The extensions that are there, of those that windows need.
+    extensions: Vec<&'static CStr>,
 }
 
 impl Instance {
@@ -59,10 +63,11 @@ impl Instance {
         // SAFETY: the pointers in the structures live until after each call.
         unsafe {
             let version = entry.try_enumerate_instance_version().ok().flatten().unwrap_or(vk::API_VERSION_1_0);
-            if version < vk::API_VERSION_1_3 {
-                return Err(Error::Unavailable("the Vulkan loader is older than 1.3".to_owned()));
+            if version < vk::API_VERSION_1_2 {
+                return Err(Error::Unavailable("the Vulkan loader is older than 1.2".to_owned()));
             }
-            let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3).engine_name(c"Mibri");
+            let version = version.min(vk::API_VERSION_1_3);
+            let application = vk::ApplicationInfo::default().api_version(version).engine_name(c"Mibri");
             let mut layers = Vec::new();
             if validation {
                 let known = entry.enumerate_instance_layer_properties().unwrap_or_default();
@@ -71,17 +76,15 @@ impl Instance {
                 }
             }
             let known = entry.enumerate_instance_extension_properties(None).map_err(Context::error)?;
-            let extensions: Vec<_> = Self::extensions()
-                .iter()
-                .filter(|name| known.iter().any(|e| e.extension_name_as_c_str() == Ok(**name)))
-                .map(|name| name.as_ptr())
-                .collect();
+            let is_known = |name: &&CStr| known.iter().any(|e| e.extension_name_as_c_str() == Ok(*name));
+            let extensions: Vec<_> = Self::extensions().iter().copied().filter(is_known).collect();
+            let names: Vec<_> = extensions.iter().map(|name| name.as_ptr()).collect();
             let info = vk::InstanceCreateInfo::default()
                 .application_info(&application)
                 .enabled_layer_names(&layers)
-                .enabled_extension_names(&extensions);
+                .enabled_extension_names(&names);
             let instance = entry.create_instance(&info, None).map_err(Context::error)?;
-            Ok(Arc::new(Self { entry, instance }))
+            Ok(Arc::new(Self { entry, instance, version, extensions }))
         }
     }
 
@@ -100,6 +103,12 @@ impl Instance {
     #[cfg(not(feature = "surface"))]
     fn extensions() -> &'static [&'static CStr] {
         &[]
+    }
+
+    /// Whether the functions of an extension can be called.
+    #[cfg(feature = "surface")]
+    pub fn has(&self, extension: &CStr) -> bool {
+        self.extensions.contains(&extension)
     }
 
     pub fn devices(&self) -> Vec<vk::PhysicalDevice> {
@@ -134,6 +143,53 @@ pub struct Abilities {
     pub draws_at_once: u32,
     /// Whether descriptors can change while work runs that does not use them.
     updates_unused: bool,
+    /// Whether Vulkan 1.3 is there, and not only the parts of it that Mibri
+    /// needs, as extensions of 1.2.
+    is_1_3: bool,
+    has_maintenance: bool,
+}
+
+/// The features that Vulkan 1.3 made of extensions, each in a structure of its
+/// own: that way they can be asked for in both versions.
+#[derive(Default)]
+struct Later {
+    synchronization: vk::PhysicalDeviceSynchronization2Features<'static>,
+    rendering: vk::PhysicalDeviceDynamicRenderingFeatures<'static>,
+    subgroups: vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>,
+    dot_products: vk::PhysicalDeviceShaderIntegerDotProductFeatures<'static>,
+    demotion: vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures<'static>,
+    maintenance: vk::PhysicalDeviceMaintenance4Features<'static>,
+}
+
+impl Later {
+    const EXTENSIONS: [&'static CStr; 6] = [
+        ash::khr::synchronization2::NAME,
+        ash::khr::dynamic_rendering::NAME,
+        ash::ext::subgroup_size_control::NAME,
+        ash::khr::shader_integer_dot_product::NAME,
+        ash::ext::shader_demote_to_helper_invocation::NAME,
+        ash::khr::maintenance4::NAME,
+    ];
+
+    /// Functions that have another name while they belong to an extension.
+    const FUNCTIONS: [(&'static CStr, &'static CStr); 4] = [
+        (c"vkCmdPipelineBarrier2", c"vkCmdPipelineBarrier2KHR"),
+        (c"vkQueueSubmit2", c"vkQueueSubmit2KHR"),
+        (c"vkCmdBeginRendering", c"vkCmdBeginRenderingKHR"),
+        (c"vkCmdEndRendering", c"vkCmdEndRenderingKHR"),
+    ];
+
+    /// What every device needs; the rest it can do without.
+    fn is_enough(&self) -> bool {
+        let needed = [
+            self.synchronization.synchronization2,
+            self.rendering.dynamic_rendering,
+            self.subgroups.subgroup_size_control,
+            self.subgroups.compute_full_subgroups,
+            self.demotion.shader_demote_to_helper_invocation,
+        ];
+        !needed.contains(&vk::FALSE)
+    }
 }
 
 impl Abilities {
@@ -154,15 +210,19 @@ impl Abilities {
         // chains is known to devices of the version or extension asked for.
         unsafe {
             let base = functions.get_physical_device_properties(device);
-            if base.api_version < vk::API_VERSION_1_3 {
+            let version = base.api_version.min(instance.version);
+            if version < vk::API_VERSION_1_2 {
                 return None;
             }
+            let is_1_3 = version >= vk::API_VERSION_1_3;
             let known = functions.enumerate_device_extension_properties(device).ok()?;
             let mut extensions: HashSet<&'static CStr> = HashSet::new();
             let wanted =
                 [Self::FLOAT_ATOMICS, Self::MATRIX, Self::IMPORT, Self::RECONVERGENCE, Self::FMA, Self::BUDGET];
+            let later = if is_1_3 { &[] } else { &Later::EXTENSIONS[..] };
+            let wanted = wanted.into_iter().chain(later.iter().copied());
             #[cfg(feature = "surface")]
-            let wanted = wanted.into_iter().chain([Self::SWAPCHAIN]);
+            let wanted = wanted.chain([Self::SWAPCHAIN]);
             for name in wanted {
                 if known.iter().any(|e| e.extension_name_as_c_str() == Ok(name)) {
                     extensions.insert(name);
@@ -171,13 +231,20 @@ impl Abilities {
 
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut later = Later::default();
             let mut atomics = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
             let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
             let mut fma = ShaderFMAFeatures::default();
-            let mut features =
-                vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12).push_next(&mut v13);
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12);
+            // (Drivers leave structures alone that they do not know: false.)
+            features = features
+                .push_next(&mut later.synchronization)
+                .push_next(&mut later.rendering)
+                .push_next(&mut later.subgroups)
+                .push_next(&mut later.dot_products)
+                .push_next(&mut later.demotion)
+                .push_next(&mut later.maintenance);
             if extensions.contains(Self::FLOAT_ATOMICS) {
                 features = features.push_next(&mut atomics);
             }
@@ -195,12 +262,14 @@ impl Abilities {
 
             let mut subgroups = vk::PhysicalDeviceVulkan11Properties::default();
             let mut floats = vk::PhysicalDeviceVulkan12Properties::default();
-            let mut sizes = vk::PhysicalDeviceVulkan13Properties::default();
+            let mut sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut limited = vk::PhysicalDeviceMaintenance4Properties::default();
             let mut import = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut properties = vk::PhysicalDeviceProperties2::default()
                 .push_next(&mut subgroups)
                 .push_next(&mut floats)
-                .push_next(&mut sizes);
+                .push_next(&mut sizes)
+                .push_next(&mut limited);
             if extensions.contains(Self::IMPORT) {
                 properties = properties.push_next(&mut import);
             }
@@ -221,7 +290,6 @@ impl Abilities {
                 v12.storage_buffer8_bit_access,
                 v12.buffer_device_address,
                 v12.timeline_semaphore,
-                v12.descriptor_indexing,
                 v12.runtime_descriptor_array,
                 v12.shader_sampled_image_array_non_uniform_indexing,
                 v12.shader_storage_image_array_non_uniform_indexing,
@@ -229,16 +297,10 @@ impl Abilities {
                 v12.descriptor_binding_sampled_image_update_after_bind,
                 v12.descriptor_binding_storage_image_update_after_bind,
                 v12.shader_subgroup_extended_types,
-                v13.synchronization2,
-                v13.dynamic_rendering,
-                v13.subgroup_size_control,
-                v13.compute_full_subgroups,
-                v13.shader_integer_dot_product,
-                v13.shader_demote_to_helper_invocation,
-                v13.maintenance4,
             ];
             let families = functions.get_physical_device_queue_family_properties(device);
             if needed.contains(&vk::FALSE)
+                || !later.is_enough()
                 || Context::choose_families(&families).is_none()
                 || !subgroups.subgroup_supported_operations.contains(operations)
                 || !subgroups.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
@@ -286,7 +348,11 @@ impl Abilities {
                 subgroup_size: lanes,
                 max_workgroup_invocations: limits.max_compute_work_group_invocations.min(max_workgroup[0]),
                 max_shared_memory: limits.max_compute_shared_memory_size,
-                max_allocation: sizes.max_buffer_size.min(subgroups.max_memory_allocation_size),
+                max_allocation: if has(later.maintenance.maintenance4) {
+                    limited.max_buffer_size.min(subgroups.max_memory_allocation_size)
+                } else {
+                    subgroups.max_memory_allocation_size
+                },
                 float64: has(core.shader_float64),
                 float16,
                 atomic64: has(v12.shader_buffer_int64_atomics) && has(v12.shader_shared_int64_atomics),
@@ -299,7 +365,7 @@ impl Abilities {
             }
             // Matrices need the memory model, which needs its largest scope
             // for the atomic operations of kernels.
-            if !float16 || !has(v12.vulkan_memory_model) || !has(v12.vulkan_memory_model_device_scope) {
+            if !is_1_3 || !float16 || !has(v12.vulkan_memory_model) || !has(v12.vulkan_memory_model_device_scope) {
                 tiles.clear();
             }
             let options = SPIRVOptions {
@@ -324,6 +390,8 @@ impl Abilities {
                 ],
                 independent_floats: true,
                 maximal_reconvergence: has(reconvergence.shader_maximal_reconvergence),
+                minor_version: if is_1_3 { 6 } else { 5 },
+                dot_products: has(later.dot_products.shader_integer_dot_product),
                 // As for buffers: kernels are written for both or none.
                 shared_float_atomics: float_atomics == [true; 2],
             }
@@ -339,8 +407,9 @@ impl Abilities {
                 own_math: true,
                 fma: true,
                 exact_fma: options.fma[1] && (options.fma[2] || !info.float64),
-                own_reductions: false,
+                reductions: Target::WORDS,
                 float_atomics: float_atomics == [true; 2],
+                long_loops: false,
                 tiles,
                 tile_alignment: SPIRVWriter::TILE_ALIGNMENT,
                 max_groups: limits.max_compute_work_group_count,
@@ -375,6 +444,8 @@ impl Abilities {
                 full_indices: has(core.full_draw_index_uint32),
                 draws_at_once: if has(core.multi_draw_indirect) { limits.max_draw_indirect_count.max(1) } else { 1 },
                 updates_unused: has(v12.descriptor_binding_update_unused_while_pending),
+                is_1_3,
+                has_maintenance: has(later.maintenance.maintenance4),
             })
         }
     }
@@ -461,7 +532,6 @@ pub struct Context {
     pub device: ash::Device,
     pub layout: vk::PipelineLayout,
     pub set: vk::DescriptorSet,
-    pub cache: vk::PipelineCache,
     pool: vk::DescriptorPool,
     set_layout: vk::DescriptorSetLayout,
     allocator: Mutex<Option<Allocator>>,
@@ -572,7 +642,6 @@ impl Context {
                 .storage_buffer8_bit_access(true)
                 .buffer_device_address(true)
                 .timeline_semaphore(true)
-                .descriptor_indexing(true)
                 .runtime_descriptor_array(true)
                 .shader_sampled_image_array_non_uniform_indexing(true)
                 .shader_storage_image_array_non_uniform_indexing(true)
@@ -585,14 +654,13 @@ impl Context {
                 .shader_shared_int64_atomics(info.atomic64)
                 .vulkan_memory_model(!abilities.target.tiles.is_empty())
                 .vulkan_memory_model_device_scope(!abilities.target.tiles.is_empty());
-            let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
-                .synchronization2(true)
-                .dynamic_rendering(true)
-                .subgroup_size_control(true)
-                .compute_full_subgroups(true)
-                .shader_integer_dot_product(true)
-                .shader_demote_to_helper_invocation(true)
-                .maintenance4(true);
+            let mut later = Later::default();
+            later.synchronization = later.synchronization.synchronization2(true);
+            later.rendering = later.rendering.dynamic_rendering(true);
+            later.subgroups = later.subgroups.subgroup_size_control(true).compute_full_subgroups(true);
+            later.dot_products = later.dot_products.shader_integer_dot_product(true);
+            later.demotion = later.demotion.shader_demote_to_helper_invocation(true);
+            later.maintenance = later.maintenance.maintenance4(true);
             let mut atomics = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
                 .shader_buffer_float32_atomic_add(abilities.float_atomics[0])
                 .shader_shared_float32_atomics(abilities.float_atomics[1])
@@ -616,7 +684,16 @@ impl Context {
                 .enabled_features(&core)
                 .push_next(&mut v11)
                 .push_next(&mut v12)
-                .push_next(&mut v13);
+                .push_next(&mut later.synchronization)
+                .push_next(&mut later.rendering)
+                .push_next(&mut later.subgroups)
+                .push_next(&mut later.demotion);
+            if options.dot_products {
+                create = create.push_next(&mut later.dot_products);
+            }
+            if abilities.has_maintenance {
+                create = create.push_next(&mut later.maintenance);
+            }
             if extensions.contains(Abilities::FLOAT_ATOMICS) {
                 create = create.push_next(&mut atomics);
             }
@@ -629,7 +706,10 @@ impl Context {
             if extensions.contains(Abilities::FMA) {
                 create = create.push_next(&mut fma);
             }
-            let device = functions.create_device(physical, &create, None).map_err(Self::error)?;
+            let mut device = functions.create_device(physical, &create, None).map_err(Self::error)?;
+            if !abilities.is_1_3 {
+                device = Self::with_extensions(functions, &device);
+            }
             let families = families.iter().map(|family| Family {
                 index: *family,
                 queues: (0..count(*family))
@@ -644,7 +724,6 @@ impl Context {
                 physical,
                 layout: vk::PipelineLayout::null(),
                 set: vk::DescriptorSet::null(),
-                cache: vk::PipelineCache::null(),
                 pool: vk::DescriptorPool::null(),
                 set_layout: vk::DescriptorSetLayout::null(),
                 allocator: Mutex::new(None),
@@ -661,6 +740,24 @@ impl Context {
             context.fill()?;
             Ok(Arc::new(context))
         }
+    }
+
+    /// The functions of a device of Vulkan 1.2, with those that only extensions
+    /// have under the names that 1.3 gave them.
+    ///
+    /// # Safety
+    ///
+    /// The device has the extensions.
+    unsafe fn with_extensions(functions: &ash::Instance, device: &ash::Device) -> ash::Device {
+        let find = |name: &CStr| {
+            let renamed = Later::FUNCTIONS.iter().find(|(new, _)| *new == name);
+            let name = renamed.map_or(name, |(_, old)| *old);
+            // SAFETY: the device is valid.
+            let function = unsafe { functions.get_device_proc_addr(device.handle(), name.as_ptr()) };
+            function.map_or(std::ptr::null(), |function| function as *const c_void)
+        };
+        // SAFETY: these are functions of the device.
+        unsafe { ash::Device::load_with(find, device.handle()) }
     }
 
     fn binding_flags(&self) -> [vk::DescriptorBindingFlags; 3] {
@@ -751,8 +848,6 @@ impl Context {
             let ranges = [range];
             let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges);
             self.layout = device.create_pipeline_layout(&info, None).map_err(Self::error)?;
-            let info = vk::PipelineCacheCreateInfo::default();
-            self.cache = device.create_pipeline_cache(&info, None).map_err(Self::error)?;
         }
         let first = Self::FIRST_BLOCK.min(self.memory_block);
         let allocator = Allocator::new(&AllocatorCreateDesc {
@@ -847,7 +942,10 @@ impl Context {
             }
         };
         result.map_err(|error| match error {
-            gpu_allocator::AllocationError::OutOfMemory => Error::OutOfMemory { bytes: requirements.size },
+            // (With 32 bits the addresses of the host can run out first.)
+            gpu_allocator::AllocationError::OutOfMemory | gpu_allocator::AllocationError::FailedToMap(_) => {
+                Error::OutOfMemory { bytes: requirements.size }
+            }
             other => Self::failed(other.to_string()),
         })
     }
@@ -868,7 +966,9 @@ impl Context {
         let own: Vec<usize> = (0..heaps.memory_heap_count as usize).filter(own).collect();
         let total = own.iter().map(|i| heaps.memory_heaps[*i].size).sum();
         let available = if self.abilities.extensions.contains(Abilities::BUDGET) {
-            own.iter().map(|i| budget.heap_budget[*i].saturating_sub(budget.heap_usage[*i])).sum()
+            // (Some drivers allow more than they have.)
+            let budget_of = |i: &usize| budget.heap_budget[*i].min(heaps.memory_heaps[*i].size);
+            own.iter().map(|i| budget_of(i).saturating_sub(budget.heap_usage[*i])).sum()
         } else {
             // (With the blocks of the host's memory, which are few and not told
             // apart.)
@@ -930,7 +1030,6 @@ impl Drop for Context {
         unsafe {
             let _ = self.device.device_wait_idle();
             drop(Lock::get(&self.allocator).take());
-            self.device.destroy_pipeline_cache(self.cache, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);

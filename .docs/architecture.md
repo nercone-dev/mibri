@@ -22,7 +22,7 @@ kernel::*           records          an ir::Kernel when the kernel is first used
 ir::Validator       checks           types, visibility, placement
 ir::Optimizer       cleans up        what every target gains from
       |
-compile::*          translates       to Cranelift, MSL, HIP C++, PTX or SPIR-V
+compile::*          translates       to Cranelift, steps, MSL, HIP C++, PTX or SPIR-V
       |
 backend::*          compiles, runs   through the driver of the device
 ```
@@ -35,7 +35,7 @@ them. A backend never decides that by itself.
 |---|---|
 | `kernel` | The kernel language: `Expr`, `Place`, `View`, control flow, textures |
 | `ir` | The kernel as data, its builder, validator, optimizer and constant evaluation |
-| `compile` | One translator for each target language. `c.rs` writes both MSL and HIP C++ |
+| `compile` | One translator for each target language. `c.rs` writes both MSL and HIP C++, and `processor` has two ways for the CPU |
 | `backend` | The traits `Backend`, `QueueObject`, `Allocation`, `Program`, ... and their implementations. `stream.rs` is what CUDA and HIP share |
 | `device`, `buffer`, `texture`, `commands`, `program`, `render`, `surface` | The API |
 | `raster`, `texels` | Rendering and textures for devices that have neither |
@@ -91,6 +91,14 @@ start the next. Kernels that read much became up to twice as fast without. Store
 atomic operations need the branch. Clamping their index was considered: it is cheaper on
 some GPUs, but hides the mistake by changing another element.
 
+A variable or private array can only be used in the block it was declared in, or in blocks inside of
+that (`Builder::expect_open`). Carried out of an `if` through a `Cell`, it held zero where the block did not
+run, which as the handle of a texture led to a crash from safe code. Values were checked for this from the
+beginning, variables were not.
+
+The validator, and nobody else, refuses writes to parameters that a kernel takes as `&[T]`. Before, stores and
+atomic operations looked by themselves, and tiles did not: `Commands` left out the barrier after them.
+
 ### What is `unsafe`
 
 Safe code cannot make a device or the host touch memory it should not. Where Mibri cannot know,
@@ -123,6 +131,14 @@ for it only if it uses the same memory: once a lock kept all queues from submitt
 2 GiB stopped the picture for a tenth of a second. The host never waits for those who submit, which
 can take long where a queue is full or an indirect dispatch has to be read.
 
+### Types have the alignment of devices, not of the host
+
+`KernelType::ALIGN` is the size of the largest scalar in a type. Rust's `align_of` is less on 32-bit x86, where
+`u64` and `f64` lie at multiples of four bytes: arguments and structures made with it gave addresses that
+SPIR-V and PTX say cannot be. A structure whose fields the host puts where no device could read them does not
+compile. Moving the fields for the device alone was considered, but then buffers could not be written to by
+copying structures.
+
 ### Failures stay where they belong
 
 Whoever read any buffer first used to get the error of failed work, and the one that needed the
@@ -154,7 +170,7 @@ driver refuses is compiled again. It is
 kept in the file and compared, so that a collision of names cannot give another
 kernel's code. Files are written beside their place and renamed. A checksum finds damage, not
 malice: who can write to the directory can choose what the device runs, as `docs/devices.md`
-says. Vulkan's pipeline cache is not kept there: the drivers in use have caches of their
+says. Vulkan's pipeline cache is not used at all: the drivers in use have caches of their
 own.
 
 ### Lists are not left half recorded
@@ -210,6 +226,14 @@ lie together are still one plain copy. Vulkan has queues that only copy whole le
 Large buffers get their own allocation from Vulkan drivers, because a freed one would
 otherwise leave a hole in a block that nobody else can use. Blocks start small and double, because
 a program with a few small buffers took 320 MiB when the first block had the full size.
+
+### Platforms
+
+A backend is part of a build where its driver can exist (`Backends::ALL`, `Cargo.toml`), and the CPU is part of
+every one. What the standard library may lack is not needed: threads (`Team`, `CPUQueue::worker`), a clock
+(`wasm32-unknown-unknown` panics when asked for the time, so only threads ask), atomic operations of 64 bits
+(`atomic.rs`), files and the environment. `cfg_select!` keeps choices in one place where there are more than
+two; a condition that appears in both `Cargo.toml` and the source has a comment that says so.
 
 ## Conventions
 

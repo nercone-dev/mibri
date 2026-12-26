@@ -24,7 +24,10 @@ let device = Device::open(largest, options)?;
 # }
 ```
 
-The same graphics card can appear more than once, through different backends.
+The same graphics card can appear more than once, through different backends. The CPU is always there: where
+it cannot run machine code that a program makes, it interprets kernels
+([platforms.md](platforms.md#the-two-ways-of-the-cpu-backend)). `DeviceOptions::interpret` asks for that
+everywhere, for example in a program that must not make code.
 
 A `Device` is a handle: clones share the device, threads can use it at the same
 time, and it closes when the last handle, buffer and texture is gone, after its work is

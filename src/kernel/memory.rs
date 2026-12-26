@@ -1,6 +1,6 @@
-use super::{Argument, Element, Expr, Flow, IntoValue, KernelType, Leaf, Merge, Number, Staged, Vector};
+use super::{Argument, Element, Expr, Flow, IntoValue, KernelType, Leaf, Number, Staged, Vector};
 use crate::ir::{
-    Access, Address, AtomicOp, AtomicPlace, BinaryOp, Builder, Constant, LocalID, Op, Root, Scalar, SharedID,
+    Access, Address, AtomicOp, BinaryOp, Builder, Constant, LocalID, MemoryPlace, Op, Root, Scalar, SharedID,
     Statement, ValueID,
 };
 use crate::program::Invocation;
@@ -14,8 +14,9 @@ pub(crate) enum PlaceRoot {
     Buffer(Address),
     /// Leaf `n` is in the `n`th array from this one.
     Shared { first: SharedID, index: ValueID },
-    /// Leaf `n` is in the `n`th variable from this one.
-    Local { first: LocalID, index: Option<ValueID> },
+    /// Leaf `n` is in the `n`th variable from this one, which were declared in
+    /// `block`.
+    Local { first: LocalID, index: Option<ValueID>, block: u32 },
 }
 
 /// Something that can be assigned to: a variable or an element, or a part of
@@ -39,15 +40,23 @@ impl PlaceBase {
         Self { root, leaf: self.leaf + leaf as u32, ..self }
     }
 
+    /// Reports the use of a variable where its block is over.
+    fn expect_open(self, b: &mut Builder) {
+        if let PlaceRoot::Local { block, .. } = self.root {
+            b.expect_open(block);
+        }
+    }
+
     fn load(self, index: usize, leaf: Leaf) -> ValueID {
         let part = self.part(index, leaf.offset);
         let op = match part.root {
             PlaceRoot::Buffer(address) => Op::Load(address),
             PlaceRoot::Shared { first, index } => Op::LoadShared { id: SharedID(first.0 + part.leaf), index },
-            PlaceRoot::Local { first, index } => Op::LoadLocal { id: LocalID(first.0 + part.leaf), index },
+            PlaceRoot::Local { first, index, .. } => Op::LoadLocal { id: LocalID(first.0 + part.leaf), index },
         };
         Builder::with(|b| {
             b.expect_own(self.kernel);
+            self.expect_open(b);
             b.emit(leaf.scalar, op)
         })
     }
@@ -59,18 +68,13 @@ impl PlaceBase {
             PlaceRoot::Shared { first, index } => {
                 Statement::StoreShared { id: SharedID(first.0 + part.leaf), index, value }
             }
-            PlaceRoot::Local { first, index } => {
+            PlaceRoot::Local { first, index, .. } => {
                 Statement::StoreLocal { id: LocalID(first.0 + part.leaf), index, value }
             }
         };
         Builder::with(|b| {
             b.expect_own(self.kernel);
-            if let Statement::Store { address: Address { root: Root::Parameter(parameter), .. }, .. } = statement
-                && let Some(crate::ir::Parameter::Buffer { access: Access::Read, .. }) =
-                    b.kernel().parameters.get(parameter as usize)
-            {
-                b.error("a kernel writes to a buffer it takes as `&[T]`; take it as `&mut [T]`");
-            }
+            self.expect_open(b);
             b.push(statement);
         });
     }
@@ -256,24 +260,14 @@ impl<T: AtomicNumber> Place<T> {
         Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::Atomic { op, place, value })))
     }
 
-    fn atomic_place(self) -> AtomicPlace {
+    fn atomic_place(self) -> MemoryPlace {
         Builder::with(|b| b.expect_own(self.base.kernel));
         match self.base.root {
-            PlaceRoot::Buffer(address) => {
-                Builder::with(|b| {
-                    if let Root::Parameter(index) = address.root
-                        && let Some(crate::ir::Parameter::Buffer { access: Access::Read, .. }) =
-                            b.kernel().parameters.get(index as usize)
-                    {
-                        b.error("atomic operations need a buffer taken as `&mut [T]`");
-                    }
-                });
-                AtomicPlace::Buffer(address)
-            }
-            PlaceRoot::Shared { first, index } => AtomicPlace::Shared { id: SharedID(first.0 + self.base.leaf), index },
+            PlaceRoot::Buffer(address) => MemoryPlace::Buffer(address),
+            PlaceRoot::Shared { first, index } => MemoryPlace::Shared { id: SharedID(first.0 + self.base.leaf), index },
             PlaceRoot::Local { .. } => Builder::with(|b| {
                 b.error("atomic operations work on buffers and shared arrays, not on local variables");
-                AtomicPlace::Shared { id: SharedID(0), index: b.u32(0) }
+                MemoryPlace::Shared { id: SharedID(0), index: b.u32(0) }
             }),
         }
     }
@@ -406,7 +400,7 @@ pub struct View<T> {
 enum ViewRoot {
     Buffer(Root),
     Shared(SharedID),
-    Local(LocalID),
+    Local(LocalID, u32),
 }
 
 impl<T> Clone for View<T> {
@@ -428,7 +422,7 @@ impl<T: KernelType> View<T> {
         T: Element,
     {
         Builder::with(|b| {
-            let (root, offset) = b.buffer_parameter(size_of::<T>() as u32, align_of::<T>() as u32, access);
+            let (root, offset) = b.buffer_parameter(size_of::<T>() as u32, T::ALIGN, access);
             let length = b.argument(Scalar::U32, offset + 8);
             Self::new(b, ViewRoot::Buffer(root), length)
         })
@@ -469,7 +463,7 @@ impl<T: KernelType> View<T> {
         Builder::with(|b| {
             let ids: Vec<_> = leaves.iter().map(|leaf| b.local(leaf.scalar, Some(length))).collect();
             let length = b.u32(length);
-            Self::new(b, ViewRoot::Local(ids[0]), length)
+            Self::new(b, ViewRoot::Local(ids[0], b.innermost()), length)
         })
     }
 
@@ -496,12 +490,14 @@ impl<T: KernelType> View<T> {
                     root,
                     base: self.start,
                     index,
-                    stride: T::leaf_list().iter().map(|leaf| leaf.scalar.size()).sum(),
+                    stride: size_of::<T>() as u32,
                     offset: 0,
                     bound: checked.then_some(self.length),
                 }),
                 ViewRoot::Shared(first) => PlaceRoot::Shared { first, index: self.clamped(b, index, checked) },
-                ViewRoot::Local(first) => PlaceRoot::Local { first, index: Some(self.clamped(b, index, checked)) },
+                ViewRoot::Local(first, block) => {
+                    PlaceRoot::Local { first, index: Some(self.clamped(b, index, checked)), block }
+                }
             }
         });
         // SAFETY: the elements have the type `T`, and the index is checked.
@@ -580,6 +576,8 @@ impl<T> Pointer<T> {
 
 // SAFETY: a transparent `u64`.
 unsafe impl<T: Element> KernelType for Pointer<T> {
+    const ALIGN: u32 = Scalar::U64.size();
+
     type Value = PointerValue<T>;
     type Place = Place<Self>;
 
@@ -637,22 +635,6 @@ impl<T: Element> Staged for PointerValue<T> {
 
     fn stage(self) -> Self {
         self
-    }
-}
-
-impl<T> Merge for PointerValue<T> {
-    type Slot = Place<u64>;
-
-    fn reserve() -> Place<u64> {
-        Expr::<u64>::reserve()
-    }
-
-    fn store(self, slot: &Place<u64>) {
-        self.address.store(slot);
-    }
-
-    unsafe fn load(slot: &Place<u64>) -> Self {
-        Self { address: slot.get(), of: PhantomData }
     }
 }
 

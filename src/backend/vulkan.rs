@@ -1,4 +1,4 @@
-//! Vulkan 1.3, on GPUs of every vendor.
+//! Vulkan 1.3, or 1.2 with some extensions, on GPUs of every vendor.
 
 mod context;
 mod queue;
@@ -473,14 +473,14 @@ impl VulkanBackend {
         devices.filter_map(|(i, device)| Some(Abilities::of(&instance, device, i, true)?.info)).collect()
     }
 
-    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Self> {
+    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
         let instance = Instance::new(options.validation)?;
         let missing = || Error::Unavailable(format!("there is no Vulkan device {index}"));
         let device = instance.devices().get(index).copied().ok_or_else(missing)?;
         let abilities = Abilities::of(&instance, device, index, checked).ok_or_else(missing)?;
         let context = Context::new(instance, device, abilities, options.memory_block)?;
         let beginner = Arc::new(VulkanQueue::new(context.clone(), QueueKind::General, None)?);
-        Ok(Self { context, beginner })
+        Ok(Arc::new(Self { context, beginner }))
     }
 
     fn refused(name: &str, error: vk::Result) -> Error {
@@ -595,7 +595,7 @@ impl Backend for VulkanBackend {
         }
         let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(context.layout);
         // SAFETY: the structures live until after the call.
-        let pipelines = unsafe { context.device.create_compute_pipelines(context.cache, &[info], None) };
+        let pipelines = unsafe { context.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) };
         match pipelines {
             Ok(pipelines) => Ok(Arc::new(VulkanProgram { context: context.clone(), pipeline: pipelines[0] })),
             Err((_, error)) => Err(Self::refused(&kernel.name, error)),
@@ -803,7 +803,7 @@ impl Backend for VulkanBackend {
             }
         }
         // SAFETY: the structures live until after the call.
-        match unsafe { context.device.create_graphics_pipelines(context.cache, &[info], None) } {
+        match unsafe { context.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) } {
             Ok(pipelines) => Ok(Arc::new(VulkanProgram { context: context.clone(), pipeline: pipelines[0] })),
             Err((_, error)) => Err(Self::refused(&name, error)),
         }

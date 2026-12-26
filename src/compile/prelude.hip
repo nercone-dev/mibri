@@ -1,7 +1,8 @@
 typedef unsigned char uchar;
 typedef unsigned short ushort;
 typedef unsigned int uint;
-typedef unsigned long ulong;
+typedef long long mibri_long;
+typedef unsigned long long mibri_ulong;
 typedef _Float16 mibri_half;
 
 #ifndef MIBRI_LANES
@@ -28,8 +29,8 @@ MIBRI_LIMITS(short, -32768, 32767)
 MIBRI_LIMITS(ushort, 0, 65535)
 MIBRI_LIMITS(int, -2147483647 - 1, 2147483647)
 MIBRI_LIMITS(uint, 0, 4294967295u)
-MIBRI_LIMITS(long, -9223372036854775807l - 1l, 9223372036854775807l)
-MIBRI_LIMITS(ulong, 0, 18446744073709551615ul)
+MIBRI_LIMITS(mibri_long, -9223372036854775807ll - 1ll, 9223372036854775807ll)
+MIBRI_LIMITS(mibri_ulong, 0, 18446744073709551615ull)
 
 // Converts as Rust's `as`: beyond the limits it gives the limit, for NaN zero.
 template <typename T, typename F>

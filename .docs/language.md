@@ -85,7 +85,7 @@ no lane needed it, instead of in many rounds.
 ### Validator
 
 It checks types and whether operations mean something for them (`UnaryOp::accepts`), visibility,
-placement, stages and that arrays, arguments and tiles exist. It
+placement, stages, that arrays, arguments and tiles exist, and that nothing is written to buffers that are read. It
 cannot check addresses: a pointer without a bound may lead anywhere. This is why reaching
 the builder from outside of the crate (`Builder::access`) is `unsafe`.
 

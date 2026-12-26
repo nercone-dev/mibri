@@ -337,9 +337,9 @@ pub struct Address {
     pub bound: Option<ValueID>,
 }
 
-/// Memory an atomic operation works on.
+/// Memory that invocations share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AtomicPlace {
+pub enum MemoryPlace {
     Buffer(Address),
     Shared { id: SharedID, index: ValueID },
 }
@@ -388,12 +388,12 @@ pub enum Op {
     /// Gives the value before the operation. `Store` gives nothing useful.
     Atomic {
         op: AtomicOp,
-        place: AtomicPlace,
+        place: MemoryPlace,
         value: ValueID,
     },
     /// Gives the value before; it was exchanged if it equals `expected`.
     CompareExchange {
-        place: AtomicPlace,
+        place: MemoryPlace,
         expected: ValueID,
         value: ValueID,
     },
@@ -477,7 +477,7 @@ impl Address {
     }
 }
 
-impl AtomicPlace {
+impl MemoryPlace {
     pub fn operands(&mut self, f: &mut dyn FnMut(&mut ValueID)) {
         match self {
             Self::Buffer(address) => address.operands(f),
@@ -572,13 +572,6 @@ pub enum TileUse {
     Accumulator,
 }
 
-/// Memory a tile is loaded from or stored to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TilePlace {
-    Buffer(Address),
-    Shared { id: SharedID, index: ValueID },
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Let(ValueID, Op),
@@ -635,13 +628,13 @@ pub enum Statement {
     /// starting at the place.
     TileLoad {
         tile: TileID,
-        place: TilePlace,
+        place: MemoryPlace,
         stride: ValueID,
         transposed: bool,
     },
     TileStore {
         tile: TileID,
-        place: TilePlace,
+        place: MemoryPlace,
         stride: ValueID,
         transposed: bool,
     },
@@ -657,12 +650,6 @@ impl Statement {
     /// Calls `f` on every operand of this statement itself, not of the blocks
     /// inside it.
     pub fn operands(&mut self, f: &mut dyn FnMut(&mut ValueID)) {
-        fn tile(place: &mut TilePlace, f: &mut dyn FnMut(&mut ValueID)) {
-            match place {
-                TilePlace::Buffer(address) => address.operands(f),
-                TilePlace::Shared { index, .. } => f(index),
-            }
-        }
         match self {
             Self::Let(_, op) => op.operands(f),
             Self::Texture(_, op) => op.operands(f),
@@ -693,7 +680,7 @@ impl Statement {
                 f(end);
             }
             Self::TileLoad { place, stride, .. } | Self::TileStore { place, stride, .. } => {
-                tile(place, f);
+                place.operands(f);
                 f(stride);
             }
             Self::Break

@@ -1,4 +1,5 @@
 use crate::backend::{Allocation, Resource, SamplerObject, TextureObject};
+use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::ir::{HandleKind, TextureShape};
@@ -472,8 +473,12 @@ impl Texture {
     /// The texels of a part of a level, packed in the same way.
     pub fn read_region(&self, region: TextureRegion) -> Result<Vec<u8>> {
         self.descriptor().check_region(&region)?;
-        let size = self.descriptor().region_size(&region) as usize;
-        let buffer = self.device.buffer_in::<u8>(size, crate::MemoryLocation::HostRead)?;
+        let bytes = self.descriptor().region_size(&region);
+        let size = usize::try_from(bytes).map_err(|_| Error::OutOfMemory { bytes })?;
+        let memory = self.device.results(bytes)?;
+        // What work that failed long ago should have left there is no matter.
+        self.device.activity().written(&memory, 0, bytes);
+        let buffer = Buffer::<u8>::from_memory(&self.device, memory, size);
         let mut commands = self.device.commands();
         commands.copy_region_to_buffer(self, region, &buffer)?;
         commands.submit()?;

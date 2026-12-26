@@ -29,11 +29,15 @@ impl Flow {
         unsafe { T::place(Self::reserve::<T>()) }
     }
 
-    fn reserve<T: KernelType>() -> PlaceBase {
+    pub(super) fn reserve<T: KernelType>() -> PlaceBase {
         let leaves = T::leaf_list();
         Builder::with(|b| {
             let ids: Vec<_> = leaves.iter().map(|leaf| b.local(leaf.scalar, None)).collect();
-            PlaceBase { root: PlaceRoot::Local { first: ids[0], index: None }, leaf: 0, kernel: b.serial() }
+            PlaceBase {
+                root: PlaceRoot::Local { first: ids[0], index: None, block: b.innermost() },
+                leaf: 0,
+                kernel: b.serial(),
+            }
         })
     }
 

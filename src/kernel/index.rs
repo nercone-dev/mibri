@@ -105,9 +105,8 @@ impl Subgroup {
     }
 
     fn reduce<T: Number>(op: SubgroupOp, value: Expr<T>) -> Expr<T> {
-        let (own, size) = Builder::with(|b| (b.target().own_reductions, b.target().subgroup_size));
-        // Not every target reduces other sizes.
-        if !own && T::SCALAR.size() == 4 {
+        let (has_it, size) = Builder::with(|b| (b.target().reductions.contains(&T::SCALAR), b.target().subgroup_size));
+        if has_it {
             return Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::Subgroup(op, value.id()))));
         }
         let combine = match op {

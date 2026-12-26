@@ -1,6 +1,6 @@
 use super::{
-    Argument, Expr, Float2, Float3, Float4, IntoValue, KernelType, Leaf, Merge, Place, PlaceBase, Shader, Staged,
-    UInt2, UInt3, Variable, Vector,
+    Argument, Expr, Float2, Float3, Float4, IntoValue, KernelType, Leaf, Place, PlaceBase, Shader, Staged, UInt2,
+    UInt3, Vector,
 };
 use crate::ir::{
     Builder, HandleKind, LevelOfDetail, Scalar, Statement, TextureModel, TextureOp, TextureShape, ValueID,
@@ -66,6 +66,8 @@ impl<T> Handle<T> {
 
 // SAFETY: a transparent `u64`.
 unsafe impl<T: Resource> KernelType for Handle<T> {
+    const ALIGN: u32 = Scalar::U64.size();
+
     type Value = HandleValue<T>;
     type Place = Place<Self>;
 
@@ -140,22 +142,6 @@ impl<T: Resource> Staged for HandleValue<T> {
     }
 }
 
-impl<T: 'static> Merge for HandleValue<T> {
-    type Slot = Place<u64>;
-
-    fn reserve() -> Place<u64> {
-        Expr::<u64>::reserve()
-    }
-
-    fn store(self, slot: &Place<u64>) {
-        self.bits.store(slot);
-    }
-
-    unsafe fn load(slot: &Place<u64>) -> Self {
-        Self { bits: slot.get(), of: PhantomData }
-    }
-}
-
 macro_rules! resource {
     ($(#[$doc:meta])* $name:ident, $value:ident, $host:ty, $kind:expr, |$bound:ident, $invocation:ident| $bind:expr) => {
         $(#[$doc])*
@@ -196,6 +182,7 @@ macro_rules! resource {
         // their handles as `u64`.
         unsafe impl KernelType for $name {
             const PLAIN: bool = false;
+            const ALIGN: u32 = Scalar::U64.size();
 
             type Value = $value;
             type Place = Place<Self>;
@@ -232,24 +219,6 @@ macro_rules! resource {
 
             fn stage(self) -> Self {
                 self
-            }
-        }
-
-        impl Merge for $value {
-            type Slot = Place<u64>;
-
-            const PLAIN: bool = false;
-
-            fn reserve() -> Place<u64> {
-                Expr::<u64>::reserve()
-            }
-
-            fn store(self, slot: &Place<u64>) {
-                self.handle().store(slot);
-            }
-
-            unsafe fn load(slot: &Place<u64>) -> Self {
-                Self::new(slot.get())
             }
         }
 

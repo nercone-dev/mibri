@@ -1,5 +1,5 @@
 use super::{IntoIndex, IntoValue, Number, PlaceRoot, Variable, View};
-use crate::ir::{Builder, SharedID, Statement, Tile as TileVariable, TileID, TilePlace, TileShape, TileUse};
+use crate::ir::{Builder, MemoryPlace, SharedID, Statement, Tile as TileVariable, TileID, TileShape, TileUse};
 use std::marker::PhantomData;
 
 /// A small matrix spread over the lanes of a subgroup, for the matrix units of
@@ -63,14 +63,14 @@ impl<T: Number> Tile<T> {
         Builder::with(|b| b.push(Statement::TileZero(self.id)));
     }
 
-    fn place(memory: View<T>, start: impl IntoIndex) -> TilePlace {
+    fn place(memory: View<T>, start: impl IntoIndex) -> MemoryPlace {
         let base = memory.at(start).base();
         match base.root {
-            PlaceRoot::Buffer(address) => TilePlace::Buffer(crate::ir::Address { bound: None, ..address }),
-            PlaceRoot::Shared { first, index } => TilePlace::Shared { id: SharedID(first.0 + base.leaf), index },
+            PlaceRoot::Buffer(address) => MemoryPlace::Buffer(crate::ir::Address { bound: None, ..address }),
+            PlaceRoot::Shared { first, index } => MemoryPlace::Shared { id: SharedID(first.0 + base.leaf), index },
             PlaceRoot::Local { .. } => Builder::with(|b| {
                 b.error("a tile is loaded from a buffer or a shared array");
-                TilePlace::Shared { id: SharedID(0), index: b.u32(0) }
+                MemoryPlace::Shared { id: SharedID(0), index: b.u32(0) }
             }),
         }
     }

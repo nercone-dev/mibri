@@ -133,7 +133,7 @@ impl Invocation {
     }
 
     fn elements<T: Element>(&mut self, address: u64, length: u32, access: Access) {
-        let (element, align) = (size_of::<T>() as u32, align_of::<T>() as u32);
+        let (element, align) = (size_of::<T>() as u32, T::ALIGN);
         let mut bytes = [0; 12];
         bytes[..8].copy_from_slice(&address.to_ne_bytes());
         bytes[8..].copy_from_slice(&length.to_ne_bytes());
@@ -151,7 +151,7 @@ impl Invocation {
     }
 
     pub fn data<T: KernelType + bytemuck::Pod>(&mut self, value: &T) {
-        let (size, align) = (size_of::<T>() as u32, align_of::<T>() as u32);
+        let (size, align) = (size_of::<T>() as u32, T::ALIGN);
         self.argument(Parameter::Data { offset: 0, size, align }, bytemuck::bytes_of(value));
     }
 

@@ -116,6 +116,13 @@ impl Texels {
         std::array::from_fn(|i| descriptor.at(2 + i).get())
     }
 
+    /// How far to the left a channel is in the number that it and others make in
+    /// memory: `of` channels of `bits`, of which this is number `channel`.
+    const fn place(channel: u32, of: u32, bits: u32) -> u32 {
+        // (Only processors come with their first byte at the high end.)
+        if cfg!(target_endian = "little") { channel * bits } else { (of - 1 - channel) * bits }
+    }
+
     #[function]
     fn unorm(word: u32, shift: u32) -> f32 {
         ((word >> shift) & 255) as f32 * (1.0 / 255.0)
@@ -141,15 +148,23 @@ impl Texels {
         if size <= 4 {
             // Texels smaller than a word are read as the word around them.
             let words = unsafe { PointerValue::<u32>::from_address(start & !3u64.constant()).view(1) };
-            let word = words[0] >> ((start as u32 & 3) * 8);
+            let before = start as u32 & 3;
+            let bytes = if host!(cfg!(target_endian = "little")) { before } else { 4 - size - before };
+            let word = words[0] >> (bytes * 8);
             if format == TextureFormat::R8Unorm as u32 {
                 texel.x = Texels::unorm(word, 0);
             } else if format == TextureFormat::RG8Unorm as u32 {
-                texel.xy = float2(Texels::unorm(word, 0), Texels::unorm(word, 8));
+                texel.xy = float2(
+                    Texels::unorm(word, host!(Texels::place(0, 2, 8))),
+                    Texels::unorm(word, host!(Texels::place(1, 2, 8))),
+                );
             } else if format == TextureFormat::R16Float as u32 {
                 texel.x = Texels::half(word, 0);
             } else if format == TextureFormat::RG16Float as u32 {
-                texel.xy = float2(Texels::half(word, 0), Texels::half(word, 16));
+                texel.xy = float2(
+                    Texels::half(word, host!(Texels::place(0, 2, 16))),
+                    Texels::half(word, host!(Texels::place(1, 2, 16))),
+                );
             } else if format == TextureFormat::R32Float as u32 || format == TextureFormat::Depth32Float as u32 {
                 texel.x = word.bitcast::<f32>();
             } else {
@@ -159,27 +174,31 @@ impl Texels {
                 let mut color = float3(0.0, 0.0, 0.0);
                 if srgb {
                     color = float3(
-                        Texels::srgb(descriptor, word, 0),
-                        Texels::srgb(descriptor, word, 8),
-                        Texels::srgb(descriptor, word, 16),
+                        Texels::srgb(descriptor, word, host!(Texels::place(0, 4, 8))),
+                        Texels::srgb(descriptor, word, host!(Texels::place(1, 4, 8))),
+                        Texels::srgb(descriptor, word, host!(Texels::place(2, 4, 8))),
                     );
                 } else {
-                    color = float3(Texels::unorm(word, 0), Texels::unorm(word, 8), Texels::unorm(word, 16));
+                    color = float3(
+                        Texels::unorm(word, host!(Texels::place(0, 4, 8))),
+                        Texels::unorm(word, host!(Texels::place(1, 4, 8))),
+                        Texels::unorm(word, host!(Texels::place(2, 4, 8))),
+                    );
                 }
                 let blue_first =
                     format == TextureFormat::BGRA8Unorm as u32 || format == TextureFormat::BGRA8UnormSRGB as u32;
                 texel.xyz = blue_first.select::<Float3>(color.zyx, color);
-                texel.w = Texels::unorm(word, 24);
+                texel.w = Texels::unorm(word, host!(Texels::place(3, 4, 8)));
             }
         } else {
             let words = unsafe { PointerValue::<u32>::from_address(start).view(size / 4) };
             let (first, second) = (words[0], words[1]);
             if format == TextureFormat::RGBA16Float as u32 {
                 texel = float4(
-                    Texels::half(first, 0),
-                    Texels::half(first, 16),
-                    Texels::half(second, 0),
-                    Texels::half(second, 16),
+                    Texels::half(first, host!(Texels::place(0, 2, 16))),
+                    Texels::half(first, host!(Texels::place(1, 2, 16))),
+                    Texels::half(second, host!(Texels::place(0, 2, 16))),
+                    Texels::half(second, host!(Texels::place(1, 2, 16))),
                 );
             } else {
                 texel.xy = float2(first.bitcast::<f32>(), second.bitcast::<f32>());
@@ -281,14 +300,19 @@ impl Texels {
         let [x, y, z, w] = color.0;
         let bytes = |values: [Expr<f32>; 4]| {
             let [x, y, z, w] = values.map(Self::unorm_code);
-            vec![x | y << 8 | z << 16 | w << 24]
+            let [a, b, c, d] = [0, 1, 2, 3].map(|channel| Self::place(channel, 4, 8));
+            vec![x << a | y << b | z << c | w << d]
         };
-        let halves = |x: Expr<f32>, y: Expr<f32>| Self::half_code(x) | Self::half_code(y) << 16;
+        let halves = |x: Expr<f32>, y: Expr<f32>| {
+            Self::half_code(x) << Self::place(0, 2, 16) | Self::half_code(y) << Self::place(1, 2, 16)
+        };
         let bits = |value: Expr<f32>| value.bitcast::<u32>();
         let srgb = Self::srgb_from_linear;
         match format {
             TextureFormat::R8Unorm => vec![Self::unorm_code(x)],
-            TextureFormat::RG8Unorm => vec![Self::unorm_code(x) | Self::unorm_code(y) << 8],
+            TextureFormat::RG8Unorm => {
+                vec![Self::unorm_code(x) << Self::place(0, 2, 8) | Self::unorm_code(y) << Self::place(1, 2, 8)]
+            }
             TextureFormat::RGBA8Unorm => bytes([x, y, z, w]),
             TextureFormat::RGBA8UnormSRGB => bytes([srgb(x), srgb(y), srgb(z), w]),
             TextureFormat::BGRA8Unorm => bytes([z, y, x, w]),
@@ -304,20 +328,23 @@ impl Texels {
 
     /// The colour in the words of a texel, see [`pack`](Self::pack).
     fn unpack(format: TextureFormat, words: &[Expr<u32>]) -> Value<Float4> {
-        let byte = |shift: u32| Self::unorm(words[0], shift);
-        let half = |i: usize, shift: u32| Self::half(words[i], shift);
+        let byte = |channel: u32| Self::unorm(words[0], Self::place(channel, 4, 8));
+        let half = |i: usize, channel: u32| Self::half(words[i], Self::place(channel, 2, 16));
         let float = |i: usize| words[i].bitcast::<f32>();
-        let srgb = |shift: u32| Self::linear(byte(shift));
+        let srgb = |channel: u32| Self::linear(byte(channel));
         match format {
-            TextureFormat::R8Unorm => float4(byte(0), 0.0, 0.0, 1.0),
-            TextureFormat::RG8Unorm => float4(byte(0), byte(8), 0.0, 1.0),
-            TextureFormat::RGBA8Unorm => float4(byte(0), byte(8), byte(16), byte(24)),
-            TextureFormat::RGBA8UnormSRGB => float4(srgb(0), srgb(8), srgb(16), byte(24)),
-            TextureFormat::BGRA8Unorm => float4(byte(16), byte(8), byte(0), byte(24)),
-            TextureFormat::BGRA8UnormSRGB => float4(srgb(16), srgb(8), srgb(0), byte(24)),
-            TextureFormat::R16Float => float4(half(0, 0), 0.0, 0.0, 1.0),
-            TextureFormat::RG16Float => float4(half(0, 0), half(0, 16), 0.0, 1.0),
-            TextureFormat::RGBA16Float => float4(half(0, 0), half(0, 16), half(1, 0), half(1, 16)),
+            TextureFormat::R8Unorm => float4(Self::unorm(words[0], 0), 0.0, 0.0, 1.0),
+            TextureFormat::RG8Unorm => {
+                let [x, y] = [0, 1].map(|channel| Self::unorm(words[0], Self::place(channel, 2, 8)));
+                float4(x, y, 0.0, 1.0)
+            }
+            TextureFormat::RGBA8Unorm => float4(byte(0), byte(1), byte(2), byte(3)),
+            TextureFormat::RGBA8UnormSRGB => float4(srgb(0), srgb(1), srgb(2), byte(3)),
+            TextureFormat::BGRA8Unorm => float4(byte(2), byte(1), byte(0), byte(3)),
+            TextureFormat::BGRA8UnormSRGB => float4(srgb(2), srgb(1), srgb(0), byte(3)),
+            TextureFormat::R16Float => float4(Self::half(words[0], 0), 0.0, 0.0, 1.0),
+            TextureFormat::RG16Float => float4(half(0, 0), half(0, 1), 0.0, 1.0),
+            TextureFormat::RGBA16Float => float4(half(0, 0), half(0, 1), half(1, 0), half(1, 1)),
             TextureFormat::R32Float | TextureFormat::Depth32Float => float4(float(0), 0.0, 0.0, 1.0),
             TextureFormat::RG32Float => float4(float(0), float(1), 0.0, 1.0),
             TextureFormat::RGBA32Float => float4(float(0), float(1), float(2), float(3)),

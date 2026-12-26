@@ -8,9 +8,9 @@ use objc2::{ClassType, msg_send};
 use objc2_core_foundation::CGSize;
 use objc2_foundation::NSThread;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLDrawable, MTLPixelFormat};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_abi = "macabi"))]
 use objc2_quartz_core::CAAutoresizingMask;
-use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use raw_window_handle::RawWindowHandle;
 use std::sync::Arc;
 
@@ -51,7 +51,7 @@ impl MetalSurface {
             let parent = parent.ok_or_else(|| Context::failed("the view has no layer"))?;
             layer.setFrame(parent.bounds());
             layer.setContentsScale(parent.contentsScale());
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_abi = "macabi"))]
             layer.setAutoresizingMask(CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable);
             parent.addSublayer(layer.as_super());
         }
@@ -72,10 +72,20 @@ impl SurfaceObject for MetalSurface {
 
     fn configure(&mut self, width: u32, height: u32, vsync: bool) -> Result<()> {
         self.drawable = None;
+        // Not every system lets a layer follow its view by itself, as after the
+        // device was turned. At once, not as an animation.
+        if let Some(parent) = self.layer.superlayer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.layer.setFrame(parent.bounds());
+            self.layer.setContentsScale(parent.contentsScale());
+            CATransaction::commit();
+        }
         self.layer.setDrawableSize(CGSize { width: width as f64, height: height as f64 });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_abi = "macabi"))]
         self.layer.setDisplaySyncEnabled(vsync);
-        #[cfg(not(target_os = "macos"))]
+        // (Elsewhere frames always wait for the display.)
+        #[cfg(not(any(target_os = "macos", target_abi = "macabi")))]
         let _ = vsync;
         Ok(())
     }

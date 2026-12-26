@@ -1,18 +1,18 @@
 //! What a backend implements. Everything above it, from the kernel language to
 //! hazard tracking, is shared.
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"))]
 mod stream;
 
 #[cfg(feature = "cpu")]
 pub mod cpu;
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", any(target_os = "linux", windows), target_pointer_width = "64"))]
 pub mod cuda;
-#[cfg(feature = "hip")]
+#[cfg(all(feature = "hip", any(target_os = "linux", windows), target_pointer_width = "64"))]
 pub mod hip;
-#[cfg(all(feature = "metal", target_vendor = "apple"))]
+#[cfg(all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")))]
 pub mod metal;
-#[cfg(all(feature = "vulkan", not(target_vendor = "apple")))]
+#[cfg(all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple")))))]
 pub mod vulkan;
 
 use crate::buffer::MemoryLocation;
@@ -102,7 +102,7 @@ pub enum Command {
         arguments: Vec<u8>,
         workgroup: [u32; 3],
         groups: GroupCount,
-        resources: Vec<(Resource, Access)>,
+        resources: Arc<[(Resource, Access)]>,
         /// Whether what it writes is just what it reads. Of no use to a backend.
         copies: bool,
     },
@@ -232,14 +232,20 @@ pub trait Backend: Send + Sync {
 }
 
 /// The free places of a table that kernels find textures in.
-#[cfg(any(all(feature = "vulkan", not(target_vendor = "apple")), all(feature = "metal", target_vendor = "apple")))]
+#[cfg(any(
+    all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")),
+    all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
+))]
 pub(crate) struct Slots {
     free: Vec<u32>,
     next: u32,
     limit: u32,
 }
 
-#[cfg(any(all(feature = "vulkan", not(target_vendor = "apple")), all(feature = "metal", target_vendor = "apple")))]
+#[cfg(any(
+    all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")),
+    all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
+))]
 impl Slots {
     pub fn new(limit: u32) -> Self {
         Self { free: Vec::new(), next: 0, limit }
@@ -258,46 +264,39 @@ impl Slots {
     }
 }
 
+/// A backend of this build.
+struct Entry {
+    kind: BackendKind,
+    list: fn() -> Vec<DeviceInfo>,
+    open: fn(usize, &DeviceOptions, bool) -> Result<Arc<dyn Backend>>,
+}
+
 /// The backends of this build.
 pub struct Backends;
 
 impl Backends {
+    const ALL: &[Entry] = &[
+        #[cfg(all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")))]
+        Entry { kind: BackendKind::Metal, list: metal::MetalBackend::list, open: metal::MetalBackend::open },
+        #[cfg(all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple")))))]
+        Entry { kind: BackendKind::Vulkan, list: vulkan::VulkanBackend::list, open: vulkan::VulkanBackend::open },
+        #[cfg(all(feature = "cuda", any(target_os = "linux", windows), target_pointer_width = "64"))]
+        Entry { kind: BackendKind::CUDA, list: cuda::CUDABackend::list, open: cuda::CUDABackend::open },
+        #[cfg(all(feature = "hip", any(target_os = "linux", windows), target_pointer_width = "64"))]
+        Entry { kind: BackendKind::HIP, list: hip::HIPBackend::list, open: hip::HIPBackend::open },
+        #[cfg(feature = "cpu")]
+        Entry { kind: BackendKind::CPU, list: cpu::CPUBackend::list, open: cpu::CPUBackend::open },
+    ];
+
     /// Every device that can be opened now.
     pub fn list() -> Vec<DeviceInfo> {
-        let devices: Vec<Vec<DeviceInfo>> = Vec::from([
-            #[cfg(all(feature = "metal", target_vendor = "apple"))]
-            metal::MetalBackend::list(),
-            #[cfg(all(feature = "vulkan", not(target_vendor = "apple")))]
-            vulkan::VulkanBackend::list(),
-            #[cfg(feature = "cuda")]
-            cuda::CUDABackend::list(),
-            #[cfg(feature = "hip")]
-            hip::HIPBackend::list(),
-            #[cfg(feature = "cpu")]
-            cpu::CPUBackend::list(),
-        ]);
-        devices.concat()
+        Self::ALL.iter().flat_map(|entry| (entry.list)()).collect()
     }
 
     /// `checked` says whether kernels keep indices inside of buffers.
     pub fn open(info: &DeviceInfo, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
-        let backend: BackendKind = info.backend;
-        match backend {
-            #[cfg(all(feature = "metal", target_vendor = "apple"))]
-            BackendKind::Metal => Ok(Arc::new(metal::MetalBackend::open(info.index, options, checked)?)),
-            #[cfg(all(feature = "vulkan", not(target_vendor = "apple")))]
-            BackendKind::Vulkan => Ok(Arc::new(vulkan::VulkanBackend::open(info.index, options, checked)?)),
-            #[cfg(feature = "cuda")]
-            BackendKind::CUDA => cuda::CUDABackend::open(info.index, options, checked),
-            #[cfg(feature = "hip")]
-            BackendKind::HIP => hip::HIPBackend::open(info.index, options, checked),
-            #[cfg(feature = "cpu")]
-            BackendKind::CPU => Ok(Arc::new(cpu::CPUBackend::open(options, checked)?)),
-            #[allow(unreachable_patterns)]
-            backend => {
-                let _ = (options, checked);
-                Err(Error::Unavailable(format!("this build has no {backend} backend")))
-            }
-        }
+        let entry = Self::ALL.iter().find(|entry| entry.kind == info.backend);
+        let entry = entry.ok_or_else(|| Error::Unavailable(format!("this build has no {} backend", info.backend)))?;
+        (entry.open)(info.index, options, checked)
     }
 }

@@ -11,7 +11,7 @@ use crate::commands::Fence;
 use crate::compile::c::{CWriter, Dialect};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
-use crate::ir::{Access, Kernel, Scalar, Target, TextureModel, TileShape};
+use crate::ir::{Access, Builtin, Kernel, Op, Scalar, Target, TextureModel, TileShape};
 use crate::memory::MemoryStatus;
 use crate::render::{
     BlendFactor, Cull, DepthCompare, DrawArguments, IndexedDrawArguments, Load, PipelineState, RenderPass, Topology,
@@ -348,8 +348,8 @@ impl MetalBackend {
         })
     }
 
-    pub fn open(index: usize, _options: &DeviceOptions, checked: bool) -> Result<Self> {
-        autoreleasepool(|_| {
+    pub fn open(index: usize, _options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
+        autoreleasepool(|_| -> Result<Arc<dyn Backend>> {
             let device = Self::devices().into_iter().nth(index).filter(|device| Self::is_supported(device));
             let device = device.ok_or_else(|| Error::Unavailable(format!("there is no Metal device {index}")))?;
             let target = Target {
@@ -360,8 +360,9 @@ impl MetalBackend {
                 own_math: false,
                 fma: true,
                 exact_fma: true,
-                own_reductions: false,
+                reductions: Target::WORDS,
                 float_atomics: true,
+                long_loops: false,
                 tiles: Self::tiles(&device),
                 tile_alignment: 1,
                 max_groups: [u32::MAX; 3],
@@ -375,7 +376,7 @@ impl MetalBackend {
                 fill: OnceLock::new(),
                 device,
             };
-            Ok(Self { context: Arc::new(context), info, target })
+            Ok(Arc::new(Self { context: Arc::new(context), info, target }))
         })
     }
 
@@ -531,7 +532,13 @@ impl Backend for MetalBackend {
                 let most = pipeline.maxTotalThreadsPerThreadgroup();
                 return refuse(format!("it needs too many registers for more than {most} invocations in a workgroup"));
             }
-            if kernel.collective && pipeline.threadExecutionWidth() != Self::LANES as usize {
+            // Indices made of these are taken to be small enough, or tell subgroups apart.
+            let counts_lanes = |op: &Op| {
+                use Builtin::{Lane, SubgroupCount, SubgroupID, SubgroupSize};
+                matches!(op, Op::Builtin(Lane | SubgroupCount | SubgroupID | SubgroupSize))
+            };
+            let needs_lanes = kernel.collective || kernel.uses(&counts_lanes);
+            if needs_lanes && pipeline.threadExecutionWidth() != Self::LANES as usize {
                 return refuse(format!("its subgroups have {} lanes", pipeline.threadExecutionWidth()));
             }
             Ok(Arc::new(MetalProgram::Compute(pipeline)) as Arc<dyn Program>)
@@ -823,7 +830,7 @@ impl Encoder<'_> {
     /// Bytes Metal copies into the command buffer itself.
     const INLINE: usize = 4096;
     /// Bytes one dispatch fills at most.
-    const FILLED: usize = 1 << 32;
+    const FILLED: u64 = 1 << 32;
 
     fn end(&mut self) {
         match std::mem::replace(&mut self.current, Current::None) {
@@ -850,6 +857,11 @@ impl Encoder<'_> {
         self.end();
         let encoder = self.buffer.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent);
         let encoder = encoder.ok_or_else(|| Context::failed("no encoder could be made"))?;
+        // SAFETY: the indices are the ones kernels use, and nothing else does.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(&*self.context.textures.buffer), 0, 1);
+            encoder.setBuffer_offset_atIndex(Some(&*self.context.samplers.buffer), 0, 2);
+        }
         self.current = Current::Compute(encoder.clone(), HashSet::new());
         Ok(encoder)
     }
@@ -1022,10 +1034,8 @@ impl Encoder<'_> {
     ) -> Result<()> {
         let encoder = self.compute()?;
         encoder.setComputePipelineState(pipeline);
-        // SAFETY: Metal copies the bytes; the indices are the ones kernels use.
+        // SAFETY: Metal copies the bytes; the index is the one kernels use.
         unsafe {
-            encoder.setBuffer_offset_atIndex(Some(&*self.context.textures.buffer), 0, 1);
-            encoder.setBuffer_offset_atIndex(Some(&*self.context.samplers.buffer), 0, 2);
             self.give_arguments(
                 arguments,
                 |bytes, length| encoder.setBytes_length_atIndex(bytes, length, 0),
@@ -1070,10 +1080,10 @@ impl Encoder<'_> {
         // SAFETY: the value is copied.
         unsafe { encoder.setBytes_length_atIndex(NonNull::from(&value).cast(), 4, 3) };
         // The shader counts with 32 bits.
-        for start in (0..size).step_by(Self::FILLED) {
+        for start in (0..size.div_ceil(Self::FILLED)).map(|part| part * Self::FILLED) {
             // SAFETY: the range was checked by the frontend.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), (offset + start) as usize, 0) };
-            let words = (size - start).min(Self::FILLED as u64) / 4;
+            let words = (size - start).min(Self::FILLED) / 4;
             let threads = MTLSize { width: words as usize, height: 1, depth: 1 };
             encoder.dispatchThreads_threadsPerThreadgroup(threads, Self::size([256, 1, 1]));
         }

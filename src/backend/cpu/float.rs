@@ -32,7 +32,7 @@ impl FloatMode {
             std::arch::asm!("mrs {}, fpcr", out(reg) control, options(nomem, nostack, preserves_flags));
         }
         // SAFETY: as above; the instruction writes the four bytes.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "x86", target_feature = "sse")))]
         unsafe {
             std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut control, options(nostack, preserves_flags));
         }
@@ -46,11 +46,16 @@ impl FloatMode {
             std::arch::asm!("msr fpcr, {}", in(reg) control, options(nomem, nostack, preserves_flags));
         }
         // SAFETY: as above.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "x86", target_feature = "sse")))]
         unsafe {
             std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const control, options(nostack, preserves_flags, readonly));
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        // (Other processors start with the usual mode, and few programs change it.)
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse")
+        )))]
         let _ = control;
     }
 }

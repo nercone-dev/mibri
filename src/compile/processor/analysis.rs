@@ -134,6 +134,18 @@ impl<'a> Analysis<'a> {
         self.whole_stores.contains(&Self::key(statement))
     }
 
+    /// Whether lanes can leave the block around `statement` inside of it.
+    pub fn leaves(statement: &Statement, in_loop: bool) -> bool {
+        match statement {
+            Statement::Return => true,
+            Statement::Break | Statement::Continue => !in_loop,
+            _ => {
+                let in_loop = in_loop || matches!(statement, Statement::For { .. } | Statement::While { .. });
+                statement.blocks().into_iter().flatten().flatten().any(|s| Self::leaves(s, in_loop))
+            }
+        }
+    }
+
     pub fn key(statement: &Statement) -> usize {
         std::ptr::from_ref(statement) as usize
     }
@@ -154,7 +166,9 @@ impl<'a> Analysis<'a> {
         self.divergent_return
     }
 
-    /// Whether the value must survive a barrier.
+    /// Whether the value must survive a barrier. (The interpreter keeps all of
+    /// them.)
+    #[allow(dead_code)]
     pub fn is_kept(&self, value: ValueID) -> bool {
         self.kept[value.0 as usize]
     }

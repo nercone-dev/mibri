@@ -4,29 +4,63 @@
 
 | Backend | Needs |
 |---|---|
-| Metal | macOS 15 or iOS 18, and a GPU of the Apple7 family (M1, A14) or newer |
-| Vulkan | Version 1.3 with buffer addresses, descriptor indexing and subgroup operations |
+| Metal | macOS 15, iOS 18, tvOS 18, visionOS 2 or Mac Catalyst 18, and a GPU of the Apple7 family (M1, A14) or newer |
+| Vulkan | Version 1.3, or 1.2 with the extensions below; buffer addresses, 64-bit integers, descriptor indexing and subgroup operations |
 | CUDA | A driver of NVIDIA, and a GPU of Volta (`sm_70`) or newer. CUDA's own toolkit is not needed |
 | HIP | `libamdhip64` and `libhiprtc` of ROCm 6 or newer |
-| CPU | AArch64 or x86-64 with SSE4.2; faster with FMA |
+| CPU | Rust's standard library |
 
 A backend whose driver is missing or too old lists no devices. On Apple systems Vulkan
 is not used.
 
+With Vulkan 1.2 a device needs `VK_KHR_synchronization2`, `VK_KHR_dynamic_rendering`,
+`VK_EXT_subgroup_size_control` and `VK_EXT_shader_demote_to_helper_invocation`. Matrix units
+(`Tile`) are used from 1.3 on.
+
+## The two ways of the CPU backend
+
+| | Machine code | Interpreter |
+|---|---|---|
+| Where | x86-64 with SSE4.2 and AArch64, on Linux, Android, Windows, macOS and BSDs | Everywhere else, and if you ask for it (`DeviceOptions::interpret`) |
+| Speed | | A fifth to a twentieth for most kernels, less for sorting, and the same for products of large matrices |
+| Lanes of a subgroup | 8 | 32 |
+
+The interpreter makes no code while the program runs. iOS, tvOS, watchOS and visionOS allow no
+other way, and hardened or sandboxed programs elsewhere may not either: Mibri tries once, and
+takes the interpreter if the system refuses. On macOS, a program with the hardened runtime, which Apple
+asks for to notarize it, needs the entitlement `com.apple.security.cs.allow-jit` for machine code. On 32-bit x86 and Arm, RISC-V, PowerPC,
+LoongArch, s390x and WebAssembly it is what runs. The results are the same, but for the last bits of `sin`,
+`exp` and the like, and of sums of products where only one of the two has an instruction that rounds once.
+
+Where a program cannot start threads, as on `wasm32-unknown-unknown` and `wasm32-wasip1`, work is
+done when it is submitted, by the thread that does so.
+
+With little stack or address space, make fewer threads (`DeviceOptions::threads`), and remember
+that a 32-bit program can hold a few GiB in all, whatever `Device::memory` says about the machine.
+
 ## What was tested
+
+Every test ran on all of these:
 
 | Backend | Hardware | System |
 |---|---|---|
 | Metal, CPU | Apple M5 | macOS 27 |
-| Vulkan | Radeon RX 9060 XT with RADV; Mesa's llvmpipe | Fedora 45 |
+| CPU | Apple M5 | Simulators of iOS, tvOS, watchOS and visionOS 27 |
+| Vulkan | Radeon RX 9060 XT with RADV; Mesa's llvmpipe | Fedora 45, programs with 64 bits (also as Vulkan 1.2 with extensions) and with 32 |
 | HIP | Radeon RX 9060 XT | ROCm 7.2 |
 | CUDA | Radeon RX 9060 XT through ZLUDA | ROCm 7.2 |
-| CPU | Ryzen 9 5900XT | Fedora 45 |
+| CPU | Ryzen 9 5900XT | Fedora 45, programs with 64 and 32 bits |
+| CPU | Emulated: Armv5, Armv7, RISC-V (RV64GC), PowerPC with 32 and 64 bits, LoongArch and s390x | Linux, in QEMU |
 
-Mibri has not run on NVIDIA's own hardware and driver yet: the CUDA backend was tested
-through [ZLUDA](https://github.com/vosen/ZLUDA), and its programs were given to
-NVIDIA's own assembler. For Windows, Android, iOS and FreeBSD only the build was
-checked.
+- Android ran in its emulator only. The CPU backend passes every test there. Its Vulkan driver works
+  on top of another one that ignores requests for exact arithmetic, so some tests of rounding fail.
+- WebAssembly (`wasm32-wasip1`) ran in Node.js, without the tests that need threads or files.
+- For Windows, FreeBSD, NetBSD, illumos, OpenHarmony and Apple's own devices other than the Mac only the
+  build was checked by hand. (Windows also runs the CPU's tests before each release.)
+- The simulators of Apple's systems offer no GPU that Mibri can use: they run on the CPU.
+- Mibri has not run on NVIDIA's own hardware and driver yet: the CUDA backend was tested
+  through [ZLUDA](https://github.com/vosen/ZLUDA), and its programs were given to
+  NVIDIA's own assembler.
 
 ## Differences
 
@@ -35,7 +69,8 @@ These remain although the source is the same:
 | | |
 |---|---|
 | `f64` | Not on Metal |
-| 64-bit atomics | See `DeviceInfo::atomic64` |
+| 64-bit atomics | See `DeviceInfo::atomic64`. Not on processors without such operations, as Armv5 and 32-bit PowerPC |
+| Structures with 8-byte fields | On 32-bit x86, `#[derive(KernelType)]` refuses those whose `u64` or `f64` lies at an odd multiple of four bytes, which no device could read: put large fields first |
 | `f16` arithmetic | Done with 32 bits on CPU and CUDA, and on Vulkan devices without `shaderFloat16` |
 | `f64` to `f16` | Rounded twice on Vulkan devices without `shaderFloat16` |
 | Division of floats | Vulkan devices may be wrong in the last two bits |
@@ -46,6 +81,8 @@ These remain although the source is the same:
 | Draws that a buffer describes | On Metal, and on Vulkan devices with `drawIndirectFirstInstance` (`DeviceInfo::indirect_draws`) |
 | Order of invocations | Undefined, and really different |
 | Work after a failure | A fault on a CUDA device makes the driver refuse all later work of the process |
+
+Numbers in textures and buffers have the byte order of the host.
 
 Two limits of single backends:
 

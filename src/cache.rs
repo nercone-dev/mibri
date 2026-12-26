@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Results kept in files of a directory, each under the bytes it was made of.
 ///
@@ -70,16 +70,14 @@ impl FileCache {
         // Written beside its place and moved there, so that nobody reads half.
         let path = self.path(key);
         let failed = |error| Error::Invalid(format!("the file {}: {error}", path.display()));
-        let (partial, mut file) = Self::partial(&path).map_err(failed)?;
-        let write = || -> std::io::Result<()> {
+        let (partial, file) = Self::partial(&path).map_err(failed)?;
+        let write = |mut file: File| -> std::io::Result<()> {
             let hash = Self::hash(&[key, value]).to_le_bytes();
-            for part in [&Self::MAGIC[..], &(key.len() as u64).to_le_bytes(), key, value, &hash] {
-                file.write_all(part)?;
-            }
-            drop(file);
-            std::fs::rename(&partial, &path)
+            let parts = [&Self::MAGIC[..], &(key.len() as u64).to_le_bytes(), key, value, &hash];
+            parts.into_iter().try_for_each(|part| file.write_all(part))
         };
-        write().map_err(|error| {
+        // (The file is closed before it is moved.)
+        write(file).and_then(|()| std::fs::rename(&partial, &path)).map_err(|error| {
             let _ = std::fs::remove_file(&partial);
             failed(error)
         })
@@ -88,7 +86,7 @@ impl FileCache {
     /// A new file beside `path`. Processes in different containers can have
     /// the same number, so a name may be taken.
     fn partial(path: &Path) -> std::io::Result<(PathBuf, File)> {
-        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        static NUMBER: AtomicUsize = AtomicUsize::new(0);
         const TRIES: usize = 1000;
         let mut tries = 0;
         loop {

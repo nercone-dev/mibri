@@ -103,7 +103,10 @@ impl StreamDriver {
     const NOT_READY: c_int = 600;
     /// What both drivers say after a kernel read from nowhere, ran for too long
     /// or failed in another way. From then on they refuse everything.
-    const FAULTS: [c_int; 3] = [700, 702, 719];
+    ///
+    /// The documentation of CUDA says so of all these. HIP has some of them, with
+    /// the same meaning.
+    const FAULTS: [c_int; 11] = [700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 721];
 
     /// The first of these libraries of a vendor that is there. `what` it is
     /// goes into the error. It is never unloaded: drivers have threads of
@@ -466,21 +469,16 @@ impl StreamDevice {
     }
 }
 
-enum Origin {
-    Own,
-    Imported,
-}
-
 struct StreamAllocation {
     device: StreamDevice,
-    reclaimer: Arc<Reclaimer>,
+    /// Who frees it. `None` for memory that belongs to someone else.
+    reclaimer: Option<Arc<Reclaimer>>,
     address: u64,
     mapped: Option<NonNull<u8>>,
     size: u64,
     /// What the driver gave, which may be a little more.
     room: u64,
     location: MemoryLocation,
-    origin: Origin,
 }
 
 // SAFETY: plain memory; who may touch it when is up to the frontend.
@@ -506,8 +504,8 @@ impl StreamAllocation {
             })
         };
         if let Some(Freed { address, host, size: room, .. }) = reclaimer.reuse(size, location) {
-            let (reclaimer, mapped) = (reclaimer.clone(), NonNull::new(host.cast()));
-            return Ok(Self { device, reclaimer, address, mapped, size, room, location, origin: Origin::Own });
+            let (reclaimer, mapped) = (Some(reclaimer.clone()), NonNull::new(host.cast()));
+            return Ok(Self { device, reclaimer, address, mapped, size, room, location });
         }
         let bytes = usize::try_from(size).map_err(|_| Error::OutOfMemory { bytes: size })?;
         let mut address = 0;
@@ -528,8 +526,8 @@ impl StreamAllocation {
                 }
             }
         }
-        let reclaimer = reclaimer.clone();
-        Ok(Self { device, reclaimer, address, mapped, size, room: size, location, origin: Origin::Own })
+        let reclaimer = Some(reclaimer.clone());
+        Ok(Self { device, reclaimer, address, mapped, size, room: size, location })
     }
 }
 
@@ -558,13 +556,13 @@ impl Allocation for StreamAllocation {
 impl Drop for StreamAllocation {
     fn drop(&mut self) {
         let host = self.mapped.map_or(null_mut(), |p| p.as_ptr().cast());
-        match self.origin {
-            Origin::Own => {
+        match &self.reclaimer {
+            Some(reclaimer) => {
                 let (address, size, location) = (self.address, self.room, self.location);
-                self.reclaimer.free(Freed { address, host, size, location });
+                reclaimer.free(Freed { address, host, size, location });
             }
             // At once: its owner may free it as soon as this returns.
-            Origin::Imported => {
+            None => {
                 if let Ok(functions) = self.device.functions() {
                     // SAFETY: this is the only owner, and the frontend dropped
                     // it after all work that uses it.
@@ -665,8 +663,13 @@ impl Backend for StreamBackend {
         // SAFETY: the memory is valid as the caller says.
         unsafe {
             let register = |flags: c_uint| self.device.check((functions.register_host)(host, size as usize, flags));
-            // CUDA has to be told if the host cannot write to it itself.
-            register(MAPPED).or_else(|error| register(MAPPED | READ_ONLY).map_err(|_| error))?;
+            let registered = match register(MAPPED) {
+                // CUDA has to be told if the host cannot write to it itself. (To
+                // HIP the number says something else.)
+                Err(error) if self.info.backend == BackendKind::CUDA => register(MAPPED | READ_ONLY).map_err(|_| error),
+                registered => registered,
+            };
+            registered?;
             if let Err(error) = self.device.check((functions.host_address)(&mut address, host, 0)) {
                 (functions.unregister_host)(host);
                 return Err(error);
@@ -674,13 +677,12 @@ impl Backend for StreamBackend {
         }
         Ok(Arc::new(StreamAllocation {
             device: self.device,
-            reclaimer: self.reclaimer.clone(),
+            reclaimer: None,
             address,
             mapped: Some(pointer),
             size,
             room: size,
             location: MemoryLocation::HostRead,
-            origin: Origin::Imported,
         }))
     }
 
@@ -818,8 +820,7 @@ impl Drop for Event {
 #[derive(Default)]
 struct StreamState {
     last: u64,
-    /// Everything up to this submission is done.
-    done: u64,
+    /// Those that are not known to be done.
     running: VecDeque<(u64, Arc<Event>)>,
 }
 
@@ -851,11 +852,7 @@ impl StreamQueue {
 
     fn finish(&self, submission: u64) {
         let mut state = Lock::get(&self.state);
-        state.done = state.done.max(submission);
-        let done = state.done;
-        while state.running.front().is_some_and(|(number, _)| *number <= done) {
-            state.running.pop_front();
-        }
+        while state.running.pop_front_if(|(number, _)| *number <= submission).is_some() {}
     }
 
     fn mark(&self) -> Result<Event> {

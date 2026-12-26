@@ -153,8 +153,9 @@ impl CUDABackend {
             own_math: true,
             fma: true,
             exact_fma: true,
-            own_reductions: true,
+            reductions: &[],
             float_atomics: true,
+            long_loops: false,
             tiles: PTXWriter::tiles(compiler.architecture),
             // Neighbours are read a word at a time.
             tile_alignment: 4,
