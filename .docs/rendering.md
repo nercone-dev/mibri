@@ -43,6 +43,15 @@ lanes are always a square of pixels, which gives derivatives.
 
 Decisions:
 
+- **On processors a clear makes one texel and repeats it.** Each texel was encoded by itself, though all are the same. For a target
+  in sRGB of 1920 x 1080 this took a core of an M5 14.9 ms, and now 0.4. Only processors do it (`Rasterizer::repeats`): with HIP on an RX 9060 XT
+  the other kernel takes 2 to 4 microseconds, and saves nothing.
+- **sRGB is computed with roots instead of powers everywhere** (`Texels::srgb_from_linear`, `Texels::linear`), not only for blending. Over all
+  numbers from 0 to 1 the result is off by 0.003 codes at most, beside the rounding. Direct3D allows graphics cards 0.1.
+- **Processors do not read old colours if new ones replace them.** Only pixels that changed are written. With several samples
+  some of a pixel may stay, so they are read there. The three together made a triangle on a target of that size six times as fast on a
+  processor. GPUs go on reading: with HIP on an RX 9060 XT a triangle on 800 x 600 pixels took 211 microseconds without, and 153 with it. That was
+  the same each time, and why is not known.
 - **Corners are scaled by a power of two** for the edges, so that the largest w is near 1. The area
   has the size of w cubed, and left the range of `f32` for w beyond 10^13. A power of two changes
   no digit, so the promises about shared edges hold.
@@ -107,9 +116,16 @@ all backends with a reference on the host.
 ## Windows
 
 Only Metal and Vulkan can show pictures. `Surface` of another device opens one of them as
-its *presenter* and copies each frame through the host. Sharing memory between, say, CUDA
+its *presenter* and copies each frame through the host (`Texture::read_with` saves the copy to a vector in between). Sharing memory between, say, CUDA
 and Vulkan is possible and would save the copies, at the price of an interoperation
 extension for each pair. Mibri does not do it yet.
+
+A window that nobody sees still gets frames from macOS. To give `None` for it was considered, since it would save every program the trouble. But a
+program that only draws when something changes would lose its last picture, and one that asks for the next redraw at once, as many do, would keep a
+processor busy. So `docs/rendering.md` says what to do, and the example does it.
+
+`CAMetalLayer::framebufferOnly` stays off, so that frames can be read. It was suspected to cost something: measured in turns, in a window, it made no
+difference on an M5.
 
 A surface has an sRGB format, so that shaders give linear colours everywhere.
 `Surface` keeps the window alive, because the driver uses it until the swapchain is gone.

@@ -29,6 +29,8 @@ fn colored(#[input] color: Float3) -> Float4 {
 struct Shown {
     window: Arc<Window>,
     surface: Surface,
+    /// Whether other windows cover all of it, or it is minimized.
+    is_hidden: bool,
 }
 
 struct Example {
@@ -41,8 +43,14 @@ struct Example {
 
 impl Example {
     fn draw(&mut self) -> Result<()> {
-        let Some(Shown { window, surface }) = &mut self.shown else { return Ok(()) };
-        // There is none while the window is hidden or changes its size.
+        let Some(Shown { window, surface, is_hidden }) = &mut self.shown else { return Ok(()) };
+        // Nobody would see it. When that changes there is an event, which asks for the next
+        // picture.
+        // (Whoever asks for a number of them wants an end, seen or not.)
+        if (*is_hidden && self.frames.is_none()) || surface.size().contains(&0) {
+            return Ok(());
+        }
+        // There may be none for a moment, as while the window changes its size.
         if let Some(frame) = surface.frame()? {
             let size = window.inner_size();
             let aspect = size.width as f32 / size.height.max(1) as f32;
@@ -74,7 +82,7 @@ impl ApplicationHandler for Example {
         };
         let size = window.inner_size();
         match Surface::new(&self.device, window.clone(), size.width, size.height) {
-            Ok(surface) => self.shown = Some(Shown { window, surface }),
+            Ok(surface) => self.shown = Some(Shown { window, surface, is_hidden: false }),
             Err(error) => {
                 eprintln!("no surface: {error}");
                 events.exit();
@@ -89,9 +97,19 @@ impl ApplicationHandler for Example {
                 Ok(())
             }
             WindowEvent::Resized(size) => match &mut self.shown {
-                Some(shown) => shown.surface.resize(size.width, size.height),
+                Some(shown) => {
+                    shown.window.request_redraw();
+                    shown.surface.resize(size.width, size.height)
+                }
                 None => Ok(()),
             },
+            WindowEvent::Occluded(is_hidden) => {
+                if let Some(shown) = &mut self.shown {
+                    shown.is_hidden = is_hidden;
+                    shown.window.request_redraw();
+                }
+                Ok(())
+            }
             WindowEvent::RedrawRequested => self.draw(),
             _ => Ok(()),
         };

@@ -78,6 +78,9 @@ impl Instance {
             ash::khr::wayland_surface::NAME,
             ash::khr::win32_surface::NAME,
             ash::khr::android_surface::NAME,
+            // A surface without a window, for the tests.
+            #[cfg(test)]
+            ash::ext::headless_surface::NAME,
             ash::khr::get_surface_capabilities2::NAME,
             ash::ext::surface_maintenance1::NAME,
         ]

@@ -362,7 +362,12 @@ impl Program {
         // Depth comes last. Without a test nobody asks for it.
         let test = self.state.draw.depth;
         let colors = self.state.colors.len();
-        let read = if test.is_some() { formats.len() } else { colors };
+        // A colour that replaces the old one has no use for it: only pixels that changed are
+        // written. (With several samples some of them may stay.) A processor saves the time to
+        // read them, but a GPU of AMD took longer without.
+        let is_processor = Builder::with(|b| b.target().backend) == BackendKind::CPU;
+        let keeps_nothing = is_processor && self.state.draw.blend == Blend::Replace && samples.len() == 1;
+        let is_read = |target: usize| if target < colors { !keeps_nothing } else { test.is_some() };
         let written = if test.is_some_and(|test| test.write) { formats.len() } else { colors };
         let (next, is_held) = (Flow::variable(0u32.constant()), Flow::variable(false.constant()));
         let touched = Flow::variable(false.constant());
@@ -376,7 +381,7 @@ impl Program {
                 Flow::if_then(count.compare(CompareOp::Ne, 0) & !is_held.get(), || {
                     is_held.set(true.constant());
                     Flow::if_then(inside, || {
-                        for (target, held) in held.iter().enumerate().take(read) {
+                        for (target, held) in held.iter().enumerate().filter(|(target, _)| is_read(*target)) {
                             for (sample, held) in held.iter().enumerate() {
                                 let place = places[sample][target];
                                 held.set(Texels::decode_at(formats[target], targets[target].address, place));

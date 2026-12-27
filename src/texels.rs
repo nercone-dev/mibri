@@ -268,26 +268,31 @@ impl Texels {
         r * ((power * less + x * more) / (power * more + x * less))
     }
 
-    /// The linear value of the code of sRGB nearest to one from 0 to 1. It is
-    /// off by a hundredth of a code at most, for a tenth of the work that the
-    /// exact functions take.
+    /// The sRGB value of a linear one from 0 to 1. It is off by three thousandths of a code
+    /// of eight bits at most, for a tenth of the work that the exact function takes. (Beside
+    /// the rounding to a code, Direct3D allows graphics cards a tenth.)
     #[function]
-    fn round_srgb(value: f32) -> f32 {
+    fn srgb_from_linear(value: f32) -> f32 {
         let half = value.sqrt();
         // x^(5/12) = x^(1/4) * x^(1/6)
         let curve = half.sqrt() * Texels::root(half, 3) * 1.055 - 0.055;
-        let code = (value <= 0.0031308).select::<f32>(value * 12.92, curve);
-        let code = (code * 255.0 + 0.5).floor() * (1.0 / 255.0);
-        let base = (code + 0.055) / 1.055;
-        // x^2.4 = x^2 * (x^2)^(1/5)
-        let square = base * base;
-        (code <= 0.04045).select::<f32>(code / 12.92, square * Texels::root(square, 5))
+        (value <= 0.0031308).select::<f32>(value * 12.92, curve)
     }
 
+    /// The same as [`linear_from_srgb`](Self::linear_from_srgb), in a kernel and to four digits.
     #[function]
-    fn srgb_from_linear(value: f32) -> f32 {
-        let value = value.clamp(0.0, 1.0);
-        (value <= 0.0031308).select::<f32>(value * 12.92, value.powf(1.0 / 2.4) * 1.055 - 0.055)
+    fn linear(value: f32) -> f32 {
+        let base = (value + 0.055) / 1.055;
+        // x^2.4 = x^2 * (x^2)^(1/5)
+        let square = base * base;
+        (value <= 0.04045).select::<f32>(value / 12.92, square * Texels::root(square, 5))
+    }
+
+    /// The linear value of the code of sRGB nearest to one from 0 to 1.
+    #[function]
+    fn round_srgb(value: f32) -> f32 {
+        let code = (Texels::srgb_from_linear(value) * 255.0 + 0.5).floor() * (1.0 / 255.0);
+        Texels::linear(code)
     }
 
     #[function]
@@ -307,7 +312,7 @@ impl Texels {
             Self::half_code(x) << Self::place(0, 2, 16) | Self::half_code(y) << Self::place(1, 2, 16)
         };
         let bits = |value: Expr<f32>| value.bitcast::<u32>();
-        let srgb = Self::srgb_from_linear;
+        let srgb = |value: Expr<f32>| Self::srgb_from_linear(value.clamp(0.0, 1.0));
         match format {
             TextureFormat::R8Unorm => vec![Self::unorm_code(x)],
             TextureFormat::RG8Unorm => {
@@ -351,12 +356,6 @@ impl Texels {
         }
     }
 
-    /// The same as [`linear_from_srgb`](Self::linear_from_srgb), in a kernel.
-    #[function]
-    fn linear(value: f32) -> f32 {
-        (value <= 0.04045).select::<f32>(value / 12.92, ((value + 0.055) / 1.055).powf(2.4))
-    }
-
     /// The texels of a format from an address on, as elements of a view.
     ///
     /// # Safety
@@ -372,7 +371,11 @@ impl Texels {
     /// [`encode`](Self::encode) with an address for each lane, which a
     /// processor computes with twice the bits.
     pub(crate) fn encode_at(format: TextureFormat, texels: Expr<u64>, index: Expr<u32>, color: Value<Float4>) {
-        let words = Self::pack(format, color);
+        Self::set_words(format, texels, index, &Self::pack(format, color));
+    }
+
+    /// Writes the words of a texel, see [`pack`](Self::pack).
+    fn set_words(format: TextureFormat, texels: Expr<u64>, index: Expr<u32>, words: &[Expr<u32>]) {
         // SAFETY: the caller gives the number of a texel that exists.
         unsafe {
             Language::unchecked(|| match format.size() {
@@ -385,10 +388,10 @@ impl Texels {
         }
     }
 
-    /// Reads the texel with a number, see [`encode_at`](Self::encode_at).
-    pub(crate) fn decode_at(format: TextureFormat, texels: Expr<u64>, index: Expr<u32>) -> Value<Float4> {
+    /// The words of the texel with a number, see [`pack`](Self::pack).
+    fn words_at(format: TextureFormat, texels: Expr<u64>, index: Expr<u32>) -> Vec<Expr<u32>> {
         // SAFETY: the caller gives the number of a texel that exists.
-        let words = unsafe {
+        unsafe {
             Language::unchecked(|| match format.size() {
                 1 => vec![Self::elements::<u8>(texels).at(index).get().cast::<u32>()],
                 2 => vec![Self::elements::<u16>(texels).at(index).get().cast::<u32>()],
@@ -396,8 +399,18 @@ impl Texels {
                 8 => Self::elements::<UInt2>(texels).at(index).get().0.to_vec(),
                 _ => Self::elements::<UInt4>(texels).at(index).get().0.to_vec(),
             })
-        };
-        Self::unpack(format, &words)
+        }
+    }
+
+    /// Reads the texel with a number, see [`encode_at`](Self::encode_at).
+    pub(crate) fn decode_at(format: TextureFormat, texels: Expr<u64>, index: Expr<u32>) -> Value<Float4> {
+        Self::unpack(format, &Self::words_at(format, texels, index))
+    }
+
+    /// Repeats the first texel of some memory as the one with a number somewhere else, see
+    /// [`encode_at`](Self::encode_at).
+    pub(crate) fn repeat_at(format: TextureFormat, texel: Expr<u64>, texels: Expr<u64>, index: Expr<u32>) {
+        Self::set_words(format, texels, index, &Self::words_at(format, texel, 0u32.constant()));
     }
 
     /// Writes one texel of a format known while the kernel is built.

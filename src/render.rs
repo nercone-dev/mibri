@@ -22,6 +22,18 @@ pub enum Load<T> {
     Keep,
 }
 
+/// What becomes of a target after a pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Store {
+    /// It holds what was drawn.
+    #[default]
+    Keep,
+    /// Nobody needs it any more, and what it holds is undefined. GPUs that draw in tiles, as those of
+    /// Apple and of phones do, then never write it to memory.
+    Discard,
+}
+
 /// A level and layer of a texture that a pass draws to.
 #[derive(Clone, Copy, Debug)]
 pub struct ColorTarget<'a> {
@@ -35,12 +47,14 @@ pub struct ColorTarget<'a> {
     pub load: Load<[f32; 4]>,
     /// Gets the average of each pixel's samples after the pass.
     pub resolve: Option<&'a Texture>,
+    /// What becomes of the texture itself after the pass.
+    pub store: Store,
 }
 
 impl<'a> ColorTarget<'a> {
     /// The first level and layer of a texture.
     pub const fn new(texture: &'a Texture, load: Load<[f32; 4]>) -> Self {
-        Self { texture, level: 0, layer: 0, load, resolve: None }
+        Self { texture, level: 0, layer: 0, load, resolve: None, store: Store::Keep }
     }
 
     /// Another mip level.
@@ -57,6 +71,12 @@ impl<'a> ColorTarget<'a> {
     pub const fn resolve(self, texture: &'a Texture) -> Self {
         Self { resolve: Some(texture), ..self }
     }
+
+    /// Says that nobody needs the texture itself after the pass, as when its samples were
+    /// averaged into another one.
+    pub const fn discard(self) -> Self {
+        Self { store: Store::Discard, ..self }
+    }
 }
 
 /// What a pass draws to.
@@ -64,6 +84,7 @@ impl<'a> ColorTarget<'a> {
 pub struct Targets<'a> {
     colors: Vec<ColorTarget<'a>>,
     depth: Option<(&'a Texture, Load<f32>)>,
+    depth_store: Store,
     /// `resolve` was called before there was a colour target.
     misplaced: bool,
 }
@@ -83,6 +104,12 @@ impl<'a> Targets<'a> {
     /// Sets the texture that holds the depth of each pixel.
     pub fn depth(mut self, texture: &'a Texture, load: Load<f32>) -> Self {
         self.depth = Some((texture, load));
+        self
+    }
+
+    /// Says that nobody needs the depths after the pass, which is so for most.
+    pub fn discard_depth(mut self) -> Self {
+        self.depth_store = Store::Discard;
         self
     }
 
@@ -397,6 +424,8 @@ pub struct ColorAttachment {
     pub load: Load<[f32; 4]>,
     /// Gets the average of each pixel's samples after the pass.
     pub resolve: Option<TextureMemory>,
+    /// What becomes of the texture itself after the pass.
+    pub store: Store,
 }
 
 /// A render pass, as backends get it.
@@ -408,6 +437,8 @@ pub struct RenderPass {
     pub colors: Vec<ColorAttachment>,
     /// The depth target, and what it holds when the pass starts.
     pub depth: Option<(TextureMemory, Load<f32>)>,
+    /// What becomes of the depth target after the pass.
+    pub depth_store: Store,
     /// The draws, in their order.
     pub draws: Vec<Draw>,
     /// What the shaders of all draws reach.
@@ -682,6 +713,7 @@ impl<'a> Pass<'a> {
                 layer: c.layer,
                 load: c.load,
                 resolve: c.resolve.map(|t| t.memory.clone()),
+                store: c.store,
             })
             .collect();
         let depth = self.targets.depth.map(|(texture, load)| (texture.memory.clone(), load));
@@ -739,7 +771,8 @@ impl<'a> Pass<'a> {
                 scissor: draw.scissor,
             });
         }
-        commands.push(Command::Render(RenderPass { size: self.size, colors, depth, draws, resources }));
+        let depth_store = self.targets.depth_store;
+        commands.push(Command::Render(RenderPass { size: self.size, colors, depth, depth_store, draws, resources }));
         Ok(())
     }
 }

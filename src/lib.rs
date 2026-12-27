@@ -65,7 +65,7 @@ pub mod prelude {
     pub use crate::kernel::*;
     pub use crate::render::{
         Blend, BlendFactor, ColorTarget, Cull, DepthCompare, DepthTest, DrawArguments, DrawState, IndexedDrawArguments,
-        Load, Pass, Targets, Topology,
+        Load, Pass, Store, Targets, Topology,
     };
     pub use crate::{
         BackendKind, Buffer, Commands, Device, Dispatch, Invocation, KernelType, SamplerDescriptor, Texture,

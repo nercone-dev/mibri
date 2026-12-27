@@ -84,6 +84,39 @@ draws to a mip level or layer of a texture. A pass cannot sample a texture that 
 draw to a texture of its own and copy that, or use a kernel. A texture with four samples per pixel
 gives smooth edges, and `resolve` averages it into a plain one at the end of the pass.
 
+Say what nobody needs after the pass: `ColorTarget::discard` for samples that were averaged, and
+`Targets::discard_depth` for depths that no later pass tests or samples. What the texture holds is undefined then. GPUs of
+Apple and of phones draw in tiles, and never write these to memory. On an M5, a pass with four samples took a third of the time.
+
+```rust
+use mibri::prelude::*;
+
+# #[vertex]
+# fn corner() -> Float4 {
+#     let i = Vertex::index();
+#     float4((i & 1) as f32 * 4.0 - 1.0, (i >> 1) as f32 * 4.0 - 1.0, 0.5, 1.0)
+# }
+# #[fragment]
+# fn white() -> Float4 {
+#     float4(1.0, 1.0, 1.0, 1.0)
+# }
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let format = TextureFormat::RGBA8Unorm;
+let picture = device.texture(TextureDescriptor::new(format, 64, 64).target())?;
+let samples = device.texture(TextureDescriptor::new(format, 64, 64).target().samples(4))?;
+let depth = device.texture(TextureDescriptor::new(TextureFormat::Depth32Float, 64, 64).target().samples(4))?;
+
+let color = ColorTarget::new(&samples, Load::Clear([0.0; 4])).resolve(&picture).discard();
+let targets = Targets::default().color(color).depth(&depth, Load::Clear(1.0)).discard_depth();
+let mut commands = device.commands();
+commands.render(&targets, |pass| pass.draw(corner(), white(), DrawState::default().depth(), 0..3, 0..1))?;
+commands.submit()?;
+assert_eq!(picture.read(0)?[..4], [255; 4]);
+# Ok(())
+# }
+```
+
 ## Textures
 
 ```rust
@@ -177,6 +210,12 @@ if let Some(frame) = surface.frame()? {
 
 Call `resize` when the window changes its size. [examples/window](../examples/window)
 is a complete program.
+
+A picture that nobody sees costs as much as any other. Some systems, macOS among them, go on giving frames to a window that is
+minimized or covered by others, at the full rate of the display. So a program that draws all the time should stop when
+its window library says that the window cannot be seen (`WindowEvent::Occluded` of winit), and draw again when that ends. Mibri does not
+decide this by itself: a program that only draws when something changes would lose its last picture. Do not ask for the next redraw at
+once if a side of the window is zero, either: `frame` gives `None` without waiting then.
 
 CPU, CUDA and HIP devices have no way to a window. Their frames are copied to a Metal
 or Vulkan device that has one, which costs time for each frame.

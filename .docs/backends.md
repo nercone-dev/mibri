@@ -151,8 +151,13 @@ depends on loops and data; the measurement is repeated until all threads are the
 workgroups may have more to do than the first.
 
 `Team` replaced rayon. The dispatches of a program follow each other closely, and rayon's threads went to sleep
-in between. A thread of the team looks for work for 100 microseconds first (`Shared::AWAKE`). A leader
+in between. A thread of the team looks for work for up to 100 microseconds first (`Shared::AWAKE`). A leader
 spins as long for the last helpers, then it sleeps, too.
+
+Each thread learns how long it is worth to look (`Patience`): four times as long as it took lately until work came, and half as
+long after each time that none did. With 100 microseconds always, a program with one small dispatch every 5 ms took 400 to 530 microseconds of
+processor time for each on a Ryzen 9 5900XT, though the same dispatch takes 7 when others follow. Now it takes 90 to 110. What comes closely is as
+fast as before.
 
 Submissions run on a thread of the queue or on one that waits for them, whoever is first (`Jobs`).
 A program that reads its result after each small piece of work had to wait for two threads to
@@ -345,9 +350,20 @@ its vector (`lane_addresses`).
   not need its semaphores any more (`VK_EXT_swapchain_maintenance1`, or the queue is waited for). Once the whole
   device was waited for with all queues locked, so that a long kernel stopped the window, and everyone who submitted, for as
   long as it ran. With RADV (Mesa 26.3) it still does: `vkDestroySwapchainKHR` itself waits there, and lets nobody else submit.
-- `present` waits for what other queues still do with the frame, because the layout of the image changes. `VulkanSurface::release` moves the list of
-  that work from the texture to the image. `present` looked at the texture after that for a while, where nothing was left, and
-  waited for nobody. The validation layers said nothing: the order of two queues showed it.
+- A picture is one submission. Images of windows come without a layout and have to go back in one of their own. Both changes were submissions
+  once, before and after the program's, and a GPU has something to do for each. Now every submission that uses a frame takes it over and leaves it
+  ready to be shown (`VulkanQueue::run`), since nobody knows which one is the last. `present` only signals the window system's semaphore, in a
+  submission without commands. The triangle of `examples/window` took a quarter less processor time for this on a Ryzen 9 5900XT, and an RX 9060 XT worked
+  2.1 % of the time instead of 2.2, as much as for `vkcube`.
+- Whoever uses a frame waits for all other queues that did, because its layout changes each time. The list of uses (`VulkanTexture::uses`)
+  is locked meanwhile, and is also what tells the first use. If others are not done when it is shown, or nobody drew at all,
+  `VulkanQueue::finish_frame` adds a submission. It has to come before the list goes to the image (`Image::note`): a frame without uses
+  would count as new, and lose what was drawn.
+- `VulkanQueue::run` changes the layout of frames before it records any command, so it asks first whether they are gone (`VulkanTexture::check`),
+  under the lock that `VulkanSurface::close` needs to take them away. Asked only by the commands themselves, as at first, a list that was
+  submitted after its window had changed its size gave the driver an image that was destroyed: safe code ended with a signal.
+- `Command::Barrier` is for all stages and all memory. One for kernels and copies alone made kernels that wait for each other 6 % faster on an RX
+  9060 XT (1.05 instead of 1.12 microseconds each), and passes no faster. That is not worth knowing at each barrier what comes before and after it.
 - Kernels use the memory model of GLSL without `Coherent`, and rely on barriers. The specification does not say in
   so many words that this suffices; no driver was seen to differ.
 

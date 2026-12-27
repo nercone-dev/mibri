@@ -25,6 +25,9 @@ of them. What decides is mostly how a kernel uses memory.
   again.
 - **Use the algorithms.** `MatMul` uses the matrix units of the device. `Tile` gives
   kernels of your own the same units.
+- **Discard what a pass leaves over.** Depths, and samples that were averaged, need not go to memory
+  ([rendering.md](rendering.md#targets)).
+- **Do not draw for a window that nobody sees** ([rendering.md](rendering.md#windows)).
 - **Read into memory that you have.** `Buffer::read` makes a new vector each time, and the system can take
   longer to give its pages than the copy takes. `Buffer::read_into` can be several times as fast.
 - **Keep textures in one atlas or array, and draws in one call,** where nothing changes between
@@ -95,7 +98,8 @@ Lanes of a subgroup become lanes of the processor's vectors, and workgroups are 
 over threads, one for each core (`DeviceOptions::threads`). A dispatch starts on one thread, and
 others are asked for only if its work, as far as the last run of the kernel or the first workgroups
 tell, lasts long enough for them (some ten microseconds each), so small dispatches cost little.
-Threads look for more work for a tenth of a millisecond before they sleep.
+Threads look for more work before they sleep, for a tenth of a millisecond at most. How long depends on how soon work
+followed before: a program that does a little sixty times a second does not keep processors awake in between.
 
 `Fence::wait`, and whatever else waits for results, runs work that nobody started yet on the
 thread that calls it: that is sooner than to wake another. (Except with a time limit.) It

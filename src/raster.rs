@@ -67,6 +67,8 @@ impl Rasterizer {
     /// x, for y and without any, each with a corner's z after them, and the
     /// corners' w.
     const ROWS: u32 = 4;
+    /// Texels that a workgroup clears on a processor.
+    const CLEARED: u32 = 256;
     /// Numbers that `measure` gives.
     const EXTENT: u32 = 5;
 
@@ -81,11 +83,11 @@ impl Rasterizer {
     ) -> Result<()> {
         for color in colors {
             if let Load::Clear(value) = color.load {
-                Self::clear(commands, &color.texture, color.level, color.layer, value)?;
+                Self::clear(device, commands, &color.texture, color.level, color.layer, value)?;
             }
         }
         if let Some((texture, Load::Clear(value))) = depth {
-            Self::clear(commands, texture, 0, 0, [*value, 0.0, 0.0, 0.0])?;
+            Self::clear(device, commands, texture, 0, 0, [*value, 0.0, 0.0, 0.0])?;
         }
         let mut targets = Vec::new();
         for color in colors {
@@ -187,23 +189,66 @@ impl Rasterizer {
         (y * width + x) * samples + sample
     }
 
-    fn clear(commands: &mut Commands, texture: &TextureMemory, level: u32, layer: u32, value: [f32; 4]) -> Result<()> {
+    /// Fills a level and layer with a colour.
+    fn clear(
+        device: &Device,
+        commands: &mut Commands,
+        texture: &TextureMemory,
+        level: u32,
+        layer: u32,
+        value: [f32; 4],
+    ) -> Result<()> {
         let TextureDescriptor { format, samples, .. } = texture.descriptor;
         let [width, height, _] = texture.descriptor.extent(level);
-        let mut kernel = Invocation::new(Stage::Compute, "clear", concat!(module_path!(), "::clear"));
-        // Rows, which processors write as whole vectors.
-        kernel.workgroup(64);
-        kernel.constant(&(format, samples));
-        Self::bind_target(&mut kernel, &Self::target(texture, level, layer)?);
+        let target = Self::target(texture, level, layer)?;
+        // All samples are the same, so they count as pixels of a wider row.
+        let index = move |target: &Value<Target>| Global::id().y() * (target.width * samples) + Global::id().x();
+        let size = [width * samples, height];
+        if !Self::repeats(device.info().backend) {
+            let mut kernel = Invocation::new(Stage::Compute, "clear", concat!(module_path!(), "::clear"));
+            kernel.constant(&(format, samples));
+            Self::bind_target(&mut kernel, &target);
+            kernel.data(&Vector(value));
+            kernel.body(move || {
+                let (target, color) = (Shader::argument::<Target>(), Shader::argument::<Float4>());
+                Texels::encode_at(format, target.address, index(&target), color);
+            });
+            commands.dispatch(kernel, size)?;
+            return Ok(());
+        }
+
+        let memory = device.scratch(size_of::<Float4>() as u64)?;
+        let texel = Target { address: memory.address(), width: 1, padding: 0 };
+        let mut kernel = Invocation::new(Stage::Compute, "encode", concat!(module_path!(), "::encode"));
+        kernel.workgroup(1);
+        kernel.constant(&format);
+        Self::bind_target(&mut kernel, &(texel, memory.clone()));
         kernel.data(&Vector(value));
         kernel.body(move || {
-            let (target, color) = (Shader::argument::<Target>(), Shader::argument::<Float4>());
-            let id = Global::id();
-            // All samples are the same, so they count as pixels of a wider row.
-            Texels::encode_at(format, target.address, id.y() * (target.width * samples) + id.x(), color);
+            let (texel, color) = (Shader::argument::<Target>(), Shader::argument::<Float4>());
+            Texels::encode(format, texel.address, color);
         });
-        commands.dispatch(kernel, [width * samples, height])?;
+        commands.dispatch(kernel, 1)?;
+
+        let mut kernel = Invocation::new(Stage::Compute, "repeat", concat!(module_path!(), "::repeat"));
+        // Rows, which processors write as whole vectors.
+        kernel.workgroup(Self::CLEARED);
+        kernel.constant(&(format, samples));
+        Self::bind_target(&mut kernel, &target);
+        kernel.data(&texel);
+        kernel.resources.push((Resource::Memory { memory, range: None }, Access::Read));
+        kernel.body(move || {
+            let (target, texel) = (Shader::argument::<Target>(), Shader::argument::<Target>());
+            Texels::repeat_at(format, texel.address, target.address, index(&target));
+        });
+        commands.dispatch(kernel, size)?;
         Ok(())
+    }
+
+    /// Whether a clear makes one texel first and then repeats it. To make each anew takes a
+    /// processor many times as long as to write them, and a GPU less than to start another kernel.
+    fn repeats(backend: BackendKind) -> bool {
+        backend == BackendKind::CPU
     }
 
     fn resolve(commands: &mut Commands, color: &ColorAttachment, samples: u32, to: &TextureMemory) -> Result<()> {

@@ -309,6 +309,11 @@ the old contents without an error. HIP made this likely: after a fault it answer
 No backend links against its driver. One binary runs on machines with any of them or
 none. A backend without its driver lists no devices.
 
+A driver is only loaded when somebody asks for its devices. `Device::new` once made the list of all devices and took the first: on a machine with
+ROCm a program that used the processor alone had loaded Vulkan, a software rasterizer and HIP for it, which took 66 ms and 78 MiB instead of 3 ms and 8 MiB. Now
+`Device::ranked` goes from backend to backend, and stops at the first device that opens. The order is that of `Device::list`: a
+driver that draws on the processor comes after all others, whatever its backend is.
+
 ### Nothing leaves the machine, nothing is written unasked
 
 Mibri opens no network connections, and writes files only into the directory that the

@@ -1,5 +1,5 @@
 use crate::backend::SurfaceObject;
-use crate::device::{BackendKind, Device, DeviceInfo, DeviceOptions};
+use crate::device::{BackendKind, Device, DeviceOptions};
 use crate::error::{Error, Result};
 use crate::ir::TextureModel;
 use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureMemory, TextureStorage};
@@ -57,6 +57,18 @@ impl Surface {
         } else {
             Self::presenter(connect)?
         };
+        Self::with_object(device, presenter, object, Box::new(window), width, height)
+    }
+
+    /// Takes what `presenter` made for a window.
+    pub(crate) fn with_object(
+        device: &Device,
+        presenter: Device,
+        object: Box<dyn SurfaceObject>,
+        window: Box<dyn Any + Send + Sync>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let mut surface = Self {
             object,
             presenter,
@@ -65,7 +77,7 @@ impl Surface {
             vsync: true,
             canvas: None,
             current: None,
-            _window: Box::new(window),
+            _window: window,
         };
         surface.resize(width, height)?;
         Ok(surface)
@@ -77,9 +89,9 @@ impl Surface {
         connect: impl Fn(&Device) -> Result<Box<dyn SurfaceObject>>,
     ) -> Result<(Device, Box<dyn SurfaceObject>)> {
         let mut refused = None;
-        let can_present = |info: &DeviceInfo| matches!(info.backend, BackendKind::Metal | BackendKind::Vulkan);
-        for info in Device::list().iter().filter(|info| can_present(info)) {
-            let device = Device::open(info, DeviceOptions::default());
+        let infos = [BackendKind::Metal, BackendKind::Vulkan].into_iter().flat_map(Device::list_of);
+        for info in infos {
+            let device = Device::open(&info, DeviceOptions::default());
             match device.and_then(|device| connect(&device).map(|object| (device, object))) {
                 Ok(connected) => return Ok(connected),
                 Err(error) => _ = refused.get_or_insert(error),
@@ -163,8 +175,8 @@ impl Surface {
         }
         self.current = None;
         if !self.presenter.is(&self.device) {
-            let texels = frame.texture.read(0)?;
-            frame.shown.write(0, &texels)?;
+            let all = frame.texture.descriptor().level(0);
+            frame.texture.read_with(all, |texels| frame.shown.write(0, texels))?;
         }
         self.object.present(&**self.presenter.own_queue().object())
     }

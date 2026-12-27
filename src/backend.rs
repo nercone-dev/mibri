@@ -376,9 +376,10 @@ impl Backends {
         Entry { kind: BackendKind::CPU, list: cpu::CPUBackend::list, open: cpu::CPUBackend::open },
     ];
 
-    /// Every device that can be opened now.
-    pub fn list() -> Vec<DeviceInfo> {
-        Self::ALL.iter().flat_map(|entry| (entry.list)()).collect()
+    /// Every device of a backend that can be opened now. Loads the driver of this
+    /// backend only.
+    pub fn list(kind: BackendKind) -> Vec<DeviceInfo> {
+        Self::ALL.iter().filter(|entry| entry.kind == kind).flat_map(|entry| (entry.list)()).collect()
     }
 
     /// `checked` says whether kernels keep indices inside of buffers.

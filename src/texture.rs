@@ -523,6 +523,23 @@ impl Texture {
 
     /// The texels of a part of a level, packed in the same way.
     pub fn read_region(&self, region: TextureRegion) -> Result<Vec<u8>> {
+        self.read_with(region, |packed| {
+            let mut texels: Vec<u8> = Vec::new();
+            let bytes = packed.len() as u64;
+            texels.try_reserve_exact(packed.len()).map_err(|_| Error::OutOfMemory { bytes })?;
+            HostMemory::expect(texels.as_mut_ptr(), packed.len());
+            // SAFETY: the vector has room for that many bytes.
+            unsafe {
+                HostMemory::copy(packed.as_ptr(), texels.as_mut_ptr(), packed.len());
+                texels.set_len(packed.len());
+            }
+            Ok(texels)
+        })
+    }
+
+    /// Calls `take` with the texels of a part of a level, where the device put them: whoever
+    /// only passes them on needs no copy.
+    pub(crate) fn read_with<R>(&self, region: TextureRegion, take: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
         self.descriptor().check_region(&region)?;
         let bytes = self.descriptor().region_size(&region);
         let size = usize::try_from(bytes).map_err(|_| Error::OutOfMemory { bytes })?;
@@ -542,16 +559,9 @@ impl Texture {
         }
         copied?;
         let mapped = buffer.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))?;
-        let mut texels: Vec<u8> = Vec::new();
-        texels.try_reserve_exact(size).map_err(|_| Error::OutOfMemory { bytes })?;
-        HostMemory::expect(texels.as_mut_ptr(), size);
-        // SAFETY: both have room for that many bytes. The copy is done, and nobody
-        // else knows its memory, so that later work need not be waited for.
-        unsafe {
-            HostMemory::copy(mapped.as_ptr(), texels.as_mut_ptr(), size);
-            texels.set_len(size);
-        }
-        Ok(texels)
+        // SAFETY: that many bytes were written there. The copy is done, and nobody else knows
+        // its memory while `buffer` has it, so that later work need not be waited for.
+        take(unsafe { std::slice::from_raw_parts(mapped.as_ptr(), size) })
     }
 }
 

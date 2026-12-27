@@ -8,7 +8,9 @@ environment variable `MIBRI_BACKEND` (`metal`, `vulkan`, `cuda`, `hip` or `cpu`)
 lets the person who runs the program choose another backend.
 
 `Device::list` describes every device without opening it, and `Device::open` takes
-one of these descriptions with options:
+one of these descriptions with options. To know them all, `list` loads the driver of every backend, which can
+take a tenth of a second and tens of megabytes that stay with the program (ROCm more than others). `Device::list_of` asks a single
+backend, and `Device::new` and `Device::with_backend` load no more drivers than they need:
 
 ```rust
 use mibri::{Device, DeviceOptions};

@@ -842,6 +842,42 @@ fn samples_are_averaged() {
     });
 }
 
+/// What a pass throws away afterwards still counts while it draws, and the texture can be
+/// used again.
+#[test]
+fn discarded_targets_serve_their_pass() {
+    Devices::each(|device| {
+        let format = TextureFormat::RGBA16Float;
+        let samples = device.texture(TextureDescriptor::new(format, 16, 16).target().samples(4)).unwrap();
+        let depth = TextureDescriptor::new(TextureFormat::Depth32Float, 16, 16).target().samples(4);
+        let depth = device.texture(depth).unwrap();
+        let resolved = device.texture(TextureDescriptor::new(format, 16, 16).target()).unwrap();
+        let place = |left: f32, z: f32| {
+            let places = [[left, 0.0], [16.0, 0.0], [left, 16.0], [16.0, 16.0]];
+            device.buffer_from(&corners([16, 16], &places, z, 1.0)).unwrap()
+        };
+        let (near, far) = (place(8.0, 0.25), place(0.0, 0.75));
+        let state = DrawState::default().topology(Topology::TriangleStrip).depth();
+        for (red, green) in [(1.0f32, 0.5f32), (0.25, 0.75)] {
+            let target = ColorTarget::new(&samples, BLACK).resolve(&resolved).discard();
+            let targets = Targets::default().color(target).depth(&depth, Load::Clear(1.0)).discard_depth();
+            let mut commands = device.commands();
+            commands
+                .render(&targets, |pass| {
+                    pass.draw(plain(&near), fill(Vector([red, 0.0, 0.0, 1.0])), state, 0..4, 0..1)?;
+                    pass.draw(plain(&far), fill(Vector([0.0, green, 0.0, 1.0])), state, 0..4, 0..1)
+                })
+                .unwrap();
+            commands.submit().unwrap();
+            let halves: Vec<Vector<f16, 4>> = Picture::numbers(&resolved.read(0).unwrap());
+            for (i, found) in halves.iter().enumerate() {
+                let expected = if i % 16 < 8 { [0.0, green, 0.0, 1.0] } else { [red, 0.0, 0.0, 1.0] };
+                assert_eq!(found.map(f16::to_f32).0, expected, "{i}");
+            }
+        }
+    });
+}
+
 #[test]
 fn passes_draw_to_levels_layers_and_formats() {
     Devices::each(|device| {
@@ -1103,7 +1139,7 @@ fn passes_refuse_what_no_device_can_do() {
         let fails = |targets: Targets| device.commands().render(&targets, |_| Ok(())).is_err();
         assert!(!fails(Targets::new(&target, BLACK)));
         let twice = Targets::new(&target, BLACK);
-        assert!(fails(twice.color(ColorTarget { texture: &target, level: 0, layer: 0, load: BLACK, resolve: None })));
+        assert!(fails(twice.color(ColorTarget::new(&target, BLACK))));
         assert!(fails(Targets::default().resolve(&target).depth(&depth, Load::Clear(1.0))));
         for value in [2.0, -0.5, f32::NAN] {
             assert!(fails(Targets::new(&target, BLACK).depth(&depth, Load::Clear(value))), "{value}");

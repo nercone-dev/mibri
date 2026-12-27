@@ -8,7 +8,7 @@ use crate::commands::Fence;
 use crate::device::{BackendKind, Lock};
 use crate::error::{Error, Result};
 use crate::ir::Access;
-use crate::render::{Cull, DrawArguments, IndexedDrawArguments, Load, RenderPass, Topology, Vertices};
+use crate::render::{Cull, DrawArguments, IndexedDrawArguments, Load, RenderPass, Store, Topology, Vertices};
 use crate::texture::{SamplerStorage, TextureDescriptor, TextureKind, TextureMemory, TextureRegion, TextureStorage};
 use block2::RcBlock;
 use objc2::rc::autoreleasepool;
@@ -542,18 +542,23 @@ impl Encoder<'_> {
                 }
                 Load::Keep => attachment.setLoadAction(MTLLoadAction::Load),
             }
-            match &color.resolve {
-                Some(texture) => {
-                    attachment.setResolveTexture(Some(Self::texture(texture)?));
-                    attachment.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
-                }
-                None => attachment.setStoreAction(MTLStoreAction::Store),
+            if let Some(texture) = &color.resolve {
+                attachment.setResolveTexture(Some(Self::texture(texture)?));
             }
+            attachment.setStoreAction(match (color.store, &color.resolve) {
+                (Store::Keep, None) => MTLStoreAction::Store,
+                (Store::Keep, Some(_)) => MTLStoreAction::StoreAndMultisampleResolve,
+                (Store::Discard, None) => MTLStoreAction::DontCare,
+                (Store::Discard, Some(_)) => MTLStoreAction::MultisampleResolve,
+            });
         }
         if let Some((texture, load)) = &pass.depth {
             let attachment = descriptor.depthAttachment();
             attachment.setTexture(Some(Self::texture(texture)?));
-            attachment.setStoreAction(MTLStoreAction::Store);
+            attachment.setStoreAction(match pass.depth_store {
+                Store::Keep => MTLStoreAction::Store,
+                Store::Discard => MTLStoreAction::DontCare,
+            });
             match load {
                 Load::Clear(depth) => {
                     attachment.setLoadAction(MTLLoadAction::Clear);

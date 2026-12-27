@@ -103,14 +103,42 @@ impl Device {
     const PRIVATE_MEMORY: u64 = 64 << 10;
 
     /// Every device of this machine, the best ones for general use first.
+    ///
+    /// This loads the drivers of all backends, which takes time and memory that stay
+    /// with the program. [`list_of`](Self::list_of) and the functions that open a device
+    /// only load those they need.
     pub fn list() -> Vec<DeviceInfo> {
-        let mut devices = Backends::list();
-        let rank = |info: &DeviceInfo| {
-            let backend = BackendKind::ALL.iter().position(|b| *b == info.backend);
-            (info.kind == DeviceKind::Software, info.kind == DeviceKind::CPU, backend, info.kind, info.index)
-        };
-        devices.sort_by_key(rank);
-        devices
+        Self::ranked(&BackendKind::ALL).collect()
+    }
+
+    /// Every device of one backend, the best ones first.
+    pub fn list_of(backend: BackendKind) -> Vec<DeviceInfo> {
+        Self::ranked(&[backend]).collect()
+    }
+
+    /// The devices of these backends, the best ones first: graphics cards in the order of
+    /// the backends, then the processor, then drivers that draw on the processor. A backend is
+    /// only asked when all better devices were taken.
+    fn ranked(backends: &[BackendKind]) -> impl Iterator<Item = DeviceInfo> {
+        let mut software = Vec::new();
+        let mut backends = backends.iter();
+        let mut known = Vec::new().into_iter();
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(info) = known.next() {
+                    return Some(info);
+                }
+                let Some(backend) = backends.next() else {
+                    known = std::mem::take(&mut software).into_iter();
+                    return known.next();
+                };
+                let (slow, mut fast): (Vec<_>, Vec<_>) =
+                    Backends::list(*backend).into_iter().partition(|info| info.kind == DeviceKind::Software);
+                fast.sort_by_key(|info| (info.kind, info.index));
+                software.extend(slow);
+                known = fast.into_iter();
+            }
+        })
     }
 
     /// Opens the best device, or the best one of the backend named by the
@@ -124,36 +152,47 @@ impl Device {
     /// [`engines`](DeviceOptions::engines) are passed over, too. If no device opens, the
     /// error is that of the best one.
     pub fn with_options(options: DeviceOptions) -> Result<Self> {
-        let mut devices = Self::list();
-        let mut missing = Error::Unavailable("no device was found".to_owned());
-        if let Some(name) = std::env::var_os("MIBRI_BACKEND").filter(|name| !name.is_empty()) {
-            let backend = name.to_str().and_then(BackendKind::from_name);
-            let backend = backend.ok_or_else(|| Error::Invalid(format!("MIBRI_BACKEND names no backend: {name:?}")))?;
-            devices.retain(|info| info.backend == backend);
-            missing = Error::Unavailable(format!("no {backend} device was found, which MIBRI_BACKEND asks for"));
-        }
-        // (Of processors, their backend knows more: it opens where it can run something.)
-        let runs_something = |info: &DeviceInfo| info.backend == BackendKind::CPU || options.gives_code();
-        if !devices.is_empty() && !devices.iter().any(runs_something) {
-            let engines = options.engines;
-            missing =
-                Error::Unavailable(format!("no device that was found runs kernels with these engines: {engines}"));
-        }
-        let mut refused = None;
-        for info in devices.iter().filter(|info| runs_something(info)) {
-            match Self::open(info, options.clone()) {
-                Ok(device) => return Ok(device),
-                Err(error) => _ = refused.get_or_insert(error),
-            }
-        }
-        Err(refused.unwrap_or(missing))
+        let Some(name) = std::env::var_os("MIBRI_BACKEND").filter(|name| !name.is_empty()) else {
+            let missing = Error::Unavailable("no device was found".to_owned());
+            return Self::open_best(&BackendKind::ALL, &options, missing);
+        };
+        let backend = name.to_str().and_then(BackendKind::from_name);
+        let backend = backend.ok_or_else(|| Error::Invalid(format!("MIBRI_BACKEND names no backend: {name:?}")))?;
+        let missing = Error::Unavailable(format!("no {backend} device was found, which MIBRI_BACKEND asks for"));
+        Self::open_best(&[backend], &options, missing)
     }
 
     /// Opens the first device of a backend.
     pub fn with_backend(backend: BackendKind) -> Result<Self> {
-        let info = Self::list().into_iter().find(|info| info.backend == backend);
+        let info = Self::ranked(&[backend]).next();
         let info = info.ok_or_else(|| Error::Unavailable(format!("no {backend} device was found")))?;
         Self::open(&info, DeviceOptions::default())
+    }
+
+    /// Opens the best device of these backends that can be opened. `missing` is the error
+    /// if there is none at all.
+    fn open_best(backends: &[BackendKind], options: &DeviceOptions, missing: Error) -> Result<Self> {
+        // (Of processors, their backend knows more: it opens where it can run something.)
+        let runs_something = |info: &DeviceInfo| info.backend == BackendKind::CPU || options.gives_code();
+        let (mut refused, mut is_idle) = (None, false);
+        for info in Self::ranked(backends) {
+            if !runs_something(&info) {
+                is_idle = true;
+                continue;
+            }
+            match Self::open(&info, options.clone()) {
+                Ok(device) => return Ok(device),
+                Err(error) => _ = refused.get_or_insert(error),
+            }
+        }
+        let engines = options.engines;
+        Err(refused.unwrap_or_else(|| {
+            if is_idle {
+                Error::Unavailable(format!("no device that was found runs kernels with these engines: {engines}"))
+            } else {
+                missing
+            }
+        }))
     }
 
     /// Opens one of the devices [`Device::list`] gave.

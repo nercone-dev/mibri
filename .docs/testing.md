@@ -60,7 +60,8 @@ says `No more SDMA queue to allocate (16 total queues)` at such times. Mibri can
 ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through NVIDIA's
 `ptxas` (`ptxas --gpu-name sm_70`) for `sm_70` and a current architecture.
 
-`cargo run -p window -- <backend> <frames>` checks windows, and
+The tests in `src/backend/vulkan/surface.rs` show pictures without a window (`VK_EXT_headless_surface`, which Mesa's drivers have). `cargo test --lib` runs them
+with the validation layers, whose messages only show with `-- --nocapture`. `cargo run -p window -- <backend> <frames>` checks real windows, and
 `cargo run --release -p benchmark` speed: all of it, or only `matrices` or `many` (small pieces of
 work). `MIBRI_BACKEND` chooses the backend there, too.
 
@@ -121,6 +122,16 @@ the interpreter at a time, with a time limit for each run: a wrong subtraction m
 
 It takes the remainder of floats from the kernel language: like `Atan2` and `Exp`, `BinaryOp::Rem` of floats is no operation of
 Vulkan and CUDA, and `Format::write` refuses it there. This test found that Vulkan got the remainder of integers for it instead.
+
+## Measuring small programs
+
+The benchmark measures devices under full load. What a small program costs shows only when it does a little and then waits: measure processor time
+(`getrusage`) of a dispatch every few milliseconds, not only the time until it is done. The time that a GPU works for one process is told by
+`accumulatedGPUTime` in `ioreg -r -c AGXDeviceUserClient -l` on macOS, and by `drm-engine-gfx` in `/proc/<pid>/fdinfo/*` on Linux, without special rights. The
+usage of the whole GPU says little: clocks go down when there is little to do, so 1 % of work can look like 20.
+
+Compare with a program that does the same with nothing but Metal or Vulkan, and run both in turns, several times. A first series
+"showed" that an option of Metal's layers cost three quarters of the usage. In turns there was no difference: something else had been drawn on the screen.
 
 ## What was learned
 

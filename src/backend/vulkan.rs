@@ -23,7 +23,7 @@ use queue::{FrameUse, VulkanQueue};
 use std::any::Any;
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Where the memory of a buffer comes from.
@@ -242,7 +242,7 @@ pub struct VulkanTexture {
     aspect: vk::ImageAspectFlags,
     /// The layout between uses.
     home: vk::ImageLayout,
-    /// What gives the image its first layout.
+    /// What gives the image its first layout, unless it is a window's.
     begun: Option<(Arc<VulkanQueue>, u64)>,
     views: Vec<vk::ImageView>,
     /// Views of single levels and layers, made when they are drawn to.
@@ -282,13 +282,21 @@ impl VulkanTexture {
         }
     }
 
+    /// An error if this was the frame of a window, which has its image back.
+    fn check(&self) -> Result<()> {
+        if self.gone.load(Ordering::Acquire) {
+            return Err(Error::Invalid("a frame of a surface was used after it was shown or replaced".to_owned()));
+        }
+        Ok(())
+    }
+
     /// The submission that has to be over before anyone uses the texture.
     fn begun(&self) -> u64 {
         self.begun.as_ref().map_or(0, |(_, submission)| *submission)
     }
 
-    /// Gives the image its first layout, before anyone uses it, and zeros if it
-    /// is a texture's: its memory may hold what another one left.
+    /// Gives the image its first layout and zeros, before anyone uses it: its memory may hold
+    /// what another one left.
     fn begin(&mut self, beginner: &Arc<VulkanQueue>) -> Result<()> {
         self.begun = Some((beginner.clone(), beginner.begin(self)?));
         Ok(())
@@ -381,14 +389,9 @@ impl Drop for VulkanTexture {
             storage: self.storage.take(),
         };
         // Its first layout was given long ago, unless nobody used it.
-        match self.begun.take() {
-            Some((beginner, submission)) if self.owned => beginner.leave(submission, remains),
-            Some((beginner, submission)) => {
-                // The window may take its image back right after this. If the
-                // device is lost, the work is over, too.
-                let _ = beginner.wait(submission, None);
-            }
-            None => {}
+        // (The images of windows have it from work that uses them.)
+        if let Some((beginner, submission)) = self.begun.take() {
+            beginner.leave(submission, remains);
         }
     }
 }
@@ -841,7 +844,7 @@ impl Backend for VulkanBackend {
         window: raw_window_handle::RawWindowHandle,
     ) -> Result<Box<dyn super::SurfaceObject>> {
         // SAFETY: passed on to the caller.
-        Ok(Box::new(unsafe { surface::VulkanSurface::new(&self.beginner, display, window) }?))
+        Ok(Box::new(unsafe { surface::VulkanSurface::new(&self.context, display, window) }?))
     }
 
     fn as_any(&self) -> &dyn Any {

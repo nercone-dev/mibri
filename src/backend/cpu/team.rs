@@ -48,6 +48,11 @@ struct Call {
 impl Call {
     const HELPER: u64 = 1 << 32;
 
+    /// Whether somebody is invited who has not come yet.
+    fn has_invitations(&self) -> bool {
+        !self.state.load(Ordering::SeqCst).is_multiple_of(Self::HELPER)
+    }
+
     /// Accepts an invitation, if there is one, and helps.
     fn join(&self) -> bool {
         let mut state = self.state.load(Ordering::Relaxed);
@@ -112,10 +117,38 @@ impl Call {
     }
 }
 
+/// How long a thread that has nothing to do looks for work before it sleeps.
+///
+/// That pays where work follows soon, and only heats the processor where it does not: a
+/// program that does a little sixty times a second would spend most of its time on looking. So
+/// this is learned from how long it took until work came.
+struct Patience(Duration);
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self(Shared::AWAKE)
+    }
+}
+
+impl Patience {
+    /// Work came after this time, whether the thread was awake or not. It stays awake for a
+    /// few times as long, if it would sleep for less than that is worth.
+    fn found_after(&mut self, time: Duration) {
+        if time < Shared::AWAKE {
+            self.0 = self.0.max(time * 4).min(Shared::AWAKE);
+        }
+    }
+
+    /// It looked in vain.
+    fn found_nothing(&mut self) {
+        self.0 /= 2;
+    }
+}
+
 impl Shared {
     /// Leaders that can have help at the same time. One more works alone.
     const CALLS: usize = 8;
-    /// How long a thread looks for work before it sleeps.
+    /// How long a thread looks for work before it sleeps, at most ([`Patience`]).
     const AWAKE: Duration = Duration::from_micros(100);
     /// How often it looks before it looks at the clock.
     const ROUNDS: u32 = 64;
@@ -127,20 +160,31 @@ impl Shared {
 
     fn work(&self) {
         let _mode = FloatMode::usual();
-        let mut idle_since = Instant::now();
+        let mut patience = Patience::default();
+        // Since when there was no work, until some came, and since when it looks for some.
+        let mut idle_since = None;
+        let mut awake_since = Instant::now();
         let mut rounds = 0u32;
         while !self.closed.load(Ordering::Relaxed) {
-            if self.join_any() {
-                idle_since = Instant::now();
-                continue;
+            // (The clock is only asked where something changes.)
+            if self.calls.iter().any(Call::has_invitations) {
+                if let Some(since) = idle_since.take() {
+                    patience.found_after(Instant::now() - since);
+                }
+                if self.join_any() {
+                    awake_since = Instant::now();
+                    idle_since = Some(awake_since);
+                    continue;
+                }
             }
             rounds = rounds.wrapping_add(1);
-            if !rounds.is_multiple_of(Self::ROUNDS) || idle_since.elapsed() < Self::AWAKE {
+            if !rounds.is_multiple_of(Self::ROUNDS) || awake_since.elapsed() < patience.0 {
                 std::hint::spin_loop();
                 continue;
             }
+            patience.found_nothing();
             self.sleep();
-            idle_since = Instant::now();
+            awake_since = Instant::now();
         }
     }
 
@@ -149,7 +193,7 @@ impl Shared {
         // Either this sees an invitation, or who invites sees this thread: both
         // write before they read.
         self.sleeping.fetch_add(1, Ordering::SeqCst);
-        let is_invited = || self.calls.iter().any(|call| call.state.load(Ordering::SeqCst) % Call::HELPER != 0);
+        let is_invited = || self.calls.iter().any(Call::has_invitations);
         if !is_invited() && !self.closed.load(Ordering::SeqCst) {
             drop(self.invited.wait(guard).unwrap_or_else(PoisonError::into_inner));
         }
@@ -288,6 +332,25 @@ mod tests {
                 std::thread::sleep(Shared::AWAKE * 20);
             }
         }
+    }
+
+    #[test]
+    fn threads_stay_awake_only_where_work_follows() {
+        let mut patience = Patience::default();
+        // Nothing comes soon, again and again: hardly any time is spent on looking.
+        for _ in 0..10 {
+            patience.found_nothing();
+            patience.found_after(Shared::AWAKE * 50);
+        }
+        assert!(patience.0 < Shared::AWAKE / 100, "{:?}", patience.0);
+        // Once work follows closely, they look for longer than it takes to come, also if one
+        // of them looked in vain in between.
+        let gap = Shared::AWAKE / 10;
+        patience.found_after(gap);
+        patience.found_nothing();
+        assert!(patience.0 > gap && patience.0 <= Shared::AWAKE, "{:?}", patience.0);
+        patience.found_after(Shared::AWAKE * 9 / 10);
+        assert_eq!(patience.0, Shared::AWAKE);
     }
 
     #[test]

@@ -239,3 +239,19 @@ fn engines_choose_the_device() {
         }
     }
 }
+
+/// Asked for one backend or for all, the devices are the same, and drivers that draw on the
+/// processor come last.
+#[test]
+fn devices_are_listed_by_backend() {
+    let all = Device::list();
+    for backend in BackendKind::ALL {
+        let of_backend: Vec<_> = all.iter().filter(|info| info.backend == backend).map(|info| info.index).collect();
+        let asked = Device::list_of(backend);
+        assert!(asked.iter().all(|info| info.backend == backend));
+        assert_eq!(asked.iter().map(|info| info.index).collect::<Vec<_>>(), of_backend, "{backend}");
+    }
+    let is_software = |info: &mibri::DeviceInfo| info.kind == mibri::DeviceKind::Software;
+    assert!(all.is_sorted_by_key(is_software), "{all:?}");
+    assert!(all.iter().filter(|info| !is_software(info)).is_sorted_by_key(|info| info.backend == BackendKind::CPU));
+}
