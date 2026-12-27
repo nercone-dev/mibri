@@ -4,7 +4,7 @@ members = [".", "crates/mibri-macros", "examples/benchmark", "examples/window"]
 default-members = [".", "crates/mibri-macros"]
 
 [workspace.package]
-version = "0.6.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -49,7 +49,7 @@ surface = ["dep:raw-window-handle", "dep:objc2-quartz-core", "dep:objc2-core-fou
 
 [dependencies]
 # (Just this version: macros write calls of what is no interface for anybody else.)
-mibri-macros = { path = "crates/mibri-macros", version = "=0.6.0" }
+mibri-macros = { path = "crates/mibri-macros", version = "=1.0.0" }
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 half = { version = "2.7", features = ["bytemuck"] }
 raw-window-handle = { version = "0.6", optional = true }
