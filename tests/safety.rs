@@ -138,6 +138,12 @@ fn barriers_that_some_miss_are_reported_on_the_processor() {
         let device = &other(device);
         let (places, out) = (device.buffer_from(&[5u32]).unwrap(), device.buffer::<u32>(8).unwrap());
         let fence = device.run(uneven(&places, &out), 64).unwrap();
+        // Work that comes after it has nothing to do with that.
+        let (marks, queue) = (device.buffer::<u32>(8).unwrap(), device.queue(QueueKind::Compute).unwrap());
+        let mut commands = queue.commands();
+        commands.wait_for(&fence).dispatch(mark(&marks), 8).unwrap();
+        commands.submit().unwrap().wait().unwrap();
+        assert_eq!(marks.read().unwrap(), [1; 8]);
         assert!(fence.wait().is_err());
         assert!(device.wait().is_err());
     });
@@ -617,5 +623,73 @@ fn extremes_of_no_numbers() {
             return;
         }
         assert!(result.iter().all(|value| value.is_nan()), "{result:?}");
+    });
+}
+
+/// More aligned for the host than any device needs.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, KernelType)]
+struct Wide {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+/// Buffers hold what they are asked to, wherever that lies for the host.
+#[test]
+fn elements_need_not_be_aligned_for_the_host() {
+    Devices::each(|device| {
+        let numbers: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        for location in [MemoryLocation::Device, MemoryLocation::HostRead, MemoryLocation::HostWrite] {
+            let buffer = device.buffer_in::<f32>(16, location).unwrap();
+            buffer.write(&numbers).unwrap();
+            let wide = buffer.slice(1..9).cast::<Wide>().unwrap();
+            let expected = [Wide { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }, Wide { x: 5.0, y: 6.0, z: 7.0, w: 8.0 }];
+            assert_eq!(wide.read().unwrap(), expected);
+            wide.write(&[expected[1]]).unwrap();
+            assert_eq!(buffer.read().unwrap()[..6], [0.0, 5.0, 6.0, 7.0, 8.0, 5.0]);
+        }
+    });
+}
+
+#[kernel]
+fn strides(from: &[u32], pairs: &[UInt2], start: u32, out: &mut [u32], back: &mut [u32]) {
+    let i = Global::id().x;
+    out[i * 3] = from[i * 2 + start];
+    out[i * 3 + 1] = pairs[i + start].y;
+    out[i * 3 + 2] = from[start - i];
+    back[i * 2 + start] = i + 1;
+}
+
+/// A row of lanes may begin inside of a buffer and end outside, or go once around
+/// all numbers there are.
+#[test]
+fn strides_are_checked_in_every_lane() {
+    Devices::each(|device| {
+        const COUNT: u32 = 64;
+        let numbers: Vec<u32> = (0..100).map(|i| i * 7 + 1).collect();
+        let from = device.buffer_from(&numbers).unwrap();
+        let pairs = from.cast::<UInt2>().unwrap();
+        let get = |index: u32| numbers.get(index as usize).copied().unwrap_or(0);
+        for start in [0, 1, 37, 90, 99, 100, u32::MAX, u32::MAX - 6, u32::MAX - 63, 1 << 31] {
+            let out = device.buffer::<u32>(COUNT as usize * 3).unwrap();
+            let guarded = device.buffer_from(&[0u32; 120]).unwrap();
+            device.run(strides(&from, &pairs, start, &out, &guarded.slice(10..110)), COUNT).unwrap();
+            let expected = (0..COUNT).flat_map(|i| {
+                let (double, single) = ((i * 2).wrapping_add(start), i.wrapping_add(start));
+                let second = if single < 50 { get(single * 2 + 1) } else { 0 };
+                [get(double), second, get(start.wrapping_sub(i))]
+            });
+            assert_eq!(out.read().unwrap(), expected.collect::<Vec<_>>(), "from {start}");
+            let mut written = [0u32; 120];
+            for i in 0..COUNT {
+                let index = (i * 2).wrapping_add(start);
+                if index < 100 {
+                    written[index as usize + 10] = i + 1;
+                }
+            }
+            assert_eq!(guarded.read().unwrap(), written, "from {start}");
+        }
     });
 }

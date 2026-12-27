@@ -1,7 +1,7 @@
 //! Values as scalars, and as vectors of all lanes.
 
 use super::super::super::analysis::Shape;
-use super::{Data, Emitter, Width};
+use super::{Data, Emitter, Span, Width};
 use crate::ir::*;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 
@@ -102,6 +102,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
         } else {
             data
         };
+        if let Data::Kept(_, variables) = &data {
+            // It is there from now on.
+            let span = Span { first: 0, ..self.uses.values[id.0 as usize] };
+            self.spans.extend(variables.iter().map(|variable| (variable.as_u32(), span)));
+        }
         self.values[id.0 as usize] = Some(data);
     }
 

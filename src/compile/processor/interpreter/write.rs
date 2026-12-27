@@ -9,7 +9,7 @@ use super::{Compute, Interpreter, Known, Slot, Start, Step};
 use crate::ir::*;
 use lifetimes::Lifetimes;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Where a jump goes, by its number in [`Writer::labels`].
 #[derive(Clone, Copy)]
@@ -61,6 +61,9 @@ pub(super) struct Writer<'a> {
     parameters: HashMap<u32, Slot>,
     builtins: HashMap<Builtin, Slot>,
     values: Vec<Option<Slot>>,
+    /// Rows that hold the same in every workgroup, and are written before the
+    /// first.
+    steady: HashSet<Slot>,
     /// The row of each variable, or the address of the array.
     locals: Vec<Slot>,
     /// Addresses of shared arrays.
@@ -99,6 +102,7 @@ impl<'a> Writer<'a> {
             parameters: HashMap::new(),
             builtins: HashMap::new(),
             values: vec![None; kernel.values.len()],
+            steady: HashSet::new(),
             locals: Vec::new(),
             shared: Vec::new(),
             tiles: Vec::new(),
@@ -185,6 +189,7 @@ impl<'a> Writer<'a> {
         let slot = self.new_slot(size);
         self.fixed.push(Step::Fill { to: slot, size, bits });
         self.constants.insert((size, bits), slot);
+        self.steady.insert(slot);
         slot
     }
 
@@ -208,6 +213,7 @@ impl<'a> Writer<'a> {
         let (slot, mask) = (self.new_slot(8), self.alive);
         self.fixed.push(Step::Load { run: Memory::load(Scalar::U64), to: slot, mask, place });
         self.parameters.insert(index, slot);
+        self.steady.insert(slot);
         slot
     }
 
@@ -311,7 +317,6 @@ impl<'a> Writer<'a> {
 
     fn operation(&mut self, id: ValueID, op: &Op, expiring: &mut Expiring) -> Result<(), String> {
         let scalar = self.kernel.scalar(id);
-        let same = self.analysis.shape(id) == Shape::Uniform;
         // What is there already.
         let known = match op {
             Op::Constant(constant) => {
@@ -328,7 +333,37 @@ impl<'a> Writer<'a> {
             self.values[id.0 as usize] = known;
             return Ok(());
         }
+        if self.is_steady(op) {
+            // It is never free again, as nobody writes it a second time.
+            let to = self.new_slot(Operations::held_size(scalar));
+            self.values[id.0 as usize] = Some(to);
+            self.steady.insert(to);
+            let before = self.steps.len();
+            let result = self.work_out(id, op, to);
+            self.fixed.extend(self.steps.drain(before..));
+            return result;
+        }
         let to = self.define(id, expiring);
+        self.work_out(id, op, to)
+    }
+
+    /// Whether an operation gives the same in every workgroup.
+    fn is_steady(&self, op: &Op) -> bool {
+        /// Rows of a context that are kept for this, at most.
+        const MOST: usize = 1024;
+        // (The builtins that are not there already differ.)
+        if !op.is_pure() || matches!(op, Op::Builtin(_)) {
+            return false;
+        }
+        let (mut is_steady, mut op) = (self.steady.len() < MOST, *op);
+        op.operands(&mut |value| is_steady &= self.steady.contains(&self.value(*value)));
+        is_steady
+    }
+
+    /// Writes the steps for an operation whose result is not there yet.
+    fn work_out(&mut self, id: ValueID, op: &Op, to: Slot) -> Result<(), String> {
+        let scalar = self.kernel.scalar(id);
+        let same = self.analysis.shape(id) == Shape::Uniform;
         let mask = self.active;
         let (run, from): (Compute, &[ValueID]) = match op {
             Op::Unary(op, a) => (Operations::unary(*op, scalar, same), &[*a]),
@@ -430,6 +465,7 @@ impl<'a> Writer<'a> {
         let to = self.new_slot(4);
         self.fixed.push(Step::Know { to, what });
         self.builtins.insert(builtin, to);
+        self.steady.insert(to);
         Some(to)
     }
 }

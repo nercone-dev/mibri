@@ -166,6 +166,11 @@ impl Backend for CPUBackend {
     }
 
     unsafe fn import(&self, pointer: NonNull<u8>, size: u64) -> Result<Arc<dyn Allocation>> {
+        /// Pages have at least this size everywhere.
+        const PAGE: u64 = 4096;
+        if !(pointer.addr().get() as u64).is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) {
+            return Err(Error::Invalid("imported memory must start and end at a page".to_owned()));
+        }
         // SAFETY: passed on to the caller.
         Ok(Arc::new(unsafe { HostAllocation::import(pointer, size) }))
     }

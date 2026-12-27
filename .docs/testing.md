@@ -88,12 +88,19 @@ The same works for `i686-unknown-linux-musl`, `riscv64gc-unknown-linux-musl`, `p
 | Android | Push the test programs to `/data/local/tmp` with `adb` and run them there, with `TMPDIR` set to it |
 | WebAssembly | `wasm32-wasip1` in Node.js (`node:wasi`). Tests that need threads or files fail |
 
+Validation layers stop at the first thing they do not know. Layers older than `VK_KHR_shader_fma` say of each kernel
+that it has an unknown capability, and nothing else: leave the extension out of `Abilities::extensions` once to see the
+rest.
+
 32-bit programs run out of addresses when many tests open devices at the same time. Mesa's llvmpipe
 then gives pointers that lead nowhere, and the program crashes: use `RUST_TEST_THREADS=2`.
 
 Comparing the engines of the CPU backend finds more than either alone. Random kernels with nested
 loops, `break`, `return`, arrays, barriers and operations of subgroups (about 1,200, with 4 to 32 lanes, on AArch64, AVX2 and
-SSE2) gave the same results before compiled kernels were first released.
+SSE2) gave the same results before compiled kernels were first released. Later 70,000 of all types against a simple
+interpreter of the representation found one difference, and 1,200 on Metal two faults of Apple's compiler. Take care with
+random kernels on a GPU that shows a desktop: one of some thousands, whose loops all had ends, stopped an RX 9060 XT with RADV, and
+the driver had to reset it. Which one, and why, is not known.
 
 ## What was learned
 

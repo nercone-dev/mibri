@@ -15,7 +15,7 @@ pub enum Error {
     /// of the driver.
     Compile { backend: BackendKind, kernel: String, message: String },
     /// The device has no room for so many bytes. Zero if it does not say for how
-    /// many.
+    /// many, or if it is the number of textures or samplers that is too large.
     OutOfMemory { bytes: u64 },
     /// A function was used in a way it does not support.
     Invalid(String),
@@ -37,7 +37,9 @@ impl fmt::Display for Error {
             Self::Unavailable(message) => write!(f, "unavailable: {message}"),
             Self::Kernel(message) => write!(f, "invalid kernel: {message}"),
             Self::Compile { backend, kernel, message } => write!(f, "{backend} cannot compile {kernel}: {message}"),
-            Self::OutOfMemory { bytes: 0 } => f.write_str("out of device memory"),
+            Self::OutOfMemory { bytes: 0 } => {
+                f.write_str("out of device memory, or of room for more textures or samplers")
+            }
             Self::OutOfMemory { bytes } => write!(f, "out of device memory while allocating {bytes} bytes"),
             Self::Invalid(message) => write!(f, "invalid use: {message}"),
             Self::Driver { backend, message } => write!(f, "{backend} failed: {message}"),

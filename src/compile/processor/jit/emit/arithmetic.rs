@@ -143,6 +143,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     let a = self.varying(*a);
                     return a.iter().map(|a| self.shift(scalar, *op, *a, amount)).collect();
                 }
+                let is_division = matches!(op, BinaryOp::Div | BinaryOp::Rem) && scalar == Scalar::U32;
+                if is_division
+                    && width == Width::Vector
+                    && let Some(divisor) = self.analysis.constant(*b).map(|b| b.bits as u32)
+                    && divisor > 1
+                {
+                    let a = self.varying(*a);
+                    return a.iter().map(|a| self.divide_by(*a, divisor, *op == BinaryOp::Rem)).collect();
+                }
                 let (a, b) = (self.operand(width, *a), self.operand(width, *b));
                 self.binary(width, scalar, *op, &a, &b)
             }
@@ -202,6 +211,31 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             _ => unreachable!("not a pure operation"),
         }
+    }
+
+    /// Divides a vector of `u32` by a number from 2 on, or gives what is left. There
+    /// are no vector instructions for this: it is multiplied by the inverse
+    /// (Granlund and Montgomery, Division by Invariant Integers using
+    /// Multiplication, 1994).
+    fn divide_by(&mut self, value: Value, divisor: u32, is_rest: bool) -> Value {
+        // The divisor lies above 2^(bits - 1), and at or below 2^bits. The inverse has a
+        // bit more than fits, which stands for the sum below.
+        let bits = u32::BITS - (divisor - 1).leading_zeros();
+        let inverse = ((((1u64 << bits) - divisor as u64) << 32) / divisor as u64 + 1) as u32;
+        let inverse = self.b.ins().iconst(types::I32, inverse as i64);
+        let inverse = self.b.ins().splat(types::I32X4, inverse);
+        let product = self.binary_part(Width::Vector, Scalar::U32, BinaryOp::MulHigh, inverse, value);
+        let rest = self.b.ins().isub(value, product);
+        let half = self.b.ins().ushr_imm_s(rest, 1);
+        let sum = self.b.ins().iadd(product, half);
+        let quotient = self.b.ins().ushr_imm_s(sum, bits as i64 - 1);
+        if !is_rest {
+            return quotient;
+        }
+        let divisor = self.b.ins().iconst(types::I32, divisor as i64);
+        let divisor = self.b.ins().splat(types::I32X4, divisor);
+        let whole = self.b.ins().imul(quotient, divisor);
+        self.b.ins().isub(value, whole)
     }
 
     fn on_host(&mut self, width: Width, scalar: Scalar, address: usize, operands: &[&[Value]]) -> Vec<Value> {

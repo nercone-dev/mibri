@@ -308,6 +308,9 @@ impl<'a> Validator<'a> {
                 if self.kernel.stage != Stage::Compute {
                     return Err("shaders cannot write to buffers".to_owned());
                 }
+                if matches!(op, Op::Atomic { op, .. } if !op.accepts(result)) {
+                    return Err(format!("{op:?} of {result:?}"));
+                }
                 self.expect(*value, result)?;
                 if let Op::CompareExchange { expected, .. } = op {
                     self.expect(*expected, result)?;

@@ -29,12 +29,26 @@ unsafe impl Send for Freed {}
 #[derive(Default)]
 struct Waste {
     memory: Vec<Freed>,
+    /// Bytes of all of it.
+    size: u64,
     closed: bool,
 }
 
 impl Waste {
-    fn bytes(&self) -> u64 {
-        self.memory.iter().map(|freed| freed.size).sum()
+    fn push(&mut self, freed: Freed) {
+        self.size += freed.size;
+        self.memory.push(freed);
+    }
+
+    fn take(&mut self, index: usize) -> Freed {
+        let freed = self.memory.swap_remove(index);
+        self.size -= freed.size;
+        freed
+    }
+
+    fn take_all(&mut self) -> Vec<Freed> {
+        self.size = 0;
+        std::mem::take(&mut self.memory)
     }
 }
 
@@ -81,19 +95,17 @@ impl Yard {
         if !self.is_idle() {
             return false;
         }
-        let memory = std::mem::take(&mut Lock::get(&self.waste).memory);
+        let memory = Lock::get(&self.waste).take_all();
         memory.into_iter().for_each(|freed| self.device.free(freed));
         true
     }
 
     /// Frees everything, however long the driver waits for that.
-    fn free_now(&self) -> bool {
+    fn free_now(&self) {
         // (Also what another thread frees now is there then.)
         let _one = Lock::get(&self.freeing);
-        let memory = std::mem::take(&mut Lock::get(&self.waste).memory);
-        let any = !memory.is_empty();
+        let memory = Lock::get(&self.waste).take_all();
         memory.into_iter().for_each(|freed| self.device.free(freed));
-        any
     }
 
     /// Waits for waste, and then for a moment without work.
@@ -146,15 +158,17 @@ impl Reclaimer {
             return self.yard.device.free(freed);
         }
         let mut waste = Lock::get(&self.yard.waste);
-        waste.memory.push(freed);
-        let is_much = waste.bytes() > self.yard.most;
+        // (Otherwise the thread looks already.)
+        let is_first = waste.memory.is_empty();
+        waste.push(freed);
+        let is_much = waste.size > self.yard.most;
         drop(waste);
         // At once if that keeps nobody waiting. The thread is for the rest only:
         // a program that ended meanwhile would take the driver away under it.
         if !self.yard.try_free() {
             if is_much {
                 self.yard.free_now();
-            } else {
+            } else if is_first {
                 self.yard.changed.notify_all();
             }
         }
@@ -166,7 +180,7 @@ impl Reclaimer {
         let fits =
             |freed: &Freed| freed.location == location && (size..=size.saturating_add(size / 8)).contains(&freed.size);
         let index = waste.memory.iter().position(fits)?;
-        Some(waste.memory.swap_remove(index))
+        Some(waste.take(index))
     }
 
     /// Bytes on the device that are about to be free.
@@ -211,8 +225,12 @@ impl StreamAllocation {
         let functions = device.functions()?;
         let allocate = |make: &mut dyn FnMut() -> c_int| {
             match make() {
-                // Dropped memory may still be on its way back.
-                StreamDriver::OUT_OF_MEMORY if reclaimer.yard.free_now() => device.check(make()),
+                // Dropped memory may still be on its way back, or another thread
+                // have freed some just now.
+                StreamDriver::OUT_OF_MEMORY => {
+                    reclaimer.yard.free_now();
+                    device.check(make())
+                }
                 code => device.check(code),
             }
             .map_err(|error| match error {

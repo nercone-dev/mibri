@@ -131,7 +131,7 @@ answer holds for the moment only, because other programs take and give memory, t
 
 Vulkan allows only some thousands of allocations, so there Mibri takes memory in
 blocks and divides them. A block is the driver's again when nothing in it is used any
-more, except for the last one, which is kept for what comes. The first block has 16 MiB, and each
+more, except for one, which is kept for what comes until memory is short. The first block has 16 MiB, and each
 is twice as large as the one before, up to `DeviceOptions::memory_block`, 256 MiB by default. Make
 it smaller if other programs should have freed memory back sooner. Buffers that are larger than the
 next block, or than half of the largest, get memory of their own.
@@ -258,9 +258,11 @@ Functions return `mibri::Error` when something is wrong with the arguments, the
 kernel or the device. Failures while work runs are reported by the fence and by `Device::wait`.
 Reading a buffer or texture that failed work should have written, or a copy of it, gives the error,
 too, once, unless something wrote there again. Reading anything else does not, so one part of a
-program does not get the errors of another.
+program does not get the errors of another. Work that waits for a fence runs also if the work before it
+failed.
 
-`Error::OutOfMemory` comes after Mibri has given back what it could; free something or do with less.
+`Error::OutOfMemory` comes after Mibri has given back what it could; free something or do with less. It is
+also what comes when a device has no place for one more texture or sampler.
 After `Error::DeviceLost` nothing works with that device any more: open it again and make the buffers
 and textures anew. Vulkan, CUDA and HIP tell it apart from other failures (`Error::Driver`). Mistakes in Rust code that no input can cause, such as a slice outside of a
 buffer, panic as they do for Rust's own slices.

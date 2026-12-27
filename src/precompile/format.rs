@@ -93,6 +93,8 @@ impl Format {
             "-ffp-contract=off".to_owned(),
             // Buffers can be seen as elements of several types.
             "-fno-strict-aliasing".to_owned(),
+            // Casts of floats to integers have a result for every number.
+            "-fno-strict-float-cast-overflow".to_owned(),
             // C++ lets compilers believe that loops end. This one would take
             // `while i >= x.len() {}` for a proof that `i` is inside of `x`,
             // and leave out the check that comes after it.

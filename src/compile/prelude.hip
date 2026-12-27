@@ -15,35 +15,16 @@ __device__ __forceinline__ uint mibri_local_index() {
 
 __device__ __forceinline__ uint mibri_lane() { return mibri_local_index() % MIBRI_LANES; }
 
-template <typename T>
-struct MibriLimits;
-#define MIBRI_LIMITS(type, low, high) \
-  template <>                         \
-  struct MibriLimits<type> {          \
-    static constexpr type min = low;  \
-    static constexpr type max = high; \
-  };
-MIBRI_LIMITS(signed char, -128, 127)
-MIBRI_LIMITS(uchar, 0, 255)
-MIBRI_LIMITS(short, -32768, 32767)
-MIBRI_LIMITS(ushort, 0, 65535)
-MIBRI_LIMITS(int, -2147483647 - 1, 2147483647)
-MIBRI_LIMITS(uint, 0, 4294967295u)
-MIBRI_LIMITS(mibri_long, -9223372036854775807ll - 1ll, 9223372036854775807ll)
-MIBRI_LIMITS(mibri_ulong, 0, 18446744073709551615ull)
-
-// Converts as Rust's `as`: beyond the limits it gives the limit, for NaN zero.
+// Converts as Rust's `as`: beyond the limits it gives the limit, for NaN zero. The
+// compiler is told (`-fno-strict-float-cast-overflow`) to do just that.
 template <typename T, typename F>
 __device__ __forceinline__ T mibri_saturate(F x) {
-  if (x != x) return T(0);
-  if (x <= F(MibriLimits<T>::min)) return MibriLimits<T>::min;
-  if (x >= F(MibriLimits<T>::max)) return MibriLimits<T>::max;
   return T(x);
 }
 
 template <typename T>
 __device__ __forceinline__ T mibri_saturate(mibri_half x) {
-  return mibri_saturate<T, float>(float(x));
+  return T(float(x));
 }
 
 __device__ __forceinline__ uint mibri_count_ones(uint x) { return __builtin_popcount(x); }

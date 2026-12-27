@@ -2,7 +2,7 @@
 
 use super::super::{Allocation, Command, GroupCount, QueueObject};
 use super::StreamProgram;
-use super::driver::{StreamDevice, StreamDriver};
+use super::driver::{StreamDevice, StreamDriver, StreamFunctions};
 use super::memory::{Reclaimer, StreamAllocation};
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Event {
     pub(super) device: StreamDevice,
     event: *mut c_void,
+    /// Since when the driver cannot say whether it is done.
+    silent: Mutex<Option<Instant>>,
 }
 
 // SAFETY: events can be used from any thread.
@@ -27,20 +29,35 @@ unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
+    /// How long a driver may fail to answer before that counts as the end.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
     fn new(device: StreamDevice) -> Result<Self> {
         const DISABLE_TIMING: c_uint = 2;
         let mut event = null_mut();
         // SAFETY: writes one pointer.
         device.check(unsafe { (device.functions()?.create_event)(&mut event, DISABLE_TIMING) })?;
-        Ok(Self { device, event })
+        Ok(Self { device, event, silent: Mutex::default() })
     }
 
+    /// Only a lost device ends the work with an error. After any other the driver
+    /// could not say whether it is over, and what it uses must stay. (Not for
+    /// ever: nobody could end the program then.)
     pub(super) fn is_done(&self) -> Result<bool> {
         // SAFETY: the event was recorded.
-        match unsafe { (self.device.functions()?.query_event)(self.event) } {
-            StreamDriver::NOT_READY => Ok(false),
-            code => self.device.check(code).map(|()| true),
-        }
+        let asked = self.device.functions().map(|functions| unsafe { (functions.query_event)(self.event) });
+        let error = match asked {
+            Ok(0) => return Ok(true),
+            Ok(StreamDriver::NOT_READY) => {
+                Lock::get(&self.silent).take();
+                return Ok(false);
+            }
+            Ok(code) => self.device.driver.error(code),
+            Err(error) => error,
+        };
+        let since = *Lock::get(&self.silent).get_or_insert_with(Instant::now);
+        let is_over = matches!(error, Error::DeviceLost { .. }) || since.elapsed() >= Self::PATIENCE;
+        if is_over { Err(error) } else { Ok(false) }
     }
 
     /// Waits until it is done, or gives [`Error::Timeout`] at the deadline.
@@ -148,8 +165,14 @@ impl StreamQueue {
         }
     }
 
-    fn run(&self, command: &Command, room: &mut Option<StreamAllocation>) -> Result<()> {
-        let functions = self.device.functions()?;
+    /// `functions` are those of this device, and `words` memory for arguments.
+    fn run(
+        &self,
+        functions: &StreamFunctions,
+        command: &Command,
+        room: &mut Option<StreamAllocation>,
+        words: &mut Vec<u128>,
+    ) -> Result<()> {
         let failed = |message: &str| self.device.driver.failed(message);
         match command {
             // A stream does one thing after the other.
@@ -167,8 +190,9 @@ impl StreamQueue {
                 }
                 // The driver reads the block as the one parameter of the
                 // kernel, which has the alignment of 16 bytes.
-                let mut words = vec![0u128; arguments.len().div_ceil(16)];
-                bytemuck::cast_slice_mut::<u128, u8>(&mut words)[..arguments.len()].copy_from_slice(arguments);
+                words.clear();
+                words.resize(arguments.len().div_ceil(16), 0);
+                bytemuck::cast_slice_mut::<u128, u8>(words)[..arguments.len()].copy_from_slice(arguments);
                 let mut parameters = [words.as_ptr().cast_mut().cast::<c_void>()];
                 let [width, height, depth] = *workgroup;
                 // SAFETY: the block has the size the kernel was built for,
@@ -217,12 +241,17 @@ impl QueueObject for StreamQueue {
                         self.device.check(unsafe { (functions.wait_in_stream)(self.stream, event.event, 0) })?;
                     }
                 }
-                _ => fence.wait()?,
+                // (If it failed, those who read what it wrote get to know.)
+                _ => drop(fence.wait()),
             }
         }
         let mut room = Lock::get(&self.turn);
         let _open = self.reclaimer.yard.gate.read().unwrap_or_else(PoisonError::into_inner);
-        let result = commands.iter().try_for_each(|command| self.run(command, &mut room)).and_then(|()| self.mark());
+        let mut words = Vec::new();
+        let result = self.device.functions().and_then(|functions| {
+            commands.iter().try_for_each(|command| self.run(functions, command, &mut room, &mut words))?;
+            self.mark()
+        });
         let event = match result {
             Ok(event) => Arc::new(event),
             Err(error) => {

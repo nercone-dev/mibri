@@ -12,10 +12,10 @@ use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::memory::MemoryStatus;
 use crate::precompile::Format;
-use abilities::{Family, Later, ShaderFMAFeatures};
+use abilities::{Family, Later, ShaderFMAFeatures, UnifiedLayoutsFeatures};
 use ash::vk;
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// What memory is allocated for.
@@ -38,6 +38,9 @@ pub struct Context {
     /// Bytes the allocator takes from the driver at once.
     memory_block: u64,
     slots: Mutex<[Slots; 3]>,
+    /// Whether the device was found to be lost. The driver need not say so to
+    /// everyone who asks.
+    lost: AtomicBool,
     /// Where the code of kernels comes from.
     pub supply: Supply,
     /// Held shared while commands are submitted, and alone while a window
@@ -66,14 +69,24 @@ impl Context {
     pub fn error(result: vk::Result) -> Error {
         match result {
             // The frontend makes room, and tries again.
-            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
-                Error::OutOfMemory { bytes: 0 }
-            }
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+            | vk::Result::ERROR_TOO_MANY_OBJECTS => Error::OutOfMemory { bytes: 0 },
             vk::Result::ERROR_DEVICE_LOST => {
                 Error::DeviceLost { backend: BackendKind::Vulkan, message: result.to_string() }
             }
             _ => Self::failed(result.to_string()),
         }
+    }
+
+    /// Notes that the device is lost, and gives the error.
+    pub fn lose(&self) -> Error {
+        self.lost.store(true, Ordering::Release);
+        Self::error(vk::Result::ERROR_DEVICE_LOST)
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 
     pub fn failed(message: impl Into<String>) -> Error {
@@ -134,6 +147,8 @@ impl Context {
                 .shader_float64(info.float64)
                 .shader_storage_image_read_without_format(true)
                 .shader_storage_image_write_without_format(true)
+                .shader_sampled_image_array_dynamic_indexing(true)
+                .shader_storage_image_array_dynamic_indexing(true)
                 .draw_indirect_first_instance(info.indirect_draws)
                 .multi_draw_indirect(abilities.draws_at_once > 1)
                 .full_draw_index_uint32(abilities.full_indices);
@@ -172,6 +187,10 @@ impl Context {
                 vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
             let mut fma = ShaderFMAFeatures::default();
             [fma.float16, fma.float32, fma.float64] = options.fma.map(vk::Bool32::from);
+            let mut unified = UnifiedLayoutsFeatures::default();
+            unified.layouts = vk::TRUE;
+            #[cfg(feature = "surface")]
+            let mut fences = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
             let mut extensions = abilities.extensions.clone();
             if abilities.target.tiles.is_empty() {
                 extensions.remove(Abilities::MATRIX);
@@ -208,6 +227,13 @@ impl Context {
             if extensions.contains(Abilities::FMA) {
                 create = create.push_next(&mut fma);
             }
+            if abilities.unifies_layouts {
+                create = create.push_next(&mut unified);
+            }
+            #[cfg(feature = "surface")]
+            if abilities.tells_shown {
+                create = create.push_next(&mut fences);
+            }
             let mut device = functions.create_device(physical, &create, None).map_err(Self::error)?;
             if !abilities.is_1_3 {
                 device = Self::with_extensions(functions, &device);
@@ -233,6 +259,7 @@ impl Context {
                 memory_block: asked.memory_block.clamp(4 << 20, 256 << 20).next_multiple_of(4 << 20),
                 slots: Mutex::new(abilities.descriptors.map(Slots::new)),
                 images: RwLock::default(),
+                lost: AtomicBool::new(false),
                 kinds,
                 sharing: families.iter().map(|f| f.index).collect(),
                 families,
@@ -389,22 +416,6 @@ impl Context {
         self.families.iter().any(|f| f.index == family && f.copies_texels)
     }
 
-    /// Every queue, so that nothing is submitted while they are held.
-    #[cfg(feature = "surface")]
-    fn all_queues(&self) -> Vec<std::sync::MutexGuard<'_, vk::Queue>> {
-        self.families.iter().flat_map(|f| &f.queues).map(|queue| Lock::get(queue)).collect()
-    }
-
-    /// Waits for everything the device does.
-    #[cfg(feature = "surface")]
-    pub fn wait_idle(&self) {
-        let queues = self.all_queues();
-        // SAFETY: no other thread uses a queue now. If the device is lost
-        // there is nothing to wait for.
-        let _ = unsafe { self.device.device_wait_idle() };
-        drop(queues);
-    }
-
     pub fn allocate(&self, requirements: vk::MemoryRequirements, purpose: Purpose, resident: Resident) -> Result<Part> {
         let mut allocator = Lock::get(&self.allocator);
         let allocator = allocator.as_mut().ok_or_else(|| Self::failed("the device is closed"))?;
@@ -414,7 +425,8 @@ impl Context {
         let result = unsafe {
             match allocator.allocate(&self.device, requirements, purpose, resident, is_own) {
                 // There may be room for this, but not for a whole new block.
-                Err(Failure::OutOfMemory) if !is_own => {
+                // Nor may others go without what is kept for later.
+                Err(Failure::OutOfMemory) if allocator.trim(&self.device) || !is_own => {
                     allocator.allocate(&self.device, requirements, purpose, resident, true)
                 }
                 result => result,
@@ -462,6 +474,32 @@ impl Context {
         }
     }
 
+    /// Makes an allocation of the driver that is not for dividing.
+    pub fn import(&self, info: &vk::MemoryAllocateInfo<'_>) -> Result<vk::DeviceMemory> {
+        let full = Error::OutOfMemory { bytes: info.allocation_size };
+        let mut allocator = Lock::get(&self.allocator);
+        let allocator = allocator.as_mut().ok_or_else(|| Self::failed("the device is closed"))?;
+        allocator.enter().map_err(|_| full)?;
+        // SAFETY: the caller's structures are valid.
+        unsafe { self.device.allocate_memory(info, None) }.map_err(|error| {
+            allocator.leave();
+            Self::error(error)
+        })
+    }
+
+    /// Gives back what [`import`](Self::import) gave.
+    ///
+    /// # Safety
+    ///
+    /// Nothing uses the memory any more.
+    pub unsafe fn release(&self, memory: vk::DeviceMemory) {
+        // SAFETY: passed on to the caller.
+        unsafe { self.device.free_memory(memory, None) };
+        if let Some(allocator) = Lock::get(&self.allocator).as_mut() {
+            allocator.leave();
+        }
+    }
+
     /// Puts an image into the descriptor set and gives its number there.
     pub fn bind_image(&self, binding: u32, view: vk::ImageView, layout: vk::ImageLayout) -> Result<u32> {
         let ty = if binding == SPIRVWriter::STORAGE {
@@ -480,8 +518,8 @@ impl Context {
 
     fn bind(&self, binding: u32, ty: vk::DescriptorType, info: vk::DescriptorImageInfo) -> Result<u32> {
         let mut slots = Lock::get(&self.slots);
-        let full = || Self::failed("more textures or samplers than the device has descriptors for");
-        let slot = slots[binding as usize].take().ok_or_else(full)?;
+        // (Finished work may still hold some, which the frontend lets go of.)
+        let slot = slots[binding as usize].take().ok_or(Error::OutOfMemory { bytes: 0 })?;
         let infos = [info];
         let write = vk::WriteDescriptorSet::default()
             .dst_set(self.set)

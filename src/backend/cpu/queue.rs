@@ -3,12 +3,12 @@
 use super::float::FloatMode;
 use super::team::Team;
 use super::work::Worker;
-use crate::backend::{Command, QueueObject};
+use crate::backend::{Command, Failures, QueueObject};
 use crate::commands::Fence;
 use crate::device::Lock;
 use crate::error::{Error, Result};
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -30,14 +30,8 @@ struct Progress {
     is_running: bool,
     /// The last submission that is done, and those that failed.
     done: u64,
-    errors: HashMap<u64, Error>,
+    failures: Failures,
     is_closed: bool,
-}
-
-impl Progress {
-    fn outcome(&self, submission: u64) -> Result<()> {
-        self.errors.get(&submission).map_or(Ok(()), |error| Err(error.clone()))
-    }
 }
 
 /// Runs submissions one after the other, on a thread of its own or on one that
@@ -65,7 +59,9 @@ impl Jobs {
         let run = || {
             // The thread may be one of the program's.
             let _mode = FloatMode::usual();
-            job.waits.iter().try_for_each(Fence::wait)?;
+            // Only for the order. If one failed, those who read what it should have
+            // written get to know, and this may have nothing to do with it.
+            job.waits.iter().for_each(|fence| drop(fence.wait()));
             job.commands.iter().try_for_each(|command| Worker::run(&self.team, command))
         };
         // Who waits for the job would do so for ever if a panic ended this.
@@ -77,7 +73,7 @@ impl Jobs {
         progress.is_running = false;
         progress.done = job.submission;
         if let Err(error) = result {
-            progress.errors.insert(job.submission, error);
+            progress.failures.add(job.submission, error);
         }
         self.changed.notify_all();
         if !progress.pending.is_empty() {
@@ -115,7 +111,7 @@ impl CPUQueue {
         let jobs = Jobs { team, progress: Mutex::default(), arrived: Condvar::new(), changed: Condvar::new() };
         let jobs = Arc::new(jobs);
         let shared = jobs.clone();
-        let worker = std::thread::Builder::new().name("mibri-queue".to_owned()).spawn(move || shared.work()).ok();
+        let worker = Team::thread("mibri-queue".to_owned()).spawn(move || shared.work()).ok();
         Self { jobs, worker }
     }
 }
@@ -153,7 +149,7 @@ impl QueueObject for CPUQueue {
 
     fn is_done(&self, submission: u64) -> Result<bool> {
         let progress = Lock::get(&self.jobs.progress);
-        progress.outcome(submission)?;
+        progress.failures.check(submission)?;
         Ok(progress.done >= submission)
     }
 
@@ -161,7 +157,7 @@ impl QueueObject for CPUQueue {
         let mut progress = Lock::get(&self.jobs.progress);
         if progress.done >= submission {
             // (Without asking for the time, which not every system knows.)
-            return progress.outcome(submission);
+            return progress.failures.check(submission);
         }
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         while progress.done < submission {
@@ -179,7 +175,7 @@ impl QueueObject for CPUQueue {
             }
             progress = self.jobs.changed.wait_timeout(progress, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        progress.outcome(submission)
+        progress.failures.check(submission)
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -45,8 +45,8 @@ pub struct DeviceOptions {
     /// half of this size, get memory of their own.
     ///
     /// A block goes back to the driver when nothing in it is used any more,
-    /// except for the last one of each kind of memory, which is kept for what
-    /// comes. Small blocks go back sooner, large ones cost fewer allocations.
+    /// except for one of each kind of memory, which is kept for what comes until
+    /// memory is short. Small blocks go back sooner, large ones cost fewer allocations.
     /// The size is held to 4 to 256 MiB.
     pub memory_block: u64,
     /// Where compiled kernels are kept, so that they need not be compiled

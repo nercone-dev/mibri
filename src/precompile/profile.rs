@@ -80,7 +80,7 @@ impl Profile {
             own_math: false,
             fma: true,
             exact_fma: true,
-            reductions: Target::WORDS,
+            reductions: Target::UP_TO_WORDS,
             float_atomics: true,
             long_loops: false,
             tiles: Self::metal_tiles(matrix_units),

@@ -71,7 +71,7 @@ impl<T: Copy, const N: usize> Lanes<T, N> {
     {
         const { assert!(size_of::<T>() == size_of::<R>()) };
         // SAFETY: both are rows of numbers of one size, for which any bits are
-        // right: only for those there is `Reinterpret`.
+        // right, as `Reinterpret` says.
         unsafe { std::mem::transmute_copy(&self) }
     }
 

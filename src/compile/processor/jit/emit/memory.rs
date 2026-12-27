@@ -262,6 +262,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
     }
 
+    /// Steps from lane to lane that are taken for such, and not for small numbers
+    /// below zero.
+    const MOST_STEP: u32 = 1 << 20;
+
+    /// The address for each lane, if they grow by so many bytes.
+    fn strided_addresses(&mut self, place: Value, bytes: i64) -> Vec<Value> {
+        (0..self.lanes as i64).map(|lane| self.b.ins().iadd_imm_s(place, lane * bytes)).collect()
+    }
+
     /// Finds out how the lanes reach memory.
     pub(super) fn reach(&mut self, address: &Address, size: u32) -> Reach {
         let root = self.root(address);
@@ -289,6 +298,18 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     self.b.ins().icmp(IntCC::UnsignedLessThan, last, bound)
                 });
                 Reach::Row(self.element(address, *root, base, first), inside)
+            }
+            // (If the last lane is inside, and its index did not wrap, all are.)
+            Data::Linear(first, step) if step <= Self::MOST_STEP => {
+                let bound = match bound {
+                    Some(bound) => self.b.ins().uextend(types::I64, bound),
+                    None => self.b.ins().iconst(types::I64, 1 << 32),
+                };
+                let last = self.b.ins().uextend(types::I64, first);
+                let last = self.b.ins().iadd_imm_s(last, (self.lanes as i64 - 1) * step as i64);
+                let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, last, bound);
+                let bytes = step as i64 * address.stride as i64;
+                Reach::Strided(self.element(address, *root, base, first), bytes, Some(inside))
             }
             _ => Reach::Lanes,
         }
@@ -405,6 +426,18 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     |this| this.load_each(address, scalar),
                 ))
             }
+            Reach::Strided(place, bytes, inside) => {
+                let active = if address.bound.is_none() { self.all_active() } else { None };
+                let condition = self.condition(inside, active);
+                Data::Varying(self.fast_or_slow(
+                    condition,
+                    |this| {
+                        let places = this.strided_addresses(place, bytes);
+                        this.load_lanes(scalar, &places)
+                    },
+                    |this| this.load_each(address, scalar),
+                ))
+            }
             Reach::Lanes => Data::Varying(self.load_each(address, scalar)),
         }
     }
@@ -439,6 +472,23 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     |this| {
                         let parts = this.varying(value);
                         this.store_row(scalar, &parts, place);
+                        Vec::new()
+                    },
+                    |this| {
+                        this.store_each(address, value);
+                        Vec::new()
+                    },
+                );
+            }
+            (Reach::Strided(place, bytes, inside), _) => {
+                let active = self.all_active();
+                let condition = self.condition(inside, active);
+                self.fast_or_slow(
+                    condition,
+                    |this| {
+                        let parts = this.varying(value);
+                        let places = this.strided_addresses(place, bytes);
+                        this.store_lanes(scalar, &parts, &places);
                         Vec::new()
                     },
                     |this| {

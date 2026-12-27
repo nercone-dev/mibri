@@ -113,7 +113,8 @@ impl MetalBackend {
             let context = Context {
                 textures: Table::new(&device, Self::TEXTURES)?,
                 samplers: Table::new(&device, samplers)?,
-                fill: OnceLock::new(),
+                tools: OnceLock::new(),
+                listener: MTLSharedEventListener::new(),
                 supply: Supply::new(format, options),
                 device,
             };

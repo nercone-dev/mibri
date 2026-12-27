@@ -198,6 +198,12 @@ bounds. For the same reason the builder never gives a number twice, not even one
 thrown away. Plain `Expr`s need no such mark: whatever they name, their type and visibility are
 validated.
 
+What the branches of an `if` give goes to variables that know their type (`Merge::Slot`). Once the slot was a plain
+`PlaceBase`, which safe code can make of any element: a value of a larger type then wrote behind the end of a buffer.
+
+`Buffer` copies bytes, not elements: a structure with `repr(align)` has the alignment of the host, which its place in
+a buffer need not have.
+
 The arguments of every invocation are compared with the parameters its body took (kind, size and
 alignment of elements, access), also when the program was compiled before.
 

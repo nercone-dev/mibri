@@ -55,12 +55,12 @@ impl CUDABackend {
     }
 
     fn attribute(driver: &StreamDriver, index: usize, attribute: c_int) -> Result<u32> {
-        let mut value = 0;
+        let (mut value, device) = (0, driver.device(index)?);
         // SAFETY: the declaration follows `cuda.h`, and one number is written.
         unsafe {
             let function: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int =
                 driver.library.get(c"cuDeviceGetAttribute").map_err(Error::Unavailable)?;
-            driver.check(function(&mut value, attribute, index as c_int))?;
+            driver.check(function(&mut value, attribute, device))?;
         }
         Ok(value.max(0) as u32)
     }
@@ -117,12 +117,12 @@ impl CUDABackend {
         if let Some(context) = contexts.get(&index) {
             return Ok(*context as *mut c_void);
         }
-        let mut context = null_mut();
+        let (mut context, device) = (null_mut(), driver.device(index)?);
         // SAFETY: the declaration follows `cuda.h`, and one pointer is written.
         unsafe {
             let function: unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int =
                 driver.library.get(c"cuDevicePrimaryCtxRetain").map_err(Error::Unavailable)?;
-            driver.check(function(&mut context, index as c_int))?;
+            driver.check(function(&mut context, device))?;
         }
         contexts.insert(index, context as usize);
         Ok(context)

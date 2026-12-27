@@ -182,6 +182,13 @@ impl Memory {
                 }
             } else {
                 let (addresses, inside) = (place.addresses(registers), place.inside(registers, mask));
+                // Mostly all are, and then nobody has to ask for each.
+                if inside == [1; Interpreter::LANES] {
+                    for (lane, to) in to.iter_mut().enumerate() {
+                        *to = Place::pointer(addresses[lane]).cast::<T>().read().held();
+                    }
+                    return;
+                }
                 for (lane, to) in to.iter_mut().enumerate() {
                     let is_inside = inside[lane] != 0;
                     let value = is_inside.then(|| Place::pointer(addresses[lane]).cast::<T>().read().held());

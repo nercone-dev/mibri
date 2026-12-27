@@ -37,6 +37,7 @@ macro_rules! stream_functions {
 stream_functions! {
     initialize: c"cuInit", c"hipInit", (c_uint);
     device_count: c"cuDeviceGetCount", c"hipGetDeviceCount", (*mut c_int);
+    device: c"cuDeviceGet", c"hipDeviceGet", (*mut c_int, c_int);
     device_name: c"cuDeviceGetName", c"hipDeviceGetName", (*mut c_char, c_int, c_int);
     device_memory: c"cuDeviceTotalMem_v2", c"hipDeviceTotalMem", (*mut usize, c_int);
     memory_left: c"cuMemGetInfo_v2", c"hipMemGetInfo", (*mut usize, *mut usize);
@@ -94,8 +95,8 @@ impl StreamDriver {
     /// or failed in another way. From then on they refuse everything.
     ///
     /// The documentation of CUDA says so of all these. HIP has some of them, with
-    /// the same meaning.
-    const FAULTS: [c_int; 11] = [700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 721];
+    /// the same meaning. (226 is an error that the device kept from spreading.)
+    const FAULTS: [c_int; 12] = [226, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 721];
 
     /// The first of these libraries of a vendor that is there. `what` it is
     /// goes into the error. It is never unloaded: drivers have threads of
@@ -141,11 +142,14 @@ impl StreamDriver {
 
     /// Turns the result of a function into an error with the driver's words.
     pub fn check(&self, code: c_int) -> Result<()> {
-        match code {
-            0 => return Ok(()),
+        if code == 0 { Ok(()) } else { Err(self.error(code)) }
+    }
+
+    /// What a result other than zero means.
+    pub(super) fn error(&self, code: c_int) -> Error {
+        if code == Self::OUT_OF_MEMORY {
             // Whatever it was for. Who knows its size says so.
-            Self::OUT_OF_MEMORY => return Err(Error::OutOfMemory { bytes: 0 }),
-            _ => {}
+            return Error::OutOfMemory { bytes: 0 };
         }
         // SAFETY: both functions give a constant string for any number.
         let message = unsafe {
@@ -160,11 +164,11 @@ impl StreamDriver {
             if text.is_null() { "unknown error".into() } else { CStr::from_ptr(text).to_string_lossy() }
         };
         let message = format!("{message} ({code})");
-        Err(if Self::FAULTS.contains(&code) {
+        if Self::FAULTS.contains(&code) {
             Error::DeviceLost { backend: self.kind, message }
         } else {
             Error::Driver { backend: self.kind, message }
-        })
+        }
     }
 
     /// Loads a module, and says what CUDA's assembler finds wrong with it.
@@ -205,19 +209,29 @@ impl StreamDriver {
         if code == 0 { count.max(0) as usize } else { 0 }
     }
 
-    pub fn device_name(&self, device: usize) -> Result<String> {
+    /// What the driver calls a device, by its place in the list.
+    pub fn device(&self, index: usize) -> Result<c_int> {
+        let mut device = 0;
+        // SAFETY: writes one number.
+        self.check(unsafe { (self.functions.device)(&mut device, index as c_int) })?;
+        Ok(device)
+    }
+
+    pub fn device_name(&self, index: usize) -> Result<String> {
+        let device = self.device(index)?;
         let mut name = [0 as c_char; 256];
         // SAFETY: writes no more than the size it is given.
-        self.check(unsafe { (self.functions.device_name)(name.as_mut_ptr(), 256, device as c_int) })?;
+        self.check(unsafe { (self.functions.device_name)(name.as_mut_ptr(), 256, device) })?;
         name[255] = 0;
         // SAFETY: the last byte is zero.
         Ok(unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned())
     }
 
-    pub fn device_memory(&self, device: usize) -> Result<u64> {
+    pub fn device_memory(&self, index: usize) -> Result<u64> {
+        let device = self.device(index)?;
         let mut bytes = 0;
         // SAFETY: writes one number.
-        self.check(unsafe { (self.functions.device_memory)(&mut bytes, device as c_int) })?;
+        self.check(unsafe { (self.functions.device_memory)(&mut bytes, device) })?;
         Ok(bytes as u64)
     }
 }

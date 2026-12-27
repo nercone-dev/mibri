@@ -130,6 +130,41 @@ impl Operations {
         bits!(scalar, select)
     }
 
+    /// Takes lanes out of a mask, in place: those that are in the other one if
+    /// `is_there`, or else those that are not.
+    pub fn take(is_there: bool) -> Compute {
+        /// # Safety
+        ///
+        /// The slots hold masks, and are not the same.
+        unsafe fn run<const THERE: bool>(registers: Registers, to: Slot, [other, ..]: [Slot; 3]) {
+            // SAFETY: passed on to the caller.
+            unsafe {
+                let other = registers.row::<u8>(other);
+                for (to, other) in registers.row_mut::<u8>(to).iter_mut().zip(other) {
+                    *to &= other ^ THERE as u8;
+                }
+            }
+        }
+        if is_there { run::<true> } else { run::<false> }
+    }
+
+    /// Adds one to all lanes, in place.
+    pub fn increase(scalar: Scalar) -> Compute {
+        macro_rules! increase {
+            ($type:ty) => {{
+                /// # Safety
+                ///
+                /// The slot holds elements of this type.
+                unsafe fn run(registers: Registers, to: Slot, _: [Slot; 3]) {
+                    // SAFETY: passed on to the caller.
+                    unsafe { registers.row_mut::<$type>(to) }.iter_mut().for_each(|to| *to = to.wrapping_add(1));
+                }
+                run as Compute
+            }};
+        }
+        bits!(scalar, increase)
+    }
+
     /// Lanes of the first mask that are in the second one, too.
     pub fn both() -> Compute {
         lanes!(false, |a: u8, b: u8| -> u8 { a & b })

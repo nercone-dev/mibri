@@ -58,6 +58,10 @@ impl Target {
     /// for.
     pub const WORDS: &[Scalar] = &[Scalar::I32, Scalar::U32, Scalar::F32];
 
+    /// The same and smaller ones.
+    pub const UP_TO_WORDS: &[Scalar] =
+        &[Scalar::I8, Scalar::U8, Scalar::I16, Scalar::U16, Scalar::I32, Scalar::U32, Scalar::F16, Scalar::F32];
+
     /// Most workgroups of a size that the device starts at once.
     pub fn groups_at_once(&self, workgroup: [u32; 3]) -> [u32; 3] {
         std::array::from_fn(|axis| {

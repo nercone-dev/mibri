@@ -538,6 +538,8 @@ impl<'a> CWriter<'a> {
                 let from = self.kernel.scalar(*a);
                 if from.is_float() && scalar.is_integer() {
                     format!("mibri_saturate<{name}>({})", self.value(*a))
+                } else if self.metal() && from == Scalar::F32 && scalar == Scalar::F16 {
+                    format!("mibri_narrow({})", self.value(*a))
                 } else {
                     format!("({name}){}", self.value(*a))
                 }
@@ -694,7 +696,9 @@ impl<'a> CWriter<'a> {
             // knows them, also when it finds that out by itself. By a literal it
             // divides in another way.
             BinaryOp::Div | BinaryOp::Rem
-                if self.metal() && scalar == Scalar::U32 && !b.starts_with(|first: char| first.is_ascii_digit()) =>
+                if self.metal()
+                    && matches!(scalar, Scalar::U32 | Scalar::U64 | Scalar::I64)
+                    && !b.starts_with(|first: char| first.is_ascii_digit()) =>
             {
                 format!("mibri_{}({a}, {b})", if op == BinaryOp::Div { "divide" } else { "remainder" })
             }

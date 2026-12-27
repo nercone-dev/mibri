@@ -15,7 +15,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
             (SubgroupOp::Min, s) => Constant::integer(s, (1i128 << s.bits()) - 1),
             (SubgroupOp::Max, s) if s.is_signed() => Constant::integer(s, -(1i128 << (s.bits() - 1))),
             (SubgroupOp::And, s) => Constant::integer(s, -1),
-            (_, s) if s.is_float() => Constant::float(s, 0.0),
+            // (Zero would take the sign of a sum that is -0.0. Where there is nothing to
+            // add, the sum is 0.0.)
+            (SubgroupOp::ExclusiveAdd, s) if s.is_float() => Constant::float(s, 0.0),
+            (_, s) if s.is_float() => Constant::float(s, -0.0),
             (_, s) => Constant::integer(s, 0),
         };
         self.constant(constant)
@@ -101,8 +104,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let shuffled = sources.chunks(4).map(|sources| self.permute(scalar, &parts, sources));
             return Data::Varying(shuffled.collect());
         }
-        // Only a look into memory finds a lane by a number.
-        let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, self.lanes * 4, 4));
+        // Only a look into memory finds a lane by a number. (All shuffles share it, as
+        // nobody looks twice.)
+        let slot = match self.lookup {
+            Some(slot) => slot,
+            None => {
+                let data = StackSlotData::new(StackSlotKind::ExplicitSlot, self.lanes * 4, 4);
+                *self.lookup.insert(self.b.create_sized_stack_slot(data))
+            }
+        };
         for (index, part) in (0..).zip(&parts) {
             self.b.ins().stack_store(types::I64, *part, slot, index * 16);
         }

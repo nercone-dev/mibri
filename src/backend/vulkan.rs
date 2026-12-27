@@ -19,7 +19,7 @@ use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, 
 use allocator::{Part, Purpose};
 use ash::vk;
 use context::{Abilities, Context, Instance, Resident};
-use queue::VulkanQueue;
+use queue::{FrameUse, VulkanQueue};
 use std::any::Any;
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -170,7 +170,7 @@ impl VulkanAllocation {
                 .memory_type_index(ty)
                 .push_next(&mut import)
                 .push_next(&mut flags);
-            let memory = device.allocate_memory(&info, None).map_err(Context::error)?;
+            let memory = context.import(&info)?;
             allocation.memory = Memory::Host(memory);
             device.bind_buffer_memory(buffer, memory, 0).map_err(Context::error)?;
             let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
@@ -191,7 +191,7 @@ impl Drop for VulkanAllocation {
                         self.context.free(memory);
                     }
                 }
-                Memory::Host(memory) => self.context.device.free_memory(*memory, None),
+                Memory::Host(memory) => self.context.release(*memory),
             }
         }
     }
@@ -238,6 +238,8 @@ pub struct VulkanTexture {
     storage: Option<u32>,
     /// Whether the image went back to its window.
     gone: AtomicBool,
+    /// Work that uses the image, if it is a window's.
+    uses: Mutex<Vec<FrameUse>>,
 }
 
 impl VulkanTexture {
@@ -263,6 +265,7 @@ impl VulkanTexture {
             sampled: Vec::new(),
             storage: None,
             gone: AtomicBool::new(false),
+            uses: Mutex::default(),
         }
     }
 
@@ -631,8 +634,9 @@ impl Backend for VulkanBackend {
         if texture.usage.storage {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
-        // Targets are drawn to in a layout of their own, which can be faster.
-        let home = match (texture.usage.target && !texture.usage.storage, texture.samples) {
+        // Targets are drawn to in a layout of their own where that can be faster.
+        let has_own = texture.usage.target && !texture.usage.storage && !context.abilities.unifies_layouts;
+        let home = match (has_own, texture.samples) {
             (false, _) => vk::ImageLayout::GENERAL,
             (true, 1) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             (true, _) if texture.format.is_depth() => vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,

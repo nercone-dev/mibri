@@ -2,6 +2,7 @@
 
 use crate::backend::{Allocation, Command, Resource, TextureObject};
 use crate::ir::Access;
+use crate::texels::Texels;
 use crate::texture::{TextureMemory, TextureStorage};
 use std::ops::Range;
 use std::sync::Arc;
@@ -39,6 +40,17 @@ impl<'a> Place<'a> {
                 Self { id: Self::address(object), owner: Owner::Texture(object), start, end }
             }
             TextureStorage::Memory { texels, .. } => Self::memory(texels, 0, texels.size()),
+        }
+    }
+
+    /// One level of a texture, also where it is memory.
+    pub(super) fn level(texture: &'a TextureMemory, level: u32) -> Self {
+        match &texture.storage {
+            TextureStorage::Object(_) => Self::texture(texture, level..level + 1),
+            TextureStorage::Memory { texels, .. } => {
+                let start = Texels::layout(&texture.descriptor).1[level as usize];
+                Self::memory(texels, start, start + texture.descriptor.level_size(level))
+            }
         }
     }
 

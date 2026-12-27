@@ -160,6 +160,38 @@ mod documentation {
     /// # }
     /// ```
     ///
+    /// Nor on parts of an expression.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     let i = Global::id().x;
+    ///     out[i] = i.min(#[cfg(any())] 5);
+    /// }
+    /// ```
+    ///
+    /// What the branches of an `if` give goes to variables made for it only.
+    /// ```compile_fail,E0308
+    /// use mibri::kernel::Merge;
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     let place = Variable::base(&out.at(3u32));
+    ///     Merge::store(Vector([1u32.constant(); 4]), &place);
+    /// }
+    /// ```
+    ///
+    /// Arrays are not copied, also as a part of something else.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     let mut a = [0u32; 2];
+    ///     let (b, c) = (a, 1u32);
+    ///     out[0] = b[0] + c;
+    /// }
+    /// ```
+    ///
     /// Arrays are not copied by a `let`, and closures do not copy variables.
     /// ```compile_fail
     /// use mibri::prelude::*;

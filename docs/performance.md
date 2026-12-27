@@ -25,8 +25,8 @@ of them. What decides is mostly how a kernel uses memory.
   again.
 - **Use the algorithms.** `MatMul` uses the matrix units of the device. `Tile` gives
   kernels of your own the same units.
-- **Read into memory that you have.** `Buffer::read` makes a new vector each time, and the system takes
-  longer to give its pages than the copy takes. `Buffer::read_into` can be many times as fast.
+- **Read into memory that you have.** `Buffer::read` makes a new vector each time, and the system can take
+  longer to give its pages than the copy takes. `Buffer::read_into` can be several times as fast.
 - **Keep textures in one atlas or array, and draws in one call,** where nothing changes between
   them: instances cost next to nothing, a draw of its own about a microsecond.
 - **Measure after a second of work.** Graphics cards raise their clocks under load, and

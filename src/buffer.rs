@@ -1,4 +1,5 @@
 use crate::backend::Allocation;
+use crate::backend::host::HostMemory;
 use crate::commands::Fence;
 use crate::device::{Device, Lock};
 use crate::error::{Error, Result};
@@ -143,7 +144,10 @@ impl<T: Element> Buffer<T> {
         own < others + other.size() && others < own + self.size()
     }
 
-    /// Where the host sees the first element, if it does. Synchronizing with
+    /// Where the host sees the first element, if it does. It has the alignment
+    /// that the device needs, which is less than the host's where a structure
+    /// asks for more (`repr(align)`): such elements may have to be read with
+    /// [`read_unaligned`](NonNull::read_unaligned). Synchronizing with
     /// the device is up to the caller; [`write`](Self::write) and
     /// [`read`](Self::read) do it by themselves.
     pub fn mapped(&self) -> Option<NonNull<T>> {
@@ -165,8 +169,8 @@ impl<T: Element> Buffer<T> {
             && data.len() <= self.length
         {
             // SAFETY: the elements lie in the allocation, and while the device
-            // is idle nothing else uses them.
-            let copy = || unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.as_ptr(), data.len()) };
+            // is idle nothing else uses them. (Bytes: see `mapped`.)
+            let copy = || unsafe { HostMemory::copy(data.as_ptr().cast(), mapped.as_ptr().cast(), size_of_val(data)) };
             if self.device.activity().while_idle(&self.memory, copy).is_some() {
                 let end = self.offset + size_of_val(data) as u64;
                 self.device.activity().written(&self.memory, self.offset, end);
@@ -202,8 +206,9 @@ impl<T: Element> Buffer<T> {
     /// Gives the error of the last work that should have written them, if it
     /// failed. Reading them once more gives whatever is there.
     pub fn read(&self) -> Result<Vec<T>> {
-        let mut out = Vec::new();
+        let mut out: Vec<T> = Vec::new();
         out.try_reserve_exact(self.length).map_err(|_| Error::OutOfMemory { bytes: self.size() })?;
+        HostMemory::expect(out.as_mut_ptr().cast(), self.length * size_of::<T>());
         // SAFETY: the vector has room for all elements, and all are there once
         // this succeeds.
         unsafe {
@@ -235,15 +240,33 @@ impl<T: Element> Buffer<T> {
         // SAFETY: both hold as many elements from there on, and nothing writes
         // to them meanwhile.
         let copy = |from: NonNull<T>, start: usize, length: usize| unsafe {
-            std::ptr::copy_nonoverlapping(from.as_ptr(), out.add(start), length);
+            HostMemory::copy(from.as_ptr().cast(), out.add(start).cast(), length * size_of::<T>());
         };
+        // Memory of the device that is written to by the host is slow to read.
+        let is_slow = matches!(self.memory.location(), MemoryLocation::HostWrite | MemoryLocation::DeviceWrite);
+        let mapped = self.mapped().filter(|_| !is_slow);
+        let end = self.offset + (length * size_of::<T>()) as u64;
+        if mapped.is_none() && length <= Self::PIECE_LENGTH {
+            // After all work of this queue, so there is one thing to wait for.
+            let memory = self.device.results((length * size_of::<T>()) as u64)?;
+            let piece = Self::from_memory(&self.device, memory, length);
+            let mut commands = self.device.commands();
+            commands.copy(&self.slice(..length), &piece)?;
+            let copied = commands.submit()?.wait();
+            let activity = self.device.activity();
+            let lost = activity.check(&self.memory, self.offset, end);
+            // What was lost here was lost there, and nobody else reads this.
+            activity.written(&piece.memory, 0, piece.size());
+            lost.and(copied)?;
+            let mapped = piece.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))?;
+            copy(mapped, 0, length);
+            return Ok(());
+        }
         // Failures are for those who read what was to be written, or ask the
         // device or the fence.
         let _ = self.device.own_queue().settle();
-        let end = self.offset + (length * size_of::<T>()) as u64;
         self.device.activity().check(&self.memory, self.offset, end)?;
-        if let Some(mapped) = self.mapped()
-            && !matches!(self.memory.location(), MemoryLocation::HostWrite | MemoryLocation::DeviceWrite)
+        if let Some(mapped) = mapped
             && self.device.activity().while_idle(&self.memory, || copy(mapped, 0, length)).is_some()
         {
             return Ok(());

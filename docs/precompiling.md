@@ -114,7 +114,7 @@ without `jit`.
 ## Optimization
 
 Kernels for processors are compiled as a part of your crate. Without optimization they are slower than
-interpreted ones. Put them into a crate of their own, which is optimized always:
+interpreted ones, and large ones need megabytes of stack. Put them into a crate of their own, which is optimized always:
 
 ```toml
 # In the Cargo.toml of the workspace

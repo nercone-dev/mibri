@@ -184,7 +184,7 @@ fn sorted_pairs_keep_the_order_of_equal_keys() {
 struct Matrix;
 
 impl Matrix {
-    fn check_shapes(transposed: [bool; 2]) {
+    fn check_shapes<T: mibri::kernel::Float, O: mibri::kernel::Float>(transposed: [bool; 2], read: fn(O) -> f32) {
         Devices::each(|device| {
             for [rows, inner, columns] in [
                 [1, 1, 1],
@@ -209,9 +209,7 @@ impl Matrix {
                 let [a, b, c] = shape.strides;
                 let strided = shape.strides(a + 3, b + 1, c + 5).accumulate();
                 for shape in [shape, strided] {
-                    Self::check::<f32, f32>(device, shape, |v| v);
-                    Self::check::<f16, f32>(device, shape, |v| v);
-                    Self::check::<f16, f16>(device, shape, f16::to_f32);
+                    Self::check::<T, O>(device, shape, read);
                 }
             }
         });
@@ -260,26 +258,38 @@ impl Matrix {
     }
 }
 
-/// Tests of their own for each way the factors are stored, as compiling takes
-/// most of the time.
-#[test]
-fn matrix_products() {
-    Matrix::check_shapes([false, false]);
+/// Tests of their own for each way the factors are stored, and each type, as
+/// compiling takes most of the time and can be done at once.
+macro_rules! matrix_products {
+    ($($name:ident: $transposed:expr;)*) => {
+        $(
+            mod $name {
+                use super::*;
+
+                #[test]
+                fn of_singles() {
+                    Matrix::check_shapes::<f32, f32>($transposed, |value| value);
+                }
+
+                #[test]
+                fn of_halves_as_singles() {
+                    Matrix::check_shapes::<f16, f32>($transposed, |value| value);
+                }
+
+                #[test]
+                fn of_halves() {
+                    Matrix::check_shapes::<f16, f16>($transposed, f16::to_f32);
+                }
+            }
+        )*
+    };
 }
 
-#[test]
-fn matrix_products_with_a_transposed_left_factor() {
-    Matrix::check_shapes([true, false]);
-}
-
-#[test]
-fn matrix_products_with_a_transposed_right_factor() {
-    Matrix::check_shapes([false, true]);
-}
-
-#[test]
-fn matrix_products_with_both_factors_transposed() {
-    Matrix::check_shapes([true, true]);
+matrix_products! {
+    matrix_products: [false, false];
+    matrix_products_with_a_transposed_left_factor: [true, false];
+    matrix_products_with_a_transposed_right_factor: [false, true];
+    matrix_products_with_both_factors_transposed: [true, true];
 }
 
 #[test]

@@ -5,6 +5,7 @@ use super::losses::Losses;
 use crate::backend::{Allocation, Command, QueueObject};
 use crate::device::{Lock, QueueKind};
 use crate::error::{Error, Result};
+use crate::texture::TextureMemory;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -100,6 +101,12 @@ impl Activity {
         self.release_finished();
         let error = Lock::get(&self.losses).take(&Place::memory(memory, start, end));
         error.map_or(Ok(()), Err)
+    }
+
+    /// Notes that somebody was told that a level of a texture is lost.
+    pub fn told(&self, texture: &TextureMemory, level: u32) {
+        self.release_finished();
+        Lock::get(&self.losses).heal(&Place::level(texture, level));
     }
 
     /// Says that the host wrote these bytes, after all work that is done.

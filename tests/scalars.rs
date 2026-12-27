@@ -480,6 +480,8 @@ macro_rules! check_floats {
             } else {
                 b
             };
+            // (Some devices round the product, too.)
+            let fused = if Devices::is_exact($device) { 0.0 } else { 2.5 };
             let expected = [
                 (round(a + b), 0.0),
                 (round(a - b), 0.0),
@@ -495,7 +497,7 @@ macro_rules! check_floats {
                 (a.abs(), 0.0),
                 (-a, 0.0),
                 (round(a.abs().sqrt()), 2.5),
-                (round(a.mul_add(b, b)), 0.0),
+                (round(a.mul_add(b, b)), fused),
                 (
                     if a.is_nan() {
                         a
@@ -938,5 +940,200 @@ fn remainders_are_as_small_as_they_should_be() {
         device.run(index_by_remainder(u32::MAX - 127, &out), 32).unwrap();
         let expected = |i: u32| 100 + (u32::MAX - 127).checked_rem(i).unwrap_or(0);
         assert_eq!(out.read().unwrap(), (0..32).map(expected).collect::<Vec<_>>());
+    });
+}
+
+/// Divides what the kernel is compiled for by numbers that were shorter.
+macro_rules! divisions {
+    ($($name:ident: $type:ty;)*) => {
+        $(
+            #[kernel]
+            fn $name(
+                #[constant] dividends: [$type; 5],
+                divisors: &[u32],
+                quotients: &mut [$type],
+                remainders: &mut [$type],
+            ) {
+                let i = Global::id().x;
+                let divisor = divisors[i] as $type;
+                #[unroll]
+                for (n, dividend) in dividends.into_iter().enumerate() {
+                    let at = i * 5 + n as u32;
+                    quotients[at] = dividend.constant() / divisor;
+                    remainders[at] = dividend.constant() % divisor;
+                }
+            }
+        )*
+    };
+}
+
+divisions! {
+    divide_signed: i64;
+    divide_unsigned: u64;
+}
+
+/// Compilers divide what they know in other ways than what they read.
+#[test]
+fn known_numbers_are_divided_as_others() {
+    let divisors: Vec<u32> = (1..64).chain([127, 1 << 16, (1 << 31) - 1, 1 << 31, u32::MAX]).collect();
+    Devices::each(|device| {
+        let given = device.buffer_from(&divisors).unwrap();
+        macro_rules! check {
+            ($kernel:ident, $type:ty, $dividends:expr) => {
+                let dividends: [$type; 5] = $dividends;
+                let count = divisors.len() * dividends.len();
+                let [quotients, remainders] = [(); 2].map(|()| device.buffer::<$type>(count).unwrap());
+                device.run($kernel(dividends, &given, &quotients, &remainders), divisors.len() as u32).unwrap();
+                let found: Vec<_> = quotients.read().unwrap().into_iter().zip(remainders.read().unwrap()).collect();
+                let results = |divisor: $type| dividends.map(|dividend| (dividend / divisor, dividend % divisor));
+                let expected: Vec<_> = divisors.iter().flat_map(|divisor| results(*divisor as $type)).collect();
+                assert_eq!(found, expected, "{dividends:?}");
+            };
+        }
+        for bits in [31, 32, 33, 34, 62] {
+            let near = [-200i64, -2, -1, 0, 1].map(|n| (1i64 << bits) + n);
+            check!(divide_signed, i64, near);
+            check!(divide_signed, i64, near.map(|n| -n));
+            check!(divide_unsigned, u64, near.map(|n| n as u64));
+        }
+    });
+}
+
+const DIVISORS: [u32; 12] = [2, 3, 5, 7, 10, 641, 1000, 65537, 1 << 20, (1 << 31) - 1, (1 << 31) + 1, u32::MAX];
+
+#[kernel]
+fn divide_by_known(values: &[u32], out: &mut [u32]) {
+    let i = Global::id().x;
+    let value = values[i];
+    #[unroll]
+    for (n, divisor) in DIVISORS.into_iter().enumerate() {
+        let at = (i * DIVISORS.len() as u32 + n as u32) * 2;
+        out[at] = value / divisor;
+        out[at + 1] = value % divisor;
+    }
+}
+
+#[test]
+fn numbers_are_divided_by_known_ones() {
+    let near = |n: u32| [n.wrapping_sub(1), n, n.wrapping_add(1)];
+    let multiples = DIVISORS.into_iter().flat_map(|divisor| near(u32::MAX / divisor * divisor));
+    let values: Vec<u32> = (0..32).flat_map(|bit| near(1 << bit)).chain(multiples).chain(near(0)).collect();
+    Devices::each(|device| {
+        let given = device.buffer_from(&values).unwrap();
+        let out = device.buffer::<u32>(values.len() * DIVISORS.len() * 2).unwrap();
+        device.run(divide_by_known(&given, &out), values.len() as u32).unwrap();
+        let expected = values.iter().flat_map(|value| DIVISORS.map(|divisor| [value / divisor, value % divisor]));
+        assert_eq!(out.read().unwrap(), expected.flatten().collect::<Vec<_>>());
+    });
+}
+
+#[kernel]
+fn narrow_bits(values: &[u32], out: &mut [u32]) {
+    let i = Global::id().x;
+    let (short, byte) = (values[i] as i16, values[i] as i8);
+    let at = i * 8;
+    out[at] = (short as i32).count_ones() as u32;
+    out[at + 1] = (short as u32).leading_zeros() as u32;
+    out[at + 2] = (short as i64).count_ones() as u32;
+    out[at + 3] = ((values[i] << 16) as i32 >> 16).leading_zeros() as u32;
+    out[at + 4] = (byte as i32).count_ones() as u32;
+    out[at + 5] = (byte as i32).leading_zeros() as u32;
+    out[at + 6] = (short as i32).trailing_zeros() as u32;
+    out[at + 7] = (short as i32).reverse_bits() as u32;
+}
+
+/// Numbers that were made of smaller ones have all of their bits.
+#[test]
+fn bits_of_extended_numbers() {
+    Devices::each(|device| {
+        let values = [0u32, 1, 0xffff, 0x8000, 0x7fff, 0xff, 0x80, 0xfffe, 0x1234_8001];
+        let given = device.buffer_from(&values).unwrap();
+        let out = device.buffer::<u32>(values.len() * 8).unwrap();
+        device.run(narrow_bits(&given, &out), values.len() as u32).unwrap();
+        let expected = values.into_iter().flat_map(|value| {
+            let (short, byte) = (value as i16, value as i8);
+            [
+                (short as i32).count_ones(),
+                (short as u32).leading_zeros(),
+                (short as i64).count_ones(),
+                ((value << 16) as i32 >> 16).leading_zeros(),
+                (byte as i32).count_ones(),
+                (byte as i32).leading_zeros(),
+                (short as i32).trailing_zeros(),
+                (short as i32).reverse_bits() as u32,
+            ]
+        });
+        assert_eq!(out.read().unwrap(), expected.collect::<Vec<_>>());
+    });
+}
+
+#[kernel(workgroup = 64)]
+fn together<T: Number>(values: &[T], out: &mut [T], lanes: &mut [UInt2]) {
+    let i = Global::id().x;
+    let value = values[i];
+    let at = i * 6;
+    out[at] = Subgroup::add(value);
+    out[at + 1] = Subgroup::mul(value);
+    out[at + 2] = Subgroup::min(value);
+    out[at + 3] = Subgroup::max(value);
+    out[at + 4] = Subgroup::inclusive_add(value);
+    out[at + 5] = Subgroup::exclusive_add(value);
+    lanes[i] = uint2(Group::id().x * 64 + Subgroup::id(), Subgroup::lane());
+}
+
+/// Lanes put numbers of every type together, which wrap as others do.
+#[test]
+fn subgroups_of_every_type() {
+    fn check<T: Number + PartialEq + PartialOrd + Debug>(
+        device: &Device,
+        make: impl Fn(u32) -> T,
+        add: fn(T, T) -> T,
+        mul: fn(T, T) -> T,
+    ) {
+        const COUNT: usize = 256;
+        let values: Vec<T> = (0..COUNT as u32).map(make).collect();
+        let given = device.buffer_from(&values).unwrap();
+        let (out, lanes) = (device.buffer::<T>(COUNT * 6).unwrap(), device.buffer::<UInt2>(COUNT).unwrap());
+        device.run(together(&given, &out, &lanes), COUNT as u32).unwrap();
+        let (out, lanes) = (out.read().unwrap(), &lanes.read().unwrap());
+        for i in 0..COUNT {
+            // Which invocations are in a subgroup is up to the device.
+            let mut own: Vec<usize> = (0..COUNT).filter(|other| lanes[*other].0[0] == lanes[i].0[0]).collect();
+            own.sort_by_key(|other| lanes[*other].0[1]);
+            let own_values = || own.iter().map(|other| values[*other]);
+            let below =
+                |last: u32| own.iter().filter(move |other| lanes[**other].0[1] < last).map(|other| values[*other]);
+            let lane = lanes[i].0[1];
+            let zero = T::from_f64(0.0);
+            let expected = [
+                own_values().reduce(add).unwrap(),
+                own_values().reduce(mul).unwrap(),
+                own_values().reduce(|a, b| if b < a { b } else { a }).unwrap(),
+                own_values().reduce(|a, b| if b > a { b } else { a }).unwrap(),
+                below(lane + 1).fold(zero, add),
+                below(lane).fold(zero, add),
+            ];
+            assert_eq!(out[i * 6..][..6], expected, "{:?}: invocation {i}", T::SCALAR);
+        }
+    }
+    Devices::each(|device| {
+        macro_rules! integers {
+            ($($type:ty),*) => {
+                $(check::<$type>(
+                    device,
+                    |i| (i as $type).wrapping_mul(37).wrapping_add(11) | 1,
+                    <$type>::wrapping_add,
+                    <$type>::wrapping_mul,
+                );)*
+            };
+        }
+        integers!(i8, u8, i16, u16, i32, u32, i64, u64);
+        // Small whole numbers, so that the order of sums and products does not count.
+        let small = |i: u32| if i.is_multiple_of(9) { -2.0 } else { 1.0 };
+        check::<f32>(device, |i| small(i) as f32, |a, b| a + b, |a, b| a * b);
+        check::<f16>(device, |i| f16::from_f64(small(i)), |a, b| a + b, |a, b| a * b);
+        if device.info().float64 {
+            check::<f64>(device, small, |a, b| a + b, |a, b| a * b);
+        }
     });
 }

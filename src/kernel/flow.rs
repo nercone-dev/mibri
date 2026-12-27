@@ -1,4 +1,4 @@
-use super::{Condition, Expr, Integer, IntoValue, KernelType, Merge, PlaceBase, PlaceRoot, Staged, View};
+use super::{BaseOf, Condition, Expr, Integer, IntoValue, KernelType, Leaf, Merge, PlaceBase, PlaceRoot, Staged, View};
 use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Scalar, Statement, ValueID};
 use std::cell::Cell;
 
@@ -11,33 +11,46 @@ impl Flow {
         let value = value.stage();
         let mut leaves = Vec::new();
         V::Type::to_leaves(&value, &mut leaves);
-        let base = Self::reserve::<V::Type>();
+        let base = Self::reserve::<V::Type>().get();
+        Self::store(base, leaves);
+        // SAFETY: the variables were reserved for this type.
+        unsafe { V::Type::place(base) }
+    }
+
+    /// Writes to variables, one for each value.
+    fn store(base: PlaceBase, leaves: Vec<ValueID>) {
         Builder::with(|b| {
             let PlaceRoot::Local { first, .. } = base.root else { return };
             for (i, value) in leaves.into_iter().enumerate() {
                 b.push(Statement::StoreLocal { id: crate::ir::LocalID(first.0 + i as u32), index: None, value });
             }
         });
-        // SAFETY: the variables were reserved for this type.
-        unsafe { V::Type::place(base) }
     }
 
-    /// A variable that is assigned before it is read.
+    /// A variable that is assigned before it is read. (Rust sees to that, and the
+    /// macros do not: read before, it is zero, and never what an earlier round of
+    /// a loop left.)
     pub fn uninitialized<T: KernelType>() -> T::Place {
         const { assert!(T::PLAIN, "a variable for a texture or sampler needs a value") };
+        let base = Self::reserve::<T>().get();
+        let zero = |b: &mut Builder, leaf: Leaf| b.constant(Constant { scalar: leaf.scalar, bits: 0 });
+        let zeros = Builder::with(|b| T::leaf_list().into_iter().map(|leaf| zero(b, leaf)).collect());
+        Self::store(base, zeros);
         // SAFETY: the variables are reserved for this type.
-        unsafe { T::place(Self::reserve::<T>()) }
+        unsafe { T::place(base) }
     }
 
-    pub(super) fn reserve<T: KernelType>() -> PlaceBase {
+    pub(super) fn reserve<T: KernelType>() -> BaseOf<T> {
         let leaves = T::leaf_list();
         Builder::with(|b| {
             let ids: Vec<_> = leaves.iter().map(|leaf| b.local(leaf.scalar, None)).collect();
-            PlaceBase {
+            let base = PlaceBase {
                 root: PlaceRoot::Local { first: ids[0], index: None, block: b.innermost() },
                 leaf: 0,
                 kernel: b.serial(),
-            }
+            };
+            // SAFETY: there is a variable for each leaf, one after the other.
+            unsafe { BaseOf::new(base) }
         })
     }
 

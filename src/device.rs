@@ -6,11 +6,12 @@ mod pool;
 pub use info::{BackendKind, DeviceInfo, DeviceKind, QueueKind};
 pub use options::DeviceOptions;
 
+use crate::backend::host::HostMemory;
 use crate::backend::{Allocation, Backend, Backends, Program, QueueObject};
 use crate::buffer::{Buffer, MemoryLocation};
 use crate::commands::{Activity, Commands, Fence, Queue};
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Parameter, Stage};
+use crate::ir::{AtomicOp, Kernel, Op, Parameter, Stage, Statement};
 use crate::kernel::Element;
 use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
@@ -238,12 +239,12 @@ impl Device {
 
     /// Memory holding a copy of `data`.
     pub fn buffer_from<T: Element>(&self, data: &[T]) -> Result<Buffer<T>> {
-        let buffer = self.buffer(data.len())?;
+        let buffer: Buffer<T> = self.buffer(data.len())?;
         match buffer.mapped() {
             // SAFETY: the memory is new, so nothing else uses it, and it has
             // room for all of `data`.
             Some(mapped) => unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.as_ptr(), data.len());
+                HostMemory::copy(data.as_ptr().cast(), mapped.as_ptr().cast(), size_of_val(data));
             },
             None => buffer.write(data)?,
         }
@@ -258,7 +259,9 @@ impl Device {
     /// The memory must stay valid until the buffer, its clones and the work
     /// using them are gone, and the host must not touch what the device
     /// writes, or write what it reads, while such work runs. A kernel must not
-    /// write to memory that is read-only for the host.
+    /// write to memory that is read-only for the host. Memory that is imported
+    /// twice is two buffers to Mibri: work on one does not wait for work on the
+    /// other.
     pub unsafe fn import<T: Element>(&self, data: NonNull<[T]>) -> Result<Buffer<T>> {
         let bytes = (data.len() * size_of::<T>()) as u64;
         if bytes == 0 {
@@ -372,13 +375,18 @@ impl Device {
         }
         if !info.atomic64
             && kernel.contains(&|s| match s {
-                crate::ir::Statement::Let(id, crate::ir::Op::Atomic { .. } | crate::ir::Op::CompareExchange { .. }) => {
-                    kernel.scalar(*id).size() == 8
-                }
+                Statement::Let(id, Op::Atomic { .. } | Op::CompareExchange { .. }) => kernel.scalar(*id).size() == 8,
                 _ => false,
             })
         {
             return fail(format!("{} has no 64-bit atomic operations", info.name));
+        }
+        let adds_floats = |statement: &Statement| match statement {
+            Statement::Let(id, Op::Atomic { op: AtomicOp::Add, .. }) => kernel.scalar(*id).is_float(),
+            _ => false,
+        };
+        if !self.0.backend.target().float_atomics && kernel.contains(&adds_floats) {
+            return fail(format!("{} has no atomic sums of floats", info.name));
         }
         Ok(())
     }

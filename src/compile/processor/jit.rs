@@ -54,7 +54,10 @@ impl JITCode {
     const MOST_STACK: u32 = 64 << 10;
     /// Instructions of Cranelift from which on a kernel is not compiled: the time that
     /// takes grows faster than the kernel.
-    pub(super) const MOST_INSTRUCTIONS: usize = 200_000;
+    const MOST_INSTRUCTIONS: usize = 200_000;
+    /// The same for optimizing. Cranelift puts operations into an order in which long
+    /// kernels keep most of their values on the stack, and takes seconds for that.
+    const MOST_OPTIMIZED: usize = 20_000;
 
     /// Whether the processor multiplies and adds in one instruction.
     pub fn has_fma() -> bool {
@@ -124,9 +127,9 @@ impl JITCode {
         }
     }
 
-    fn isa() -> Result<OwnedTargetIsa, String> {
+    fn isa(is_optimized: bool) -> Result<OwnedTargetIsa, String> {
         let mut flags = settings::builder();
-        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+        flags.set("opt_level", if is_optimized { "speed" } else { "none" }).map_err(|e| e.to_string())?;
         flags
             .set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })
             .map_err(|e| e.to_string())?;
@@ -142,8 +145,23 @@ impl JITCode {
     /// Compiles a kernel for subgroups of `lanes`, a power of two from 4 on, and
     /// tells how many bytes of context the code needs.
     pub fn compile(kernel: &Kernel, lanes: u32) -> Result<(Self, u32), String> {
+        let analysis = Analysis::new(kernel, lanes);
+        if let Some(optimized) = Self::attempt(kernel, &analysis, lanes, true)? {
+            return Ok(optimized);
+        }
+        let code = Self::attempt(kernel, &analysis, lanes, false)?;
+        code.ok_or_else(|| "it needs too much of the stack".to_owned())
+    }
+
+    /// Compiles a kernel in one way. `None` if the other may do better.
+    fn attempt(
+        kernel: &Kernel,
+        analysis: &Analysis<'_>,
+        lanes: u32,
+        is_optimized: bool,
+    ) -> Result<Option<(Self, u32)>, String> {
         #[allow(unused_mut)]
-        let mut builder = JITBuilder::with_isa(Self::isa()?, cranelift_module::default_libcall_names());
+        let mut builder = JITBuilder::with_isa(Self::isa(is_optimized)?, cranelift_module::default_libcall_names());
         #[cfg(target_os = "macos")]
         builder.memory_provider(Box::new(memory::CodeMemory::default()));
         let mut code = CodeModule(Some(JITModule::new(builder)));
@@ -158,24 +176,26 @@ impl JITCode {
         let mut context: Context = module.make_context();
         context.func.signature = signature.clone();
         let id = module.declare_function("kernel", Linkage::Export, &signature).map_err(|e| format!("{e:?}"))?;
-        let analysis = Analysis::new(kernel, lanes);
         let mut builders = FunctionBuilderContext::new();
         let builder = FunctionBuilder::new(&mut context.func, &mut builders);
-        let context_size = Emitter::emit(kernel, &analysis, lanes, builder, module.target_config());
+        let context_size = Emitter::emit(kernel, analysis, lanes, builder, module.target_config());
         if context.func.dfg.num_insts() > Self::MOST_INSTRUCTIONS {
             return Err("it is too large to be compiled while the program runs".to_owned());
+        }
+        if is_optimized && context.func.dfg.num_insts() > Self::MOST_OPTIMIZED {
+            return Ok(None);
         }
         module.define_function(id, &mut context).map_err(|e| format!("{e:?}"))?;
         let frame = context.compiled_code().and_then(|code| code.buffer.frame_layout());
         if frame.is_none_or(|frame| frame.frame_to_fp_offset > Self::MOST_STACK) {
-            return Err("it needs too much of the stack".to_owned());
+            return Ok(None);
         }
         module.finalize_definitions().map_err(|e| format!("{e:?}"))?;
         let start = module.get_finalized_function(id);
         // SAFETY: the function was defined with this signature, and the module
         // that holds its code is kept as long as the pointer.
         let entry = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const Frame, u32) -> u32>(start) };
-        Ok((Self { _module: code, entry }, context_size))
+        Ok(Some((Self { _module: code, entry }, context_size)))
     }
 
     /// Runs a subgroup from `state` on, 0 at first, and gives the state at the

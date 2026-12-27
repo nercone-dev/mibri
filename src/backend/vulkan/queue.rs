@@ -11,7 +11,7 @@ use crate::texture::{TextureKind, TextureMemory, TextureRegion, TextureStorage};
 use ash::vk;
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,12 +19,109 @@ use std::time::{Duration, Instant};
 struct Timeline {
     context: Arc<Context>,
     semaphore: vk::Semaphore,
+    /// The number of the last submission that came to its end, which the device
+    /// writes itself. When a device is reset, its semaphores are signalled as if the
+    /// work were done, and drivers may say nothing until something is submitted.
+    proof: VulkanAllocation,
+    /// The last submission that is known to be done.
+    known: AtomicU64,
+    /// The last one that was given to the driver, or is about to be.
+    given: AtomicU64,
+}
+
+impl Timeline {
+    fn new(context: &Arc<Context>) -> Result<Self> {
+        let proof = VulkanAllocation::new(context, size_of::<u32>() as u64, MemoryLocation::HostRead)?;
+        let mapped = proof.mapped().ok_or_else(|| Context::failed("host memory is not mapped"))?;
+        // SAFETY: the memory is new, and has room for the number.
+        unsafe { mapped.cast::<u32>().write(0) };
+        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut ty);
+        // SAFETY: the structures live until after the call.
+        let semaphore = unsafe { context.device.create_semaphore(&info, None) }.map_err(Context::error)?;
+        let (known, given) = (AtomicU64::new(0), AtomicU64::new(0));
+        Ok(Self { context: context.clone(), semaphore, proof, known, given })
+    }
+
+    /// Takes note of what the semaphore says is done, if it is true.
+    fn confirm(&self, done: u64) -> Result<()> {
+        if self.known.load(Ordering::Acquire) >= done {
+            return Ok(());
+        }
+        // Some drivers count to the end of all numbers when the device is gone.
+        if done > self.given.load(Ordering::Acquire) {
+            return Err(self.context.lose());
+        }
+        let Some(proof) = self.proof.mapped() else { return Err(self.context.lose()) };
+        // SAFETY: the memory lives as long as this, and is only written by the
+        // device, a whole number at a time.
+        let proof = unsafe { AtomicU32::from_ptr(proof.cast().as_ptr()) }.load(Ordering::Acquire);
+        // (The lower half of a number that only grows.)
+        if (proof.wrapping_sub(done as u32) as i32) < 0 {
+            return Err(self.context.lose());
+        }
+        self.known.fetch_max(done, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Whether work is over. Only a lost device ends it with an error; others
+    /// say that the driver could not answer.
+    fn is_over(&self, submission: u64) -> Result<bool> {
+        if self.known.load(Ordering::Acquire) >= submission {
+            return Ok(true);
+        }
+        // SAFETY: the semaphore is a timeline.
+        match unsafe { self.context.device.get_semaphore_counter_value(self.semaphore) } {
+            Ok(done) => self.confirm(done).map(|()| done >= submission),
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(self.context.lose()),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let (semaphores, values) = ([self.semaphore], [submission]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        while self.known.load(Ordering::Acquire) < submission {
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let timeout = left.map_or(u64::MAX, |left| left.as_nanos().try_into().unwrap_or(u64::MAX));
+            // SAFETY: the structures live until after the call.
+            match unsafe { self.context.device.wait_semaphores(&info, timeout) } {
+                Ok(()) => self.confirm(submission)?,
+                Err(vk::Result::ERROR_DEVICE_LOST) => return Err(self.context.lose()),
+                Err(_) if left.is_some_and(|left| left.is_zero()) => return Err(Error::Timeout),
+                Err(vk::Result::TIMEOUT) => {}
+                // The driver had no memory to wait with, but the work goes on.
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Timeline {
     fn drop(&mut self) {
         // SAFETY: running work keeps the timelines it waits for or signals.
         unsafe { self.context.device.destroy_semaphore(self.semaphore, None) };
+    }
+}
+
+/// Work that uses the image of a window.
+pub struct FrameUse {
+    timeline: Arc<Timeline>,
+    submission: u64,
+}
+
+#[cfg(feature = "surface")]
+impl FrameUse {
+    pub fn is_over(&self) -> bool {
+        // If the device is lost the work is over, too.
+        self.timeline.is_over(self.submission).unwrap_or(true)
+    }
+
+    pub fn wait(&self) {
+        // (As above.)
+        let _ = self.timeline.wait(self.submission, None);
     }
 }
 
@@ -60,8 +157,6 @@ pub struct VulkanQueue {
     family: u32,
     timeline: Arc<Timeline>,
     last: AtomicU64,
-    /// The last submission that is known to be done.
-    known: AtomicU64,
     /// The queue that gives textures their first layout, which every other one
     /// waits for.
     beginner: Option<Arc<VulkanQueue>>,
@@ -76,13 +171,9 @@ impl VulkanQueue {
 
     pub fn new(context: Arc<Context>, kind: crate::QueueKind, beginner: Option<Arc<Self>>) -> Result<Self> {
         let (queue, family) = context.queue(kind);
-        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-        let info = vk::SemaphoreCreateInfo::default().push_next(&mut ty);
-        // SAFETY: the structures live until after the call.
-        let semaphore = unsafe { context.device.create_semaphore(&info, None) }.map_err(Context::error)?;
-        let timeline = Arc::new(Timeline { context: context.clone(), semaphore });
-        let (last, known) = (AtomicU64::new(0), AtomicU64::new(0));
-        Ok(Self { context, queue, family, timeline, last, known, beginner, state: Mutex::default() })
+        let timeline = Arc::new(Timeline::new(&context)?);
+        let last = AtomicU64::new(0);
+        Ok(Self { context, queue, family, timeline, last, beginner, state: Mutex::default() })
     }
 
     #[cfg(feature = "surface")]
@@ -91,29 +182,20 @@ impl VulkanQueue {
     }
 
     #[cfg(feature = "surface")]
-    pub fn queue(&self) -> &Mutex<vk::Queue> {
+    pub fn queue(&self) -> &Arc<Mutex<vk::Queue>> {
         &self.queue
     }
 
-    /// Whether work is over. Only a lost device ends it with an error; others
-    /// say that the driver could not answer.
     fn is_over(&self, submission: u64) -> Result<bool> {
-        if self.known.load(Ordering::Acquire) >= submission {
-            return Ok(true);
-        }
-        // SAFETY: the semaphore is a timeline.
-        match unsafe { self.context.device.get_semaphore_counter_value(self.timeline.semaphore) } {
-            Ok(done) => Ok(self.known.fetch_max(done, Ordering::AcqRel).max(done) >= submission),
-            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Context::error(vk::Result::ERROR_DEVICE_LOST)),
-            Err(_) => Ok(false),
-        }
+        self.timeline.is_over(submission)
     }
 
     /// Gives an image that nobody used yet the layout it has between uses, and
     /// the submission that does it. It is one of its own, so that queues can
     /// use different parts of a texture in any order.
     pub fn begin(&self, texture: &VulkanTexture) -> Result<u64> {
-        self.run(&[], 0, &[], |encoder| {
+        let frames: &[_] = if texture.owned { &[] } else { &[texture] };
+        self.run(&[], 0, &[], frames, |encoder| {
             let (from, home) = (ImageUse::any(vk::ImageLayout::UNDEFINED), Encoder::home(texture));
             if texture.owned {
                 encoder.transition(&[(texture, texture.range(), from, ImageUse::COPY_TO)]);
@@ -126,25 +208,26 @@ impl VulkanQueue {
         })
     }
 
-    /// The last submission that gave a texture of this command its first layout.
-    fn begun(command: &Command) -> u64 {
-        let begun = |texture: &TextureMemory| match &texture.storage {
-            TextureStorage::Object(object) => object.as_any().downcast_ref::<VulkanTexture>().map(VulkanTexture::begun),
-            TextureStorage::Memory { .. } => None,
+    /// Calls `note` with each texture of a command.
+    fn textures<'a>(command: &'a Command, mut note: impl FnMut(&'a VulkanTexture)) {
+        let mut each = |texture: &'a TextureMemory| {
+            if let TextureStorage::Object(object) = &texture.storage
+                && let Some(texture) = object.as_any().downcast_ref::<VulkanTexture>()
+            {
+                note(texture);
+            }
         };
         let resources = match command {
-            Command::CopyToTexture { texture, .. } | Command::CopyFromTexture { texture, .. } => {
-                return begun(texture).unwrap_or(0);
-            }
+            Command::CopyToTexture { texture, .. } | Command::CopyFromTexture { texture, .. } => return each(texture),
             Command::Dispatch { resources, .. } => resources,
             Command::Render(pass) => &pass.resources[..],
-            _ => return 0,
+            _ => return,
         };
-        let textures = resources.iter().filter_map(|(resource, _)| match resource {
-            Resource::Texture(texture) => begun(texture),
-            _ => None,
-        });
-        textures.max().unwrap_or(0)
+        for (resource, _) in resources {
+            if let Resource::Texture(texture) = resource {
+                each(texture);
+            }
+        }
     }
 
     /// Takes what is left of a texture that this submission may still work on.
@@ -213,14 +296,19 @@ impl VulkanQueue {
     }
 
     /// Records with `record` and submits. `begun` is the last submission that
-    /// gave a texture in use its first layout, and `signals` are done with it.
+    /// gave a texture in use its first layout, `signals` are done with it, and
+    /// `frames` are the images of windows that it uses.
     pub fn run(
         &self,
         waits: &[Fence],
         begun: u64,
         signals: &[vk::Semaphore],
+        frames: &[&VulkanTexture],
         record: impl FnOnce(&mut Encoder<'_>) -> Result<()>,
     ) -> Result<u64> {
+        if self.context.is_lost() {
+            return Err(self.context.lose());
+        }
         let mut wait_infos = Vec::new();
         let mut timelines = Vec::new();
         for fence in waits {
@@ -233,7 +321,8 @@ impl VulkanQueue {
                     wait_infos.push(info);
                     timelines.push(queue.timeline.clone());
                 }
-                _ => fence.wait()?,
+                // (If it failed, those who read what it wrote get to know.)
+                _ => drop(fence.wait()),
             }
         }
         // Not for the last texture that was made: that may have to wait for
@@ -265,6 +354,10 @@ impl VulkanQueue {
                     Encoder { context: &self.context, family: self.family, recorder: &mut recorder, bound: None };
                 encoder.barrier(vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_READ);
                 record(&mut encoder)?;
+                // The proof comes after all of the work.
+                encoder.barrier(vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_READ);
+                let proof = &self.timeline.proof;
+                device.cmd_fill_buffer(encoder.recorder.buffer, proof.buffer, 0, proof.size(), submission as u32);
                 encoder.barrier(vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
                 device.end_command_buffer(recorder.buffer).map_err(Context::error)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(recorder.buffer)];
@@ -279,8 +372,13 @@ impl VulkanQueue {
                     .command_buffer_infos(&buffers)
                     .wait_semaphore_infos(&wait_infos)
                     .signal_semaphore_infos(&signal_infos);
+                // Before the driver has it: it may be done before that returns.
+                self.timeline.given.store(submission, Ordering::Release);
                 let queue = Lock::get(&self.queue);
-                device.queue_submit2(*queue, &[info], vk::Fence::null()).map_err(Context::error)
+                device.queue_submit2(*queue, &[info], vk::Fence::null()).map_err(|error| match error {
+                    vk::Result::ERROR_DEVICE_LOST => self.context.lose(),
+                    error => Context::error(error),
+                })
             }
         })();
         if let Err(error) = result {
@@ -289,6 +387,14 @@ impl VulkanQueue {
             return Err(error);
         }
         self.last.store(submission, Ordering::Release);
+        for frame in frames {
+            let mut uses = Lock::get(&frame.uses);
+            // (The last one of a queue is over after all others.)
+            match uses.iter_mut().find(|usage| Arc::ptr_eq(&usage.timeline, &self.timeline)) {
+                Some(usage) => usage.submission = submission,
+                None => uses.push(FrameUse { timeline: self.timeline.clone(), submission }),
+            }
+        }
         state.running.push_back((submission, recorder));
         Ok(submission)
     }
@@ -296,8 +402,16 @@ impl VulkanQueue {
 
 impl QueueObject for VulkanQueue {
     unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Result<u64> {
-        let begun = commands.iter().map(Self::begun).max().unwrap_or(0);
-        self.run(waits, begun, &[], |encoder| commands.iter().try_for_each(|command| encoder.encode(command)))
+        let (mut begun, mut frames) = (0, Vec::<&VulkanTexture>::new());
+        for command in commands.iter() {
+            Self::textures(command, |texture| {
+                begun = begun.max(texture.begun());
+                if !texture.owned && !frames.iter().any(|frame| std::ptr::eq::<VulkanTexture>(*frame, texture)) {
+                    frames.push(texture);
+                }
+            });
+        }
+        self.run(waits, begun, &[], &frames, |encoder| commands.iter().try_for_each(|command| encoder.encode(command)))
     }
 
     fn is_done(&self, submission: u64) -> Result<bool> {
@@ -305,25 +419,7 @@ impl QueueObject for VulkanQueue {
     }
 
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        let (semaphores, values) = ([self.timeline.semaphore], [submission]);
-        let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        while self.known.load(Ordering::Acquire) < submission {
-            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            let timeout = left.map_or(u64::MAX, |left| left.as_nanos().try_into().unwrap_or(u64::MAX));
-            // SAFETY: the structures live until after the call.
-            match unsafe { self.context.device.wait_semaphores(&info, timeout) } {
-                Ok(()) => {
-                    self.known.fetch_max(submission, Ordering::AcqRel);
-                }
-                Err(vk::Result::ERROR_DEVICE_LOST) => return Err(Context::error(vk::Result::ERROR_DEVICE_LOST)),
-                Err(_) if left.is_some_and(|left| left.is_zero()) => return Err(Error::Timeout),
-                Err(vk::Result::TIMEOUT) => {}
-                // The driver had no memory to wait with, but the work goes on.
-                Err(_) => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
-        Ok(())
+        self.timeline.wait(submission, timeout)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -384,6 +480,12 @@ impl ImageUse {
         stages: vk::PipelineStageFlags2::ALL_TRANSFER,
         access: vk::AccessFlags2::TRANSFER_WRITE,
     };
+
+    /// The same use of a texture whose layout may fit everything.
+    fn of(self, texture: &VulkanTexture) -> Self {
+        let layout = if texture.home == vk::ImageLayout::GENERAL { texture.home } else { self.layout };
+        Self { layout, ..self }
+    }
 
     /// Anything, in this layout.
     const fn any(layout: vk::ImageLayout) -> Self {
@@ -517,27 +619,27 @@ impl Encoder<'_> {
                 Ok(())
             }
             Command::CopyToTexture { from, texture, region } => {
-                let level = region.level;
                 let region = self.region(texture, region, from.1)?;
                 let (memory, texture) = (Self::memory(&from.0)?, Self::texture(texture)?);
-                let to = self.start_copy(texture, level, ImageUse::COPY_TO);
+                let range = Self::part(&region.image_subresource);
+                let to = self.start_copy(texture, range, ImageUse::COPY_TO);
                 // SAFETY: the frontend checked the size of the buffer.
                 unsafe {
                     self.device().cmd_copy_buffer_to_image(buffer, memory, texture.image, to.layout, &[region]);
                 }
-                self.end_copy(texture, level, to);
+                self.end_copy(texture, range, to);
                 Ok(())
             }
             Command::CopyFromTexture { texture, region, to } => {
-                let level = region.level;
                 let region = self.region(texture, region, to.1)?;
                 let (memory, texture) = (Self::memory(&to.0)?, Self::texture(texture)?);
-                let from = self.start_copy(texture, level, ImageUse::COPY_FROM);
+                let range = Self::part(&region.image_subresource);
+                let from = self.start_copy(texture, range, ImageUse::COPY_FROM);
                 // SAFETY: the frontend checked the size of the buffer.
                 unsafe {
                     self.device().cmd_copy_image_to_buffer(buffer, texture.image, from.layout, memory, &[region]);
                 }
-                self.end_copy(texture, level, from);
+                self.end_copy(texture, range, from);
                 Ok(())
             }
             Command::Render(pass) => self.render(pass),
@@ -569,20 +671,30 @@ impl Encoder<'_> {
             .image_extent(vk::Extent3D { width, height, depth }))
     }
 
-    /// Prepares a level for a copy. Textures whose layout fits everything stay
-    /// as they are.
-    fn start_copy(&mut self, texture: &VulkanTexture, level: u32, copy: ImageUse) -> ImageUse {
-        if texture.home == vk::ImageLayout::GENERAL {
-            return ImageUse { layout: vk::ImageLayout::GENERAL, ..copy };
+    /// What of an image a copy touches. Another queue may use its other levels
+    /// and layers.
+    fn part(layers: &vk::ImageSubresourceLayers) -> vk::ImageSubresourceRange {
+        vk::ImageSubresourceRange {
+            aspect_mask: layers.aspect_mask,
+            base_mip_level: layers.mip_level,
+            level_count: 1,
+            base_array_layer: layers.base_array_layer,
+            layer_count: layers.layer_count,
         }
-        let range = vk::ImageSubresourceRange { base_mip_level: level, level_count: 1, ..texture.range() };
-        self.transition(&[(texture, range, Self::home(texture), copy)]);
+    }
+
+    /// Prepares a part of an image for a copy. Textures whose layout fits
+    /// everything stay as they are.
+    fn start_copy(&mut self, texture: &VulkanTexture, range: vk::ImageSubresourceRange, copy: ImageUse) -> ImageUse {
+        let copy = copy.of(texture);
+        if copy.layout != texture.home {
+            self.transition(&[(texture, range, Self::home(texture), copy)]);
+        }
         copy
     }
 
-    fn end_copy(&mut self, texture: &VulkanTexture, level: u32, copy: ImageUse) {
+    fn end_copy(&mut self, texture: &VulkanTexture, range: vk::ImageSubresourceRange, copy: ImageUse) {
         if copy.layout != texture.home {
-            let range = vk::ImageSubresourceRange { base_mip_level: level, level_count: 1, ..texture.range() };
             self.transition(&[(texture, range, copy, Self::home(texture))]);
         }
     }
@@ -667,10 +779,11 @@ impl Encoder<'_> {
                 base_array_layer: layer,
                 layer_count: 1,
             };
-            used.push((texture, level(color.level, color.layer), ImageUse::COLOR));
+            let usage = ImageUse::COLOR.of(texture);
+            used.push((texture, level(color.level, color.layer), usage));
             let mut info = vk::RenderingAttachmentInfo::default()
                 .image_view(texture.target(color.level, color.layer)?)
-                .image_layout(ImageUse::COLOR.layout)
+                .image_layout(usage.layout)
                 .store_op(vk::AttachmentStoreOp::STORE);
             info = match color.load {
                 Load::Clear(float32) => info
@@ -680,11 +793,12 @@ impl Encoder<'_> {
             };
             if let Some(resolve) = &color.resolve {
                 let resolve = Self::texture(resolve)?;
-                used.push((resolve, level(0, 0), ImageUse::COLOR));
+                let usage = ImageUse::COLOR.of(resolve);
+                used.push((resolve, level(0, 0), usage));
                 info = info
                     .resolve_mode(vk::ResolveModeFlags::AVERAGE)
                     .resolve_image_view(resolve.target(0, 0)?)
-                    .resolve_image_layout(ImageUse::COLOR.layout);
+                    .resolve_image_layout(usage.layout);
             }
             colors.push(info);
         }
@@ -692,10 +806,11 @@ impl Encoder<'_> {
         if let Some((texture, load)) = &pass.depth {
             let texture = Self::texture(texture)?;
             let range = vk::ImageSubresourceRange { level_count: 1, layer_count: 1, ..texture.range() };
-            used.push((texture, range, ImageUse::DEPTH));
+            let usage = ImageUse::DEPTH.of(texture);
+            used.push((texture, range, usage));
             let info = vk::RenderingAttachmentInfo::default()
                 .image_view(texture.target(0, 0)?)
-                .image_layout(ImageUse::DEPTH.layout)
+                .image_layout(usage.layout)
                 .store_op(vk::AttachmentStoreOp::STORE);
             depth = Some(match load {
                 Load::Clear(depth) => info.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue {

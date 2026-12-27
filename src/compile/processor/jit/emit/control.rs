@@ -2,7 +2,6 @@
 
 use super::super::super::analysis::{Analysis, Shape};
 use super::super::super::tile::ProcessorTile;
-use super::super::JITCode;
 use super::{Data, Emitter, Loop, Next};
 use crate::ir::*;
 use cranelift_codegen::ir::{Block as Label, InstBuilder, types};
@@ -14,6 +13,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let scope = self.scope.len();
         let mut reached = true;
         for statement in block {
+            if self.is_too_large() {
+                break;
+            }
             match self.statement(statement) {
                 Next::Statement => {}
                 Next::End => break,
@@ -23,7 +25,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
             }
         }
-        self.scope.truncate(scope);
+        self.leave_scope(scope);
         reached
     }
 
@@ -53,7 +55,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             Statement::Break | Statement::Continue => return self.leave_loop(matches!(statement, Statement::Break)),
             Statement::Return => return self.leave_function(),
-            Statement::Barrier => self.barrier(),
+            Statement::Barrier => self.barrier(self.uses.barrier(statement)),
             Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard => {
                 unreachable!("textures are memory for this backend, and shaders are parts of kernels")
             }
@@ -192,7 +194,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.b.ins().jump(merge, &[]);
             }
         }
-        self.scope.truncate(scope);
+        self.leave_scope(scope);
         self.b.seal_block(merge);
         self.b.switch_to_block(merge);
         reached
@@ -260,7 +262,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.b.ins().jump(head, &[]);
         self.b.seal_block(head);
         self.b.seal_block(exit);
-        self.scope.truncate(scope);
+        self.leave_scope(scope);
         self.b.switch_to_block(exit);
     }
 
@@ -331,20 +333,24 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.b.seal_block(start);
         self.b.seal_block(exit);
         self.b.seal_block(next);
-        self.scope.truncate(scope);
+        self.leave_scope(scope);
         self.b.switch_to_block(exit);
     }
 
-    /// Leaves the function and lets it be entered again here.
-    fn barrier(&mut self) {
-        if self.b.func.dfg.num_insts() > JITCode::MOST_INSTRUCTIONS {
-            // Nobody will run this: the kernel is refused in the end.
-            return;
-        }
-        let scope = self.scope.clone();
-        let mut places = Vec::new();
-        for variable in scope {
+    /// Leaves the function and lets it be entered again here, at a position of the
+    /// kernel. Only what is read after it goes through the context.
+    fn barrier(&mut self, position: u32) {
+        let (mut places, mut untouched) = (Vec::new(), Vec::new());
+        for variable in self.scope.clone() {
             let ty = self.types[&variable.as_u32()];
+            match self.spans.get(&variable.as_u32()) {
+                Some(span) if span.last < position => continue,
+                Some(span) if span.first > position => {
+                    untouched.push((variable, ty));
+                    continue;
+                }
+                _ => {}
+            }
             let offset = *self.offsets.entry(variable.as_u32()).or_insert_with(|| {
                 let offset = self.context_size.next_multiple_of(ty.bytes());
                 self.context_size = offset + ty.bytes();
@@ -364,6 +370,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
         for (variable, ty, offset) in places {
             let value = self.b.ins().load(ty, Self::flags(), self.context, offset);
             self.b.def_var(variable, value);
+        }
+        // What nobody wrote yet is zero.
+        for (variable, ty) in untouched {
+            let zero = self.zero(ty);
+            self.b.def_var(variable, zero);
         }
     }
 }

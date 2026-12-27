@@ -351,6 +351,24 @@ fn failures_end_with_new_contents() {
     });
 }
 
+/// Work that waits for some that fails, only for the order, does not fail.
+#[test]
+fn failures_do_not_spread_along_fences() {
+    Devices::each(|device| {
+        let (device, fail) = Faulty::device(device);
+        let queue = device.queue(QueueKind::Compute).unwrap();
+        let [broken, whole] = [(); 2].map(|()| device.buffer::<u32>(8).unwrap());
+        fail();
+        let failed = device.run(ones(&broken), 8).unwrap();
+        let mut commands = queue.commands();
+        commands.wait_for(&failed).dispatch(ones(&whole), 8).unwrap();
+        commands.submit().unwrap().wait().unwrap();
+        assert_eq!(whole.read().unwrap(), [1; 8]);
+        assert!(failed.wait().is_err());
+        assert!(broken.read().is_err());
+    });
+}
+
 /// Queues are looked at in any order, but the order of their work counts.
 #[test]
 fn failures_have_a_place_in_the_order_of_work() {
@@ -385,6 +403,7 @@ fn textures_remember_what_was_not_written() {
         };
         lose(0);
         assert!(texture.read_region(part).is_err());
+        assert!(texture.read(0).is_ok(), "who reads it was told");
 
         lose(0);
         texture.write(1, &[2; 64]).unwrap();

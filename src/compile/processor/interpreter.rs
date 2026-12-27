@@ -24,7 +24,7 @@ use write::Writer;
 type Row<T> = [T; Interpreter::LANES];
 
 /// Where a row is, in bytes from the start of the context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Slot(u32);
 
 /// The context of a subgroup.

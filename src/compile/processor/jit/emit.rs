@@ -6,17 +6,20 @@ mod host;
 mod masks;
 mod memory;
 mod subgroup;
+mod uses;
 mod values;
 
 use super::super::Frame;
 use super::super::analysis::{Analysis, Shape};
 use super::super::tile::ProcessorTile;
+use super::JITCode;
 use crate::ir::*;
-use cranelift_codegen::ir::{Block as Label, Endianness, InstBuilder, MemFlagsData, Type, Value, types};
+use cranelift_codegen::ir::{Block as Label, Endianness, InstBuilder, MemFlagsData, StackSlot, Type, Value, types};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
+use uses::{Span, Uses};
 
 /// How a value is held. Integers of up to 32 bits are extended to 32 bits as
 /// their type says, `F16` is held as `F32`, and a `Bool` is a byte if uniform
@@ -70,7 +73,13 @@ pub(super) struct Emitter<'a, 'b> {
     active: Option<Vec<Variable>>,
     /// Variables that hold something the current statement can see.
     scope: Vec<Variable>,
+    /// Variables that hold nothing any more. Cranelift keeps a table of all blocks for
+    /// each variable, so that new ones each time took gigabytes.
+    spare: HashMap<Type, Vec<Variable>>,
     types: HashMap<u32, Type>,
+    uses: Uses,
+    /// When variables are needed. Always if they are not here.
+    spans: HashMap<u32, Span>,
     offsets: HashMap<u32, u32>,
     context_size: u32,
     resumes: Vec<Label>,
@@ -82,6 +91,8 @@ pub(super) struct Emitter<'a, 'b> {
     /// The first invocation of the subgroup.
     first: Value,
     parameters: Vec<Option<Value>>,
+    /// Where shuffles look for the lanes of a value.
+    lookup: Option<StackSlot>,
 }
 
 /// Where lanes that must not touch memory read instead.
@@ -149,7 +160,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
             alive: None,
             active: None,
             scope: Vec::new(),
+            spare: HashMap::new(),
             types: HashMap::new(),
+            uses: Uses::of(kernel),
+            spans: HashMap::new(),
             offsets: HashMap::new(),
             context_size: Self::SINK,
             resumes: Vec::new(),
@@ -160,6 +174,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             context,
             first,
             parameters,
+            lookup: None,
         };
         emitter.collect(&kernel.body);
         let start = emitter.b.create_block();
@@ -243,10 +258,24 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn variable(&mut self, ty: Type) -> Variable {
-        let variable = self.b.declare_var(ty);
+        let spare = self.spare.get_mut(&ty).and_then(Vec::pop);
+        let variable = spare.unwrap_or_else(|| self.b.declare_var(ty));
         self.types.insert(variable.as_u32(), ty);
         self.scope.push(variable);
         variable
+    }
+
+    /// Ends the scope of all variables but the first ones.
+    fn leave_scope(&mut self, length: usize) {
+        for variable in self.scope.split_off(length) {
+            self.spans.remove(&variable.as_u32());
+            self.spare.entry(self.types[&variable.as_u32()]).or_default().push(variable);
+        }
+    }
+
+    /// Whether so much was emitted that nobody will compile it.
+    fn is_too_large(&self) -> bool {
+        self.b.func.dfg.num_insts() > JITCode::MOST_INSTRUCTIONS
     }
 
     fn variables(&mut self, values: &[Value]) -> Vec<Variable> {
@@ -298,7 +327,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                         (Self::scalar_type(local.scalar), 1)
                     };
                     let zero = self.zero(ty);
-                    LocalSlot::Variable(self.variables(&vec![zero; count as usize]))
+                    let variables = self.variables(&vec![zero; count as usize]);
+                    let span = self.uses.locals[index as usize];
+                    self.spans.extend(variables.iter().map(|variable| (variable.as_u32(), span)));
+                    LocalSlot::Variable(variables)
                 }
             };
             self.locals.push(slot);
@@ -336,6 +368,8 @@ enum Reach {
     Same(Value, Option<Value>),
     /// At neighbouring addresses, from this one on.
     Row(Value, Option<Value>),
+    /// At addresses that grow by so many bytes.
+    Strided(Value, i64, Option<Value>),
     /// Each for itself.
     Lanes,
 }

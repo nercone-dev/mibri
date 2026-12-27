@@ -61,7 +61,8 @@ impl Table {
 
     fn insert(&self, id: MTLResourceID) -> Result<u32> {
         let slot = Lock::get(&self.slots).take();
-        let slot = slot.ok_or_else(|| Context::failed("more textures or samplers than its tables have places for"))?;
+        // (Finished work may still hold some, which the frontend lets go of.)
+        let slot = slot.ok_or(Error::OutOfMemory { bytes: 0 })?;
         // SAFETY: the slot is inside of the buffer, and no work uses it.
         unsafe { self.buffer.contents().cast::<MTLResourceID>().add(slot as usize).write(id) };
         Ok(slot)

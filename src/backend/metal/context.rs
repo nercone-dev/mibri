@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::ir::Kernel;
 use crate::render::PipelineState;
 use dispatch2::DispatchData;
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
@@ -36,13 +37,22 @@ impl Program for MetalProgram {
     }
 }
 
+/// Kernels that commands other than dispatches are made of.
+pub(super) struct Tools {
+    /// Fills memory with words; Metal itself fills with bytes.
+    pub(super) fill: Object<dyn MTLComputePipelineState>,
+    /// Copies words.
+    pub(super) copy: Object<dyn MTLComputePipelineState>,
+}
+
 /// What the parts of the backend share.
 pub(super) struct Context {
     pub(super) device: Object<dyn MTLDevice>,
     pub(super) textures: Table,
     pub(super) samplers: Table,
-    /// Fills memory with words; Metal itself fills with bytes.
-    pub(super) fill: OnceLock<Object<dyn MTLComputePipelineState>>,
+    pub(super) tools: OnceLock<Tools>,
+    /// Hears when queues are done with what others wait for.
+    pub(super) listener: Retained<MTLSharedEventListener>,
     pub(super) supply: Supply,
 }
 
@@ -58,9 +68,11 @@ impl Context {
     /// What a compiled library starts with.
     const LIBRARY: &[u8] = b"MTLB";
 
-    const FILL: &'static str = "#include <metal_stdlib>
+    const TOOLS: &'static str = "#include <metal_stdlib>
 kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buffer(3)]],
-                       uint i [[thread_position_in_grid]]) { to[i] = value; }";
+                       uint i [[thread_position_in_grid]]) { to[i] = value; }
+kernel void mibri_copy(device uint* to [[buffer(0)]], const device uint* from [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) { to[i] = from[i]; }";
 
     pub(super) fn message(error: &NSError) -> String {
         error.localizedDescription().to_string()
@@ -118,14 +130,15 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
         pipeline.map_err(|error| Self::failure(name, &error))
     }
 
-    pub(super) fn fill(&self) -> Result<&Object<dyn MTLComputePipelineState>> {
-        if let Some(fill) = self.fill.get() {
-            return Ok(fill);
+    pub(super) fn tools(&self) -> Result<&Tools> {
+        if let Some(tools) = self.tools.get() {
+            return Ok(tools);
         }
         // A failure is not kept: there may be room for it the next time.
-        let library = self.library("fill", Self::FILL, Self::VERSION)?;
-        let fill = self.compute("fill", &library, "mibri_fill")?;
-        Ok(self.fill.get_or_init(|| fill))
+        let library = self.library("tools", Self::TOOLS, Self::VERSION)?;
+        let make = |entry: &str| self.compute(entry, &library, entry);
+        let tools = Tools { fill: make("mibri_fill")?, copy: make("mibri_copy")? };
+        Ok(self.tools.get_or_init(|| tools))
     }
 
     pub(super) fn failed(message: impl Into<String>) -> Error {

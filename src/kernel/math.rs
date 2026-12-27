@@ -174,6 +174,26 @@ impl Math {
         (y.is_nan() | x.is_nan()).select::<f32>(f32::NAN, angle)
     }
 
+    /// What was lost when `a * b` was rounded to `product`. The factors are below
+    /// 2^100.
+    #[function]
+    fn product_error(a: f32, b: f32, product: f32) -> f32 {
+        if host!(Builder::with(|b| b.target().exact_fma)) {
+            return a.mul_add(b, -product);
+        }
+        // Without a sum that is rounded once: the products of halves of the
+        // mantissas are exact (Dekker).
+        Language::precise(|| {
+            let split = |x: Expr<f32>| {
+                let large = x * 4097.0;
+                let high = large - (large - x);
+                (high, x - high)
+            };
+            let ((a_high, a_low), (b_high, b_low)) = (split(a), split(b));
+            (((a_high * b_high - product) + a_high * b_low) + a_low * b_high) + a_low * b_low
+        })
+    }
+
     /// `x^y`, also for negative `x` and integral `y`.
     #[function]
     pub fn powf(x: f32, y: f32) -> f32 {
@@ -188,9 +208,9 @@ impl Math {
         let high = fraction + m;
         let low = fraction - (high - m);
         let whole = exponent * e;
-        let whole_rest = exponent.mul_add(e, -whole);
+        let whole_rest = Math::product_error(exponent, e, whole);
         let part = exponent * high;
-        let part_rest = exponent.mul_add(high, -part) + exponent * low + whole_rest;
+        let part_rest = Math::product_error(exponent, high, part) + exponent * low + whole_rest;
         // Fused with the products, whose errors are kept already, the sums
         // would count them twice.
         let n = Language::precise(|| whole + part).clamp(-300.0, 300.0).round_ties_even();

@@ -1,6 +1,6 @@
 use super::VulkanTexture;
 use super::context::Context;
-use super::queue::VulkanQueue;
+use super::queue::{FrameUse, VulkanQueue};
 use crate::TextureFormat;
 use crate::backend::{QueueObject, SurfaceObject, TextureObject};
 use crate::device::{Lock, QueueKind};
@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use ash::vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// An image of the swapchain.
@@ -16,6 +16,21 @@ struct Image {
     image: vk::Image,
     /// Signalled when it is ready to be shown.
     drawn: vk::Semaphore,
+    /// Work that draws to it or reads it.
+    uses: Vec<FrameUse>,
+    /// Signalled when the window system does not need `drawn` any more. Null
+    /// where it does not tell.
+    shown: vk::Fence,
+    /// The queue that showed it, until `shown` was waited for.
+    shown_by: Option<Arc<Mutex<vk::Queue>>>,
+}
+
+impl Image {
+    /// Notes what was done with a frame of this image.
+    fn note(&mut self, texture: &VulkanTexture) {
+        self.uses.retain(|usage| !usage.is_over());
+        self.uses.append(&mut Lock::get(&texture.uses));
+    }
 }
 
 /// A window's swapchain.
@@ -43,6 +58,10 @@ pub(super) struct VulkanSurface {
 }
 
 impl VulkanSurface {
+    /// How long the window system may take. Some have no images for windows that
+    /// nobody sees.
+    const PATIENCE: Duration = Duration::from_secs(1);
+
     /// # Safety
     ///
     /// Display and window must be valid.
@@ -151,7 +170,63 @@ impl VulkanSurface {
         let current = self.current.take()?;
         let _alone = self.context.images.write().unwrap_or_else(PoisonError::into_inner);
         current.1.gone.store(true, Ordering::Release);
+        if let Some(image) = self.images.get_mut(current.0 as usize) {
+            image.note(&current.1);
+        }
         Some(current)
+    }
+
+    /// Waits until the window system does not need the semaphore of an image
+    /// any more.
+    fn settle(&mut self, index: usize) {
+        let device = &self.context.device;
+        let Some(image) = self.images.get_mut(index) else { return };
+        let Some(queue) = image.shown_by.take() else { return };
+        if image.shown != vk::Fence::null() {
+            let fences = [image.shown];
+            // SAFETY: the fence was given to the window system and not reset.
+            let told = unsafe { device.wait_for_fences(&fences, true, Self::PATIENCE.as_nanos() as u64) };
+            // SAFETY: the fence is signalled.
+            if told.is_ok() && unsafe { device.reset_fences(&fences) }.is_ok() {
+                return;
+            }
+        }
+        let queue = Lock::get(&queue);
+        // SAFETY: the queue is locked. If the device is lost there is nothing to
+        // wait for.
+        let _ = unsafe { device.queue_wait_idle(*queue) };
+        // The fence may still be signalled some time, so another one takes its
+        // place. (Without one, the queue is what is waited for.)
+        if image.shown != vk::Fence::null() {
+            // SAFETY: the queue has nothing left that would use the old one.
+            unsafe {
+                device.destroy_fence(image.shown, None);
+                image.shown = device.create_fence(&vk::FenceCreateInfo::default(), None).unwrap_or_default();
+            }
+        }
+    }
+
+    /// Waits until the image that was acquired is free, and makes the fence
+    /// ready for the next one.
+    fn wait_for_free(&mut self) -> Result<()> {
+        let (device, fences) = (&self.context.device, [self.free]);
+        // SAFETY: the fence was given to the window system, and is signalled
+        // when it is reset. A new one takes its place if that is not possible.
+        unsafe {
+            loop {
+                match device.wait_for_fences(&fences, true, u64::MAX) {
+                    Ok(()) => break,
+                    Err(vk::Result::ERROR_DEVICE_LOST) => return Err(self.context.lose()),
+                    // The driver had no memory to wait with.
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            if device.reset_fences(&fences).is_err() {
+                let free = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(Context::error)?;
+                device.destroy_fence(std::mem::replace(&mut self.free, free), None);
+            }
+        }
+        Ok(())
     }
 
     /// Destroys the swapchain's images and gives the swapchain, which has to
@@ -159,10 +234,18 @@ impl VulkanSurface {
     fn retire(&mut self) -> vk::SwapchainKHR {
         self.made = None;
         self.release();
-        self.context.wait_idle();
+        // Only for what has to do with the window: other work may take long, and
+        // whoever submits some would wait, too.
+        for index in 0..self.images.len() {
+            self.images[index].uses.drain(..).for_each(|usage| usage.wait());
+            self.settle(index);
+        }
         for image in self.images.drain(..) {
-            // SAFETY: the device is idle.
-            unsafe { self.context.device.destroy_semaphore(image.drawn, None) };
+            // SAFETY: neither the device nor the window system uses them.
+            unsafe {
+                self.context.device.destroy_semaphore(image.drawn, None);
+                self.context.device.destroy_fence(image.shown, None);
+            }
         }
         std::mem::replace(&mut self.swapchain, vk::SwapchainKHR::null())
     }
@@ -171,7 +254,7 @@ impl VulkanSurface {
     /// the whole swapchain. The next `acquire` asks for another one.
     fn give_up(&mut self) {
         let old = self.retire();
-        // SAFETY: the device is idle, and nothing else uses it.
+        // SAFETY: no work uses its images, and nothing else uses it.
         unsafe { self.swapchains.destroy_swapchain(old, None) };
     }
 }
@@ -179,7 +262,7 @@ impl VulkanSurface {
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
         self.give_up();
-        // SAFETY: the device is idle, and nothing else uses these.
+        // SAFETY: the swapchain is gone, and nothing else uses these.
         unsafe {
             self.context.device.destroy_fence(self.free, None);
             self.functions.destroy_surface(self.surface, None);
@@ -260,7 +343,14 @@ impl SurfaceObject for VulkanSurface {
             for image in images {
                 let info = vk::SemaphoreCreateInfo::default();
                 let drawn = self.context.device.create_semaphore(&info, None).map_err(Context::error)?;
-                self.images.push(Image { image, drawn });
+                let (shown, uses) = (vk::Fence::null(), Vec::new());
+                self.images.push(Image { image, drawn, uses, shown, shown_by: None });
+                if let Some(image) = self.images.last_mut()
+                    && self.context.abilities.tells_shown
+                {
+                    let info = vk::FenceCreateInfo::default();
+                    image.shown = self.context.device.create_fence(&info, None).map_err(Context::error)?;
+                }
             }
         }
         self.made = Some((width, height, vsync));
@@ -269,21 +359,18 @@ impl SurfaceObject for VulkanSurface {
     }
 
     fn acquire(&mut self) -> Result<Option<Arc<dyn TextureObject>>> {
-        /// Some systems have no images for windows that nobody sees.
-        const PATIENCE: Duration = Duration::from_secs(1);
         if self.misfits || self.made.is_none() {
             return Ok(None);
         }
         if let Some((_, texture)) = &self.current {
             return Ok(Some(texture.clone()));
         }
-        let fences = [self.free];
-        let patience = PATIENCE.as_nanos() as u64;
+        let patience = Self::PATIENCE.as_nanos() as u64;
         // SAFETY: the fence is not in use: it was waited for.
         let index = unsafe {
             let acquired =
                 self.swapchains.acquire_next_image(self.swapchain, patience, vk::Semaphore::null(), self.free);
-            let index = match acquired {
+            match acquired {
                 Ok((index, is_suboptimal)) => {
                     self.stale |= is_suboptimal;
                     index
@@ -294,11 +381,13 @@ impl SurfaceObject for VulkanSurface {
                 }
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Err(Error::Timeout),
                 Err(error) => return Err(Context::error(error)),
-            };
-            self.context.device.wait_for_fences(&fences, true, u64::MAX).map_err(Context::error)?;
-            self.context.device.reset_fences(&fences).map_err(Context::error)?;
-            index
+            }
         };
+        if let Err(error) = self.wait_for_free() {
+            // The image was taken, and nobody can draw to it.
+            self.give_up();
+            return Err(error);
+        }
         let image = self.images.get(index as usize).ok_or_else(|| Context::failed("an unknown swapchain image"))?;
         let home = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
         let mut texture = VulkanTexture::new(&self.context, image.image, false, self.format, home);
@@ -322,20 +411,32 @@ impl SurfaceObject for VulkanSurface {
         let drawn = [self.images[index as usize].drawn];
         // Before the image is handed over: others may still have the texture.
         self.release();
-        let handed = queue.run(&[], texture.begun(), &drawn, |encoder| {
+        // The image was free, so the window system is long done with its semaphore. Only a
+        // fence has to be made ready again; without one nobody waits here.
+        if self.images[index as usize].shown != vk::Fence::null() {
+            self.settle(index as usize);
+        }
+        let handed = queue.run(&[], texture.begun(), &drawn, &[&texture], |encoder| {
             encoder.hand_over(&texture);
             Ok(())
         });
+        let image = &mut self.images[index as usize];
+        image.note(&texture);
         if let Err(error) = handed {
             self.give_up();
             return Err(error);
         }
-        let (swapchains, indices) = ([self.swapchain], [index]);
-        let info =
+        let (swapchains, indices, fences) = ([self.swapchain], [index], [image.shown]);
+        let mut told = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+        let mut info =
             vk::PresentInfoKHR::default().wait_semaphores(&drawn).swapchains(&swapchains).image_indices(&indices);
+        if self.context.abilities.tells_shown {
+            info = info.push_next(&mut told);
+        }
+        image.shown_by = Some(queue.queue().clone());
         let queue = Lock::get(queue.queue());
         // SAFETY: the queue is locked; the structures live until after the
-        // call.
+        // call; the fence is not in use.
         match unsafe { self.swapchains.queue_present(*queue, &info) } {
             // The next `acquire` asks for new images if they are needed.
             Ok(is_suboptimal) => {

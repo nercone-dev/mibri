@@ -2,7 +2,7 @@
 
 use super::context::Resident;
 use ash::vk;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
 
 /// The free parts of something that is divided, such as a block of memory. They
@@ -12,27 +12,42 @@ struct Space {
     size: u64,
     /// The ends of free parts, by their starts.
     free: BTreeMap<u64, u64>,
+    /// The same parts as lengths and starts, the smallest first.
+    by_length: BTreeSet<(u64, u64)>,
 }
 
 impl Space {
     fn new(size: u64) -> Self {
-        Self { size, free: BTreeMap::from([(0, size)]) }
+        Self { size, free: BTreeMap::from([(0, size)]), by_length: BTreeSet::from([(size, 0)]) }
+    }
+
+    fn insert(&mut self, start: u64, end: u64) {
+        self.free.insert(start, end);
+        self.by_length.insert((end - start, start));
+    }
+
+    /// Takes a free part out, and gives its end.
+    fn remove(&mut self, start: u64) -> Option<u64> {
+        let end = self.free.remove(&start)?;
+        self.by_length.remove(&(end - start, start));
+        Some(end)
     }
 
     /// Takes the smallest part that is large enough, and gives its start.
     /// `alignment` is a power of two.
     fn take(&mut self, size: u64, alignment: u64) -> Option<u64> {
-        let fits = |(start, end): (&u64, &u64)| {
+        let fits = |(length, start): &(u64, u64)| {
             let aligned = start.checked_next_multiple_of(alignment)?;
-            (aligned.checked_add(size)? <= *end).then_some((end - start, *start, aligned, *end))
+            let end = start + length;
+            (aligned.checked_add(size)? <= end).then_some((*start, aligned, end))
         };
-        let (_, start, aligned, end) = self.free.iter().filter_map(fits).min()?;
-        self.free.remove(&start);
+        let (start, aligned, end) = self.by_length.range((size, 0)..).find_map(fits)?;
+        self.remove(start);
         if start < aligned {
-            self.free.insert(start, aligned);
+            self.insert(start, aligned);
         }
         if aligned + size < end {
-            self.free.insert(aligned + size, end);
+            self.insert(aligned + size, end);
         }
         Some(aligned)
     }
@@ -42,11 +57,12 @@ impl Space {
         let (mut start, mut end) = (start, start + size);
         if let Some((before, _)) = self.free.range(..start).next_back().filter(|(_, last)| **last == start) {
             start = *before;
+            self.remove(start);
         }
-        if let Some(last) = self.free.remove(&end) {
+        if let Some(last) = self.remove(end) {
             end = last;
         }
-        self.free.insert(start, end);
+        self.insert(start, end);
     }
 
     fn is_empty(&self) -> bool {
@@ -151,6 +167,10 @@ pub struct Allocator {
     mixes: bool,
     /// Bytes that the driver gave.
     capacity: u64,
+    /// Allocations of the driver, and how many it allows. Beyond that it need
+    /// not say anything, so they are counted.
+    count: u32,
+    most: u32,
 }
 
 // SAFETY: as for its parts.
@@ -174,7 +194,29 @@ impl Allocator {
             heap_size: heaps[kind.heap_index as usize].size,
             blocks: Vec::new(),
         });
-        Self { kinds: kinds.collect(), sizes, mixes: limits.buffer_image_granularity <= 1, capacity: 0 }
+        Self {
+            kinds: kinds.collect(),
+            sizes,
+            mixes: limits.buffer_image_granularity <= 1,
+            capacity: 0,
+            count: 0,
+            most: limits.max_memory_allocation_count,
+        }
+    }
+
+    /// Counts an allocation that is about to be made, also one that somebody
+    /// else makes.
+    pub fn enter(&mut self) -> Result<(), Failure> {
+        if self.count >= self.most {
+            return Err(Failure::OutOfMemory);
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Takes back [`enter`](Self::enter): the allocation is gone.
+    pub fn leave(&mut self) {
+        self.count = self.count.saturating_sub(1);
     }
 
     /// Bytes that are taken from the driver.
@@ -234,7 +276,9 @@ impl Allocator {
             return Err(Failure::OutOfMemory);
         }
         let most = if kind.is_mapped() { self.sizes.most_of_host } else { self.sizes.most };
-        let next = (self.sizes.first << kind.blocks.len().min(7)).min(most);
+        let is_linear = self.mixes || matches!(resident, Resident::Buffer(_));
+        let made = kind.blocks.iter().filter(|block| block.is_linear == is_linear).count();
+        let next = (self.sizes.first << made.min(7)).min(most);
         let properties = kind.properties;
         if is_own || size > next {
             let resident = is_own.then_some(resident);
@@ -242,7 +286,6 @@ impl Allocator {
             let (memory, mapped) = unsafe { self.take(index, device, size, resident) }?;
             return Ok(Part { memory, offset: 0, mapped, properties, size, kind: index, is_own: true });
         }
-        let is_linear = self.mixes || matches!(resident, Resident::Buffer(_));
         let part = |block: &mut Block| {
             let offset = block.space.take(size, requirements.alignment)?;
             // SAFETY: the offset lies in the block, all of which is mapped.
@@ -292,12 +335,17 @@ impl Allocator {
             // (With 32 bits the addresses of the host can run out first.)
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
             | vk::Result::ERROR_OUT_OF_HOST_MEMORY
-            | vk::Result::ERROR_MEMORY_MAP_FAILED => Failure::OutOfMemory,
+            | vk::Result::ERROR_MEMORY_MAP_FAILED
+            | vk::Result::ERROR_TOO_MANY_OBJECTS => Failure::OutOfMemory,
             error => Failure::Driver(error),
         };
+        self.enter()?;
         // SAFETY: the structures live until after the call, and the caller
         // vouches for the rest.
-        let memory = unsafe { device.allocate_memory(&info, None) }.map_err(failed)?;
+        let memory = unsafe { device.allocate_memory(&info, None) }.map_err(|error| {
+            self.leave();
+            failed(error)
+        })?;
         let mut mapped = None;
         if self.kinds[index].is_mapped() {
             // SAFETY: the memory is new, and is mapped once until it is freed.
@@ -307,6 +355,7 @@ impl Allocator {
                 Err(error) => {
                     // SAFETY: nobody uses it yet.
                     unsafe { device.free_memory(memory, None) };
+                    self.leave();
                     return Err(failed(error));
                 }
             }
@@ -315,8 +364,21 @@ impl Allocator {
         Ok((memory, mapped))
     }
 
-    /// Takes memory back. A block that nothing is in goes back to the driver,
-    /// unless it is the last one of its kind, which is kept for what comes.
+    /// Gives an allocation back to the driver.
+    ///
+    /// # Safety
+    ///
+    /// As for [`free`](Self::free), for all that is in it.
+    unsafe fn give(&mut self, device: &ash::Device, memory: vk::DeviceMemory, size: u64) {
+        // SAFETY: passed on to the caller. (What is mapped ends with it.)
+        unsafe { device.free_memory(memory, None) };
+        self.capacity -= size;
+        self.leave();
+    }
+
+    /// Takes memory back. Of the blocks that nothing is in, one of each kind is
+    /// kept for what comes: a program that makes and drops a buffer again and
+    /// again must not ask the driver for a block each time. Others go back.
     ///
     /// # Safety
     ///
@@ -324,20 +386,45 @@ impl Allocator {
     /// memory any more.
     pub unsafe fn free(&mut self, device: &ash::Device, part: Part) {
         if part.is_own {
-            // SAFETY: passed on to the caller. (What is mapped ends with it.)
-            unsafe { device.free_memory(part.memory, None) };
-            self.capacity -= part.size;
-            return;
+            // SAFETY: passed on to the caller.
+            return unsafe { self.give(device, part.memory, part.size) };
         }
         let blocks = &mut self.kinds[part.kind].blocks;
-        let Some(index) = blocks.iter().position(|block| block.memory == part.memory) else { return };
-        blocks[index].space.give(part.offset, part.size);
-        if blocks[index].space.is_empty() && blocks.len() > 1 {
-            let block = blocks.remove(index);
-            // SAFETY: nothing is in it.
-            unsafe { device.free_memory(block.memory, None) };
-            self.capacity -= block.space.size;
+        let Some(block) = blocks.iter_mut().find(|block| block.memory == part.memory) else { return };
+        block.space.give(part.offset, part.size);
+        if !block.space.is_empty() {
+            return;
         }
+        let is_linear = block.is_linear;
+        let is_spare = |block: &Block| block.space.is_empty() && block.is_linear == is_linear;
+        if blocks.iter().filter(|block| is_spare(block)).count() < 2 {
+            return;
+        }
+        // (The larger one can hold what the other can.)
+        let smallest = (0..blocks.len()).filter(|i| is_spare(&blocks[*i])).min_by_key(|i| blocks[*i].space.size);
+        if let Some(smallest) = smallest {
+            let block = blocks.remove(smallest);
+            // SAFETY: nothing is in it.
+            unsafe { self.give(device, block.memory, block.space.size) };
+        }
+    }
+
+    /// Gives all blocks back that nothing is in, and says whether there were
+    /// any.
+    ///
+    /// # Safety
+    ///
+    /// The device is the same.
+    pub unsafe fn trim(&mut self, device: &ash::Device) -> bool {
+        let mut gone = Vec::new();
+        for kind in &mut self.kinds {
+            gone.extend(kind.blocks.extract_if(.., |block| block.space.is_empty()));
+        }
+        for block in &gone {
+            // SAFETY: nothing is in it.
+            unsafe { self.give(device, block.memory, block.space.size) };
+        }
+        !gone.is_empty()
     }
 
     /// Gives all blocks back.
@@ -356,6 +443,7 @@ impl Allocator {
 #[cfg(test)]
 mod tests {
     use super::Space;
+    use std::collections::BTreeSet;
 
     #[test]
     fn parts_never_overlap_and_come_back() {
@@ -373,6 +461,8 @@ mod tests {
             let Some(start) = space.take(size, alignment) else { continue };
             assert!(start.is_multiple_of(alignment) && start + size <= 1 << 16);
             assert!(taken.iter().all(|(other, length)| start + size <= *other || other + length <= start));
+            let parts: BTreeSet<_> = space.free.iter().map(|(start, end)| (end - start, *start)).collect();
+            assert_eq!(space.by_length, parts);
             taken.push((start, size));
         }
         assert!(!taken.is_empty() && !space.is_empty());

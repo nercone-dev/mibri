@@ -370,14 +370,14 @@ impl Stored for PlainHalf {
 /// Some halves at a time.
 struct Halves;
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
 impl Halves {
     fn widen_all(_from: &[f16], _to: &mut [f32]) -> usize {
         0
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
 impl Halves {
     const LANES: usize = 8;
 
@@ -396,7 +396,7 @@ impl Halves {
     /// # Safety
     ///
     /// There are [`LANES`](Self::LANES) elements at both places.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn widen(from: *const f16, to: *mut f32) {
         // SAFETY: the caller vouches for the memory. Every processor of this

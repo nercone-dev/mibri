@@ -4,7 +4,7 @@ A backend implements the traits of `src/backend.rs`. Work reaches a queue as a l
 `Command`s with `Command::Barrier` where one has to wait for another. Submissions are
 numbered; `Fence` is such a number.
 
-The argument block starts with 16 bytes (the size of the dispatch or of the target),
+The argument block starts with 32 bytes (`Kernel::HEADER`: the size of the dispatch or of the target, and more),
 followed by the parameters. A buffer is `{ address: u64, length: u32, padding: u32 }`.
 
 A device starts only so many workgroups at once (`Target::max_groups`). `Commands` splits
@@ -70,7 +70,8 @@ Each kernel is a module: the compiler divides its work by modules.
 lanes that go different ways, and a function that ends at each barrier. What differs:
 
 - Vectors have 128 bits, the only ones that Cranelift has on both architectures. A row is a list of them.
-- Variables that are alive at a barrier are written to the context there and read afterwards (`Emitter::barrier`).
+- What is read after a barrier is written to the context there and read afterwards (`Emitter::barrier`, `Uses`).
+  Once it was all that was in scope, and kernels with many barriers ran slower than interpreted.
 - Functions that Cranelift has no instruction for are calls of the library (`Host`), once for each lane.
 - Its fields of `Frame` are found by their offsets, so `Frame` is `repr(C)`.
 - `JITCode::is_supported` compiles an empty kernel once: a hardened or sandboxed program gets no memory for code. On macOS
@@ -82,8 +83,13 @@ lanes that go different ways, and a function that ends at each barrier. What dif
   refuses, as some sandboxes do, so `JITCode::can_synchronize` tries it before.
 - What does not fit into registers is on the stack: 6000 values that are alive at once took 3 MiB. Kernels also run on threads of the
   program that wait for them, so `JITCode::MOST_STACK` limits a frame, and large frames touch each page (`enable_probestack`).
-- `JITCode::MOST_INSTRUCTIONS` limits the time for compiling. Every barrier stores all variables that are in scope, so 1000 rounds
-  of a loop with two barriers, unrolled, took 4.4 s. To store only what is read later would be better, and is not done.
+- `JITCode::MOST_INSTRUCTIONS` limits the time for compiling. Beyond `MOST_OPTIMIZED`, or where the frame gets too large,
+  Cranelift does not optimize: it orders the operations of long kernels in a way that keeps most values on the
+  stack, and took up to 10 s to be refused for that. Small kernels are up to twice as slow without.
+- Cranelift keeps a table of all blocks for each variable. 3200 short loops, one after the other, took 2.6 GB until
+  variables were used again after their scope (`Emitter::leave_scope`).
+- Lanes that reach memory at equal distances, such as the fields of structures, are checked once, by the last of them. Division by a
+  constant multiplies with the inverse, as vectors.
 - A kernel that is refused for one of these reasons goes to the interpreter, if that is allowed.
 
 ### The interpreter
@@ -101,6 +107,9 @@ invocations.
   for a dispatch (`ProcessorProgram::prepare`). That made short kernels a third faster.
 - Masks work as in compiled kernels. All state is in the context, so a barrier only gives back the number of
   the next step.
+- What an operation makes only of such rows is the same for every workgroup, too, and is computed with them
+  (`Writer::is_steady`). Masks and loop counters change in place. Together with loads that ask once whether all
+  lanes are inside, this made kernels 11 to 21 % faster.
 - A subgroup may have fewer than 32 lanes. Then the others compute something that nobody looks at. No operation
   can end the program, whatever they hold.
 - Functions like `sin` are the standard library's: one step instead of the dozens that a polynomial takes
@@ -155,6 +164,19 @@ Memory comes from the allocator with the alignment that every allocator gives by
 aligns inside of it. Asked for more, Rust's allocator writes the zeros itself, which takes all pages
 of a buffer from the system before anyone uses them.
 
+Large copies of the host (`HostMemory::copy`) go past the caches with instructions of their own on x86-64. The C
+library's `rep movsb` copies 4 GB/s instead of 17 on a Zen 3 if the target begins a little further into its page than
+the source, which is where allocators put it. On Linux the vector that `Buffer::read` makes is asked for in huge
+pages (`HostMemory::expect`): new pages took 30 of the 38 ms that reading 64 MiB took. Buffers are not: sorting got up to
+a fifth slower, as places that are evenly far apart fall into the same sets of the caches when pages lie
+side by side.
+
+Threads that run kernels have 16 MiB of stack where addresses are plenty (`Team::thread`): kernels that were compiled with
+the program, but without optimization, took up to 10 MiB for 6000 values.
+
+A failure of the work that a submission waits for does not end it, on any backend: a fence is for the order. Who reads what
+should have been written gets to know (`Losses`).
+
 An address whose start is the same in all lanes is computed once, and only the index taken out of
 its vector (`lane_addresses`).
 
@@ -180,6 +202,17 @@ its vector (`lane_addresses`).
 - Simulators have GPUs of the family Apple2 with argument buffers of tier 1: sampling through a table of
   resource ids gave 0, without an error. They are not listed, and neither are Apple TVs before the third 4K one.
 - On systems other than macOS a layer does not follow its view, so `configure` moves it.
+- The device does not wait for events of other queues: macOS ends a command buffer that has waited for five
+  seconds, as if it had failed, though nothing was wrong. So work that waits takes its place in the queue
+  (`enqueue`) and is committed when a listener hears of the last event (`Held`). That takes 16 microseconds longer,
+  and some 50 while processors are busy.
+- Fills and copies of up to 1 MiB that come after a kernel are kernels, too: to change from one encoder to the other
+  and back took 30 microseconds.
+- Apple's compiler has faults that random kernels found, and which the prelude goes around: it divides numbers
+  that it knows wrongly near 2^32, also as 64 bits (`mibri_divide`), counts the bits of an extended `short` in 16 bits only
+  (`mibri_count_ones`), and in large kernels made 65504 of what is too large for a half (`mibri_narrow`).
+- MSL has no option against strict aliasing, and `Buffer::cast` lets a kernel see memory as two types. Nothing that
+  was tried gave wrong results.
 - A queue may have 1024 submissions under way. Metal's own limit of 64 made the next one wait.
 - GPUs from the M5 on have matrix units in their cores, which Metal 4 offers as tensor operations.
   Their source code comes with the system (`MetalPerformancePrimitives`) and is compiled into the
@@ -235,9 +268,16 @@ its vector (`lane_addresses`).
   texture tied work on every queue to that of the general one. At first whichever submission
   used a texture first did it. With two queues that fill different levels of a new texture, the
   later transition could throw away what the other had written.
+- Each submission ends with a number that the device writes to memory of the host (`Timeline::proof`). When a
+  device is reset, its semaphores are signalled as if the work were done, and RADV says that it is lost
+  only when something is submitted: results that were never computed would have been given out without an error.
 - Only a lost device ends work with an error. A driver that has no memory to answer whether work
   is done (`VK_ERROR_OUT_OF_HOST_MEMORY` of a wait) is asked again: taking that for an end would
   free memory that the GPU still uses.
+- One block of each kind of memory that nothing is in is kept, until memory is short (`Allocator::trim`). When
+  each went back at once, a program that made and dropped a buffer of 1 MiB while the other blocks were full waited up to
+  a millisecond each time instead of 0.3 microseconds. Allocations are counted, imports too: beyond
+  `maxMemoryAllocationCount` a driver may do anything.
 - What finds no room in a block gets an allocation of its own before `OutOfMemory` is given: a
   nearly full card has room for a small buffer, but not for another block.
 - The counts of an indirect dispatch are held to `maxComputeWorkGroupCount` by a small kernel
@@ -254,10 +294,16 @@ its vector (`lane_addresses`).
 - There is no `VkPipelineCache`: it only grows, while Mibri lets go of kernels, and drivers keep their own.
 - The functions of an extension for windows are only called if the loader has it (`Instance::has`).
 
+- A window's swapchain is replaced when the work that used its images is over (`FrameUse`) and the window system does
+  not need its semaphores any more (`VK_EXT_swapchain_maintenance1`, or the queue is waited for). Once the whole
+  device was waited for with all queues locked, so that a long kernel stopped the window, and everyone who submitted, for as
+  long as it ran. With RADV (Mesa 26.3) it still does: `vkDestroySwapchainKHR` itself waits there, and lets nobody else submit.
+- Kernels use the memory model of GLSL without `Coherent`, and rely on barriers. The specification does not say in
+  so many words that this suffices; no driver was seen to differ.
+
 Known limit: copying from a render target on one queue while another queue samples it
-changes the image's layout under the sampling queue. Keeping every render target in the
-layout `GENERAL` would avoid this, and costs compression on hardware that Mibri wants to
-be fast on.
+changes the image's layout under the sampling queue. With `VK_KHR_unified_image_layouts` every texture is in the
+layout `GENERAL` all the time, and nothing changes. On other devices that would cost compression.
 
 Vulkan on Apple systems (MoltenVK) is not used: Metal is there.
 
@@ -297,7 +343,10 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
   memory of the host.
 - HIP's driver multiplies groups by their size with 32 bits, and starts what is left of that
   (`Target::max_invocations`).
-- HIP's compiler is told `-fno-finite-loops` (see Metal).
+- HIP's compiler is told `-fno-finite-loops` (see Metal), and `-fno-strict-float-cast-overflow`: with that a cast
+  gives what Rust's `as` gives, in one instruction instead of several branches.
+- An event whose driver cannot answer does not count as over, unless the device is lost or this goes on for ten
+  seconds (`Event::is_done`): the memory of work that still runs would be freed.
 - On Windows `long` has 32 bits, and HIP's compiler takes that over for the device. Kernels use types of
   their own (`mibri_long`), made of `long long`.
 - The thread that calls Mibri has this device as its current one afterwards. Programs that use CUDA or

@@ -1,5 +1,5 @@
 use super::{
-    Element, Float, Flow, Integer, IntoValue, KernelType, Math, Number, Place, PlaceBase, Primitive, Staged, Variable,
+    BaseOf, Element, Float, Flow, Integer, IntoValue, KernelType, Math, Number, Place, Primitive, Staged, Variable,
 };
 use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Op, Scalar, Statement, UnaryOp, ValueID};
 use half::f16;
@@ -569,22 +569,24 @@ impl<V: Staged + IntoValue<<V as Staged>::Type>> Merge for V
 where
     V::Type: KernelType<Value = V>,
 {
-    type Slot = PlaceBase;
+    // (Not a plain base: what is stored would go wherever that of another type
+    // leads.)
+    type Slot = BaseOf<V::Type>;
 
     const PLAIN: bool = <V::Type as KernelType>::PLAIN;
 
-    fn reserve() -> PlaceBase {
+    fn reserve() -> Self::Slot {
         Flow::reserve::<V::Type>()
     }
 
-    fn store(self, slot: &PlaceBase) {
-        // SAFETY: the variables were reserved for this type.
-        unsafe { <V::Type as KernelType>::place(*slot) }.set(self);
+    fn store(self, slot: &Self::Slot) {
+        // SAFETY: all leaves of the type exist there.
+        unsafe { <V::Type as KernelType>::place(slot.get()) }.set(self);
     }
 
-    unsafe fn load(slot: &PlaceBase) -> V {
+    unsafe fn load(slot: &Self::Slot) -> V {
         // SAFETY: as above.
-        unsafe { <V::Type as KernelType>::place(*slot) }.get()
+        unsafe { <V::Type as KernelType>::place(slot.get()) }.get()
     }
 }
 
@@ -665,6 +667,12 @@ impl Language {
     /// A float literal whose type follows from its use.
     pub fn float<T: Float>(value: f64) -> Expr<T> {
         T::from_f64(value).constant()
+    }
+
+    /// The same for a literal that would be rounded twice on its way to `f32`:
+    /// `single` is the nearest one.
+    pub fn decimal<T: Float>(value: f64, single: f32) -> Expr<T> {
+        Self::float(if T::SCALAR == Scalar::F32 { single.into() } else { value })
     }
 
     /// Computes `body` without fusing its products and sums, so that it gives

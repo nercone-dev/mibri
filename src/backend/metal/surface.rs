@@ -61,7 +61,11 @@ impl MetalSurface {
 
 impl Drop for MetalSurface {
     fn drop(&mut self) {
+        // At once, also on a thread that has no loop to do it later.
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
         self.layer.removeFromSuperlayer();
+        CATransaction::commit();
     }
 }
 

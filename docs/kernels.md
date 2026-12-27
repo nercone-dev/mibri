@@ -160,7 +160,8 @@ assert_eq!(numbers.read()?, [0, 8, 111]);
 Not available, and refused by the compiler with a message: labels on loops,
 `let ... else`, `if let` on values of the kernel, `move` closures, copies of whole arrays, and a
 `match` that does not end with a `_` arm or tests more than literals. Kernels cannot allocate,
-and cannot index a `Vec` or an array of the host: pass a buffer.
+and cannot index a `Vec` or an array of the host: pass a buffer. A variable that is declared without a value
+(`let x: f32;`) is zero until one is assigned.
 
 Kernels call functions marked `#[function]`, which are written like kernels and can
 take and give values:

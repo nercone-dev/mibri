@@ -7,7 +7,7 @@ use crate::buffer::Buffer;
 use crate::commands::{Commands, Dispatch};
 use crate::error::{Error, Result};
 use crate::ir::CompareOp;
-use crate::kernel::{Element, Expr, Group, KernelType, Local, Number, Subgroup, Variable, View};
+use crate::kernel::{Element, Expr, Group, KernelType, Language, Local, Number, Subgroup, Variable, View};
 use mibri_macros::kernel;
 
 /// A type [`Sort`] can order.
@@ -276,8 +276,13 @@ impl Sort {
             totals[digit] = 0;
         }
         let first = Group::id().x * Long::BLOCK;
-        for at in first..keys.len().min(first + Long::BLOCK) {
-            totals[Sort::long_digit(keys[at], shift, bits, descending)] += 1;
+        // SAFETY: the loop ends with the keys, and a digit has so many bits.
+        unsafe {
+            Language::unchecked(|| {
+                for at in first..keys.len().min(first + Long::BLOCK) {
+                    totals[Sort::long_digit(keys[at], shift, bits, descending)] += 1;
+                }
+            });
         }
         for digit in 0..digits {
             counts[digit * Group::count().x + Group::id().x] = totals[digit];
@@ -302,15 +307,26 @@ impl Sort {
             places[digit] = starts[digit * Group::count().x + Group::id().x];
         }
         let first = Group::id().x * Long::BLOCK;
-        for at in first..keys.len().min(first + Long::BLOCK) {
-            let key = keys[at];
-            let digit = Sort::long_digit(key, shift, bits, descending);
-            let to = places[digit];
-            places[digit] = to + 1;
-            keys_out[to] = key;
-            if has_values {
-                values_out[to] = values[at];
-            }
+        // Nobody may change the keys meanwhile, but if someone does, there are others
+        // than were counted, and the places after the last ones are no longer there.
+        let room = keys_out.len();
+        let room = if has_values { room.min(values_out.len()) } else { room };
+        // SAFETY: the loop ends with the keys, of which there are as many as values, a
+        // digit has so many bits, and there is room for at least one.
+        unsafe {
+            Language::unchecked(|| {
+                for at in first..keys.len().min(first + Long::BLOCK) {
+                    let key = keys[at];
+                    let digit = Sort::long_digit(key, shift, bits, descending);
+                    let place = places[digit];
+                    places[digit] = place + 1;
+                    let to = place.min(room - 1);
+                    keys_out[to] = key;
+                    if has_values {
+                        values_out[to] = values[at];
+                    }
+                }
+            });
         }
     }
 }

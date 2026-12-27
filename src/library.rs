@@ -93,13 +93,17 @@ impl System {
     unsafe fn open(name: &CStr) -> *mut c_void {
         // Otherwise the system shows a window about a library that is damaged.
         const FAIL_CRITICAL_ERRORS: u32 = 1;
+        // The directories of the program and of the system. By itself, Windows also
+        // looks where the program was started, and anyone may have put a library
+        // there.
+        const DEFAULT_DIRECTORIES: u32 = 0x1000;
         let mut before = 0;
         // (The names are ASCII.)
         // SAFETY: the name ends with a zero, and the caller vouches for the library.
         // The mode is that of this thread, and set back.
         unsafe {
             let is_set = SetThreadErrorMode(FAIL_CRITICAL_ERRORS, &mut before) != 0;
-            let library = LoadLibraryA(name.as_ptr());
+            let library = LoadLibraryExA(name.as_ptr(), std::ptr::null_mut(), DEFAULT_DIRECTORIES);
             // (Keeps why it failed.)
             let error = GetLastError();
             if is_set {
@@ -126,6 +130,6 @@ unsafe extern "system" {
     fn SetThreadErrorMode(mode: u32, before: *mut u32) -> i32;
     fn GetLastError() -> u32;
     fn SetLastError(error: u32);
-    fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+    fn LoadLibraryExA(name: *const c_char, reserved: *mut c_void, flags: u32) -> *mut c_void;
     fn GetProcAddress(library: *mut c_void, name: *const c_char) -> *mut c_void;
 }

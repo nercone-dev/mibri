@@ -163,20 +163,18 @@ impl<'a> Writer<'a> {
             masks.iter().filter(|mask| !is_active(mask)).chain(masks.iter().filter(is_active)).collect();
         for mask in others {
             // (No row may be read and written at once.)
-            let rest = self.slot(1);
-            self.compute(Operations::without(), rest, &[*mask, self.active]);
-            self.compute(Operations::copy(Scalar::Bool), *mask, &[rest]);
-            self.give(1, rest);
+            if *mask == self.active {
+                self.steps.push(Step::Fill { to: *mask, size: 1, bits: 0 });
+            } else {
+                self.compute(Operations::take(true), *mask, &[self.active]);
+            }
         }
     }
 
     /// Keeps the lanes of the active ones that are in `others`, too.
     fn keep(&mut self, mask: Slot, others: Slot) {
         if mask != others {
-            let both = self.slot(1);
-            self.compute(Operations::both(), both, &[mask, others]);
-            self.compute(Operations::copy(Scalar::Bool), mask, &[both]);
-            self.give(1, both);
+            self.compute(Operations::take(false), mask, &[others]);
         }
     }
 
@@ -289,10 +287,7 @@ impl<'a> Writer<'a> {
         self.nested(body, active, next)?;
         self.loops.pop();
         self.place(next);
-        let (one, raised) = (self.number(size, 1), self.slot(size));
-        self.compute(Operations::binary(BinaryOp::Add, scalar, false), raised, &[counter, one]);
-        self.compute(Operations::copy(scalar), counter, &[raised]);
-        self.give(size, raised);
+        self.compute(Operations::increase(scalar), counter, &[counter]);
         self.steps.push(Step::Jump(head.0));
         self.place(exit);
         expiring.push(Reverse((self.position, size, counter.0)));

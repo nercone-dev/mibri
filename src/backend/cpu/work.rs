@@ -3,7 +3,7 @@
 use super::CPUProgram;
 use super::team::{Invitations, Team};
 use crate::atomic::AtomicU64;
-use crate::backend::host::AlignedMemory;
+use crate::backend::host::{AlignedMemory, HostMemory};
 use crate::backend::{Command, GroupCount};
 use crate::compile::processor::Frame;
 use crate::device::{BackendKind, Lock};
@@ -48,7 +48,7 @@ impl Worker {
     /// Bytes from which on copies are shared between threads.
     const PARALLEL: usize = 4 << 20;
     /// Bytes for workgroups that a thread keeps for the next dispatch, at most.
-    const KEPT: usize = 1 << 20;
+    const KEPT: usize = 4 << 20;
 
     pub fn run(team: &Team, command: &Command) -> Result<()> {
         match command {
@@ -73,7 +73,7 @@ impl Worker {
                 Self::split(team, *size as usize, &|start, size| {
                     // SAFETY: the frontend checked that both ranges exist and
                     // do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(span.from(start), span.to(start), size) };
+                    unsafe { HostMemory::copy(span.from(start), span.to(start), size) };
                 });
                 Ok(())
             }
@@ -136,9 +136,10 @@ impl Worker {
         let next = AtomicU64::new(0);
         let work = Work { program, arguments: block, count, total, threads, next, failure: Mutex::new(None) };
         if threads == 1 {
-            work.help();
+            work.help()?;
         } else {
-            team.lead(&|| work.help(), |others| work.lead(others));
+            // Without memory for one thread, the others do its part.
+            team.lead(&|| drop(work.help()), |others| work.lead(others));
         }
         match work.failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(error) => Err(error),
@@ -186,11 +187,11 @@ impl Work<'_> {
     /// for a while before it sleeps again.
     const WORTH: Duration = Duration::from_micros(10);
 
-    /// Some of the workgroups that are left; more in the beginning, so that
-    /// all threads are done at about the same time in the end.
-    fn share(&self) -> u64 {
+    /// Some of the workgroups that are left, if so many threads work; more in the
+    /// beginning, so that all of them are done at about the same time in the end.
+    fn share(&self, threads: u64) -> u64 {
         let left = self.total.saturating_sub(self.next.load(Ordering::Relaxed));
-        (left / (self.threads * 4)).max(1)
+        (left / (threads * 4)).max(1)
     }
 
     /// How many threads would be worth calling for what is left, if a workgroup
@@ -227,8 +228,8 @@ impl Work<'_> {
         true
     }
 
-    /// Calls `f` with memory that is ready for workgroups.
-    fn with_scratch(&self, f: impl FnOnce(Frame)) {
+    /// Calls `f` with memory that is ready for workgroups, if there is any.
+    fn with_scratch(&self, f: impl FnOnce(Frame)) -> Result<()> {
         let run = |shared, context| {
             let arguments = self.arguments.from(0);
             let frame = Frame { arguments, shared, context, group: [0; 3], count: self.count, subgroup: 0 };
@@ -238,60 +239,64 @@ impl Work<'_> {
             unsafe { self.program.code.prepare(frame) };
             f(frame);
         };
-        if let Err(error) = Worker::with_scratch(self.program, run) {
-            *Lock::get(&self.failure) = Some(error);
-        }
+        Worker::with_scratch(self.program, run)
     }
 
     /// Does the work, and calls other threads for as much as it seems to be:
     /// at first by what the kernel took last time, and then by what it takes
     /// now, as that depends on loops and data.
     fn lead(&self, others: &Invitations<'_>) {
-        self.with_scratch(|frame| {
+        let done = self.with_scratch(|frame| {
             let mut helpers = 0;
+            // Gives the number of all who work then.
             let mut call = |time: f64| {
                 let wanted = self.wanted(time);
                 if wanted > helpers {
                     others.send((wanted - helpers) as usize);
                     helpers = wanted;
                 }
-                helpers == self.threads - 1
+                helpers + 1
             };
-            let mut has_all = call(*Lock::get(&self.program.time));
-            let (mut part, mut start) = (if has_all { self.share() } else { 1 }, Instant::now());
+            let mut threads = call(*Lock::get(&self.program.time));
+            let mut part = if threads == self.threads { self.share(threads) } else { 1 };
+            let mut start = Instant::now();
             let (mut groups, mut time) = (0, 0.0);
             while let Some(taken) = self.take(part) {
                 let size = taken.end - taken.start;
                 if !self.run(taken, frame) {
                     return;
                 }
-                if has_all && groups > 0 {
-                    part = self.share();
+                if threads == self.threads && groups > 0 {
+                    part = self.share(threads);
                     continue;
                 }
                 let now = Instant::now();
                 let last = now - std::mem::replace(&mut start, now);
                 (groups, time) = (groups + size, time + last.as_nanos() as f64);
-                has_all = call(last.as_nanos() as f64 / size as f64);
+                threads = call(last.as_nanos() as f64 / size as f64);
                 // The clock takes time, too, so it is not asked too often. But the
                 // next workgroups may take much longer than those so far, so a
-                // part is never more than with all threads.
-                part = if last * 4 < Self::WORTH { part * 2 } else { part }.min(self.share());
+                // part is hardly more than with all threads.
+                let most = self.share(threads).min(self.share(self.threads) * 4);
+                part = if last * 4 < Self::WORTH { part * 2 } else { part }.min(most);
             }
             if groups > 0 {
                 *Lock::get(&self.program.time) = time / groups as f64;
             }
         });
+        if let Err(error) = done {
+            Lock::get(&self.failure).get_or_insert(error);
+        }
     }
 
     /// Does a part of the work after the other until nothing is left.
-    fn help(&self) {
+    fn help(&self) -> Result<()> {
         self.with_scratch(|frame| {
-            while let Some(groups) = self.take(self.share()) {
+            while let Some(groups) = self.take(self.share(self.threads)) {
                 if !self.run(groups, frame) {
                     return;
                 }
             }
-        });
+        })
     }
 }

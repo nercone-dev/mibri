@@ -1,6 +1,6 @@
 //! Command buffers, and what is encoded into them.
 
-use super::super::{Allocation, Command, GroupCount, QueueObject, Resource};
+use super::super::{Allocation, Command, Failures, GroupCount, QueueObject, Resource};
 use super::Object;
 use super::context::{Context, MetalProgram};
 use super::memory::{MetalAllocation, MetalTexture};
@@ -16,17 +16,43 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::any::Any;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct QueueState {
     last: u64,
+    /// Without gaps between the numbers.
     running: VecDeque<(u64, Object<dyn MTLCommandBuffer>)>,
-    failures: HashMap<u64, Error>,
+    failures: Failures,
+}
+
+/// Work that waits for other queues, and is given to the device when all of them
+/// are there.
+///
+/// Metal can let the device itself wait for an event. But macOS ends work that has
+/// waited for five seconds, as if it had failed.
+struct Held {
+    buffer: Object<dyn MTLCommandBuffer>,
+    /// Events that are still to come.
+    left: AtomicUsize,
+}
+
+// SAFETY: nothing is encoded any more, and one thread commits.
+unsafe impl Send for Held {}
+// SAFETY: as above.
+unsafe impl Sync for Held {}
+
+impl Held {
+    fn arrive(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.buffer.commit();
+        }
+    }
 }
 
 pub(super) struct MetalQueue {
@@ -61,10 +87,27 @@ impl MetalQueue {
     /// The command buffer of a submission, unless it is known to be done.
     fn find(&self, submission: u64) -> Result<Option<Object<dyn MTLCommandBuffer>>> {
         let state = Lock::get(&self.state);
-        if let Some(error) = state.failures.get(&submission) {
-            return Err(error.clone());
+        state.failures.check(submission)?;
+        let first = state.running.front().map_or(u64::MAX, |(number, _)| *number);
+        let place = submission.checked_sub(first).and_then(|place| usize::try_from(place).ok());
+        Ok(place.and_then(|place| state.running.get(place)).map(|(_, buffer)| buffer.clone()))
+    }
+
+    /// Gives a command buffer to the device once these events have these values.
+    /// Its place in the queue is taken now.
+    fn commit(&self, buffer: &Object<dyn MTLCommandBuffer>, events: Vec<(Object<dyn MTLSharedEvent>, u64)>) {
+        if events.is_empty() {
+            return buffer.commit();
         }
-        Ok(state.running.iter().find(|(number, _)| *number == submission).map(|(_, buffer)| buffer.clone()))
+        buffer.enqueue();
+        let held = Arc::new(Held { buffer: buffer.clone(), left: AtomicUsize::new(events.len()) });
+        for (event, value) in events {
+            let held = held.clone();
+            // (Once each: values only grow, but one call is for one value.)
+            let arrived = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| held.arrive());
+            // SAFETY: the block takes what the listener gives, and Metal keeps it.
+            unsafe { event.notifyListener_atValue_block(&self.context.listener, value, RcBlock::as_ptr(&arrived)) };
+        }
     }
 }
 
@@ -73,10 +116,13 @@ impl QueueObject for MetalQueue {
         autoreleasepool(|_| {
             let buffer =
                 self.queue.commandBuffer().ok_or_else(|| Context::failed("no command buffer could be made"))?;
+            let mut events = Vec::new();
             for fence in waits {
                 match fence.queue.as_any().downcast_ref::<Self>() {
-                    Some(queue) => buffer.encodeWaitForEvent_value(queue.event.as_ref(), fence.submission),
-                    None => fence.wait()?,
+                    Some(queue) if queue.event.signaledValue() >= fence.submission => {}
+                    Some(queue) => events.push((queue.event.clone(), fence.submission)),
+                    // (If it failed, those who read what it wrote get to know.)
+                    None => drop(fence.wait()),
                 }
             }
             let mut encoder = Encoder { context: &self.context, buffer: &buffer, current: Current::None };
@@ -102,13 +148,13 @@ impl QueueObject for MetalQueue {
             // SAFETY: the block takes what the handler gives, and the command
             // buffer keeps it.
             unsafe { buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
-            buffer.commit();
+            self.commit(&buffer, events);
             while let Some((number, buffer)) = state.running.front()
                 && Self::is_finished(buffer)
             {
                 let (number, result) = (*number, Self::outcome(buffer));
                 if let Err(error) = result {
-                    state.failures.insert(number, error);
+                    state.failures.add(number, error);
                 }
                 state.running.pop_front();
             }
@@ -171,6 +217,9 @@ impl Encoder<'_> {
     const INLINE: usize = 4096;
     /// Bytes one dispatch fills at most.
     const FILLED: u64 = 1 << 32;
+    /// Bytes that are copied and filled by kernels among other kernels. To change
+    /// between encoders takes the device longer than to copy so few.
+    const SMALL: u64 = 1 << 20;
 
     fn end(&mut self) {
         match std::mem::replace(&mut self.current, Current::None) {
@@ -281,6 +330,19 @@ impl Encoder<'_> {
                     return Err(Context::failed("not a compute program of this backend"));
                 };
                 self.dispatch(pipeline, arguments, *workgroup, groups, resources)
+            }
+            Command::Copy { from, to, size } if self.suits_kernels(*size) && (from.1 | to.1 | size) % 4 == 0 => {
+                let (source, target) = (Self::memory(&from.0)?, Self::memory(&to.0)?);
+                let pipeline = &self.context.tools()?.copy;
+                let encoder = self.compute()?;
+                encoder.setComputePipelineState(pipeline);
+                // SAFETY: the frontend checked both ranges.
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(target), to.1 as usize, 0);
+                    encoder.setBuffer_offset_atIndex(Some(source), from.1 as usize, 3);
+                }
+                Self::words(&encoder, *size);
+                Ok(())
             }
             Command::Copy { from, to, size } => {
                 let encoder = self.blit()?;
@@ -407,14 +469,25 @@ impl Encoder<'_> {
         Ok(())
     }
 
-    pub(super) fn fill(&mut self, memory: &Arc<dyn Allocation>, offset: u64, size: u64, value: u32) -> Result<()> {
+    /// Whether so few bytes come right after kernels.
+    fn suits_kernels(&self, size: u64) -> bool {
+        matches!(self.current, Current::Compute(..)) && (1..=Self::SMALL).contains(&size)
+    }
+
+    /// Starts the kernel that is set for each word of so many bytes.
+    fn words(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, size: u64) {
+        let threads = MTLSize { width: size as usize / 4, height: 1, depth: 1 };
+        encoder.dispatchThreads_threadsPerThreadgroup(threads, Self::size([256, 1, 1]));
+    }
+
+    fn fill(&mut self, memory: &Arc<dyn Allocation>, offset: u64, size: u64, value: u32) -> Result<()> {
         let buffer = Self::memory(memory)?;
         let byte = value as u8;
-        if value == u32::from_ne_bytes([byte; 4]) {
+        if value == u32::from_ne_bytes([byte; 4]) && !self.suits_kernels(size) {
             self.blit()?.fillBuffer_range_value(buffer, NSRange::new(offset as usize, size as usize), byte);
             return Ok(());
         }
-        let pipeline = self.context.fill()?;
+        let pipeline = &self.context.tools()?.fill;
         let encoder = self.compute()?;
         encoder.setComputePipelineState(pipeline);
         // SAFETY: the value is copied.
@@ -423,9 +496,7 @@ impl Encoder<'_> {
         for start in (0..size.div_ceil(Self::FILLED)).map(|part| part * Self::FILLED) {
             // SAFETY: the range was checked by the frontend.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), (offset + start) as usize, 0) };
-            let words = (size - start).min(Self::FILLED) / 4;
-            let threads = MTLSize { width: words as usize, height: 1, depth: 1 };
-            encoder.dispatchThreads_threadsPerThreadgroup(threads, Self::size([256, 1, 1]));
+            Self::words(&encoder, (size - start).min(Self::FILLED));
         }
         Ok(())
     }

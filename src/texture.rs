@@ -481,7 +481,15 @@ impl Texture {
         let buffer = Buffer::<u8>::from_memory(&self.device, memory, size);
         let mut commands = self.device.commands();
         commands.copy_region_to_buffer(self, region, &buffer)?;
-        commands.submit()?;
+        let copied = commands.submit()?.wait();
+        // Of what was lost in the texture, the copy is lost, too.
+        if let Err(lost) = self.device.activity().check(&buffer.memory, 0, bytes) {
+            if copied.is_ok() {
+                self.device.activity().told(&self.memory, region.level);
+            }
+            return Err(lost);
+        }
+        copied?;
         buffer.read()
     }
 }

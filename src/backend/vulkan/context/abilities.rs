@@ -45,6 +45,37 @@ unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for ShaderFMAFeatures {}
 // SAFETY: as above.
 unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFMAFeatures {}
 
+/// The structure of `VK_KHR_unified_image_layouts`, which is newer than `ash`.
+#[repr(C)]
+pub(super) struct UnifiedLayoutsFeatures {
+    ty: vk::StructureType,
+    pub(super) next: *mut c_void,
+    pub(super) layouts: vk::Bool32,
+    video: vk::Bool32,
+}
+
+impl Default for UnifiedLayoutsFeatures {
+    fn default() -> Self {
+        Self {
+            ty: <Self as vk::TaggedStructure>::STRUCTURE_TYPE,
+            next: std::ptr::null_mut(),
+            layouts: vk::FALSE,
+            video: vk::FALSE,
+        }
+    }
+}
+
+// SAFETY: number and layout are those of
+// `VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR` in the Vulkan headers.
+unsafe impl vk::TaggedStructure for UnifiedLayoutsFeatures {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1000527000);
+}
+
+// SAFETY: the specification lets it extend this structure.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for UnifiedLayoutsFeatures {}
+// SAFETY: as above.
+unsafe impl vk::ExtendsDeviceCreateInfo for UnifiedLayoutsFeatures {}
+
 /// What a physical device can do, as far as Mibri cares.
 pub struct Abilities {
     pub info: DeviceInfo,
@@ -68,6 +99,12 @@ pub struct Abilities {
     /// needs, as extensions of 1.2.
     pub(super) is_1_3: bool,
     pub(super) has_maintenance: bool,
+    /// Whether every use of an image is as fast in the layout `GENERAL` as in
+    /// one of its own.
+    pub unifies_layouts: bool,
+    /// Whether the window system tells when it is done with an image.
+    #[cfg(feature = "surface")]
+    pub tells_shown: bool,
 }
 
 /// The features that Vulkan 1.3 made of extensions, each in a structure of its
@@ -120,8 +157,11 @@ impl Abilities {
     pub(super) const RECONVERGENCE: &CStr = c"VK_KHR_shader_maximal_reconvergence";
     pub(super) const FMA: &CStr = c"VK_KHR_shader_fma";
     pub(super) const BUDGET: &CStr = ash::ext::memory_budget::NAME;
+    pub(super) const LAYOUTS: &CStr = c"VK_KHR_unified_image_layouts";
     #[cfg(feature = "surface")]
     const SWAPCHAIN: &CStr = ash::khr::swapchain::NAME;
+    #[cfg(feature = "surface")]
+    const PRESENT_FENCES: &CStr = ash::ext::swapchain_maintenance1::NAME;
 
     /// What the device can do, or `None` if it lacks something every kernel
     /// may use.
@@ -137,7 +177,7 @@ impl Abilities {
             }
             let is_1_3 = version >= vk::API_VERSION_1_3;
             let known = functions.enumerate_device_extension_properties(device).ok()?;
-            let extensions = Self::extensions(&known, is_1_3);
+            let extensions = Self::extensions(instance, &known, is_1_3);
 
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -146,6 +186,9 @@ impl Abilities {
             let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
             let mut fma = ShaderFMAFeatures::default();
+            let mut unified = UnifiedLayoutsFeatures::default();
+            #[cfg(feature = "surface")]
+            let mut fences = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12);
             // (Drivers leave structures alone that they do not know: false.)
             features = features
@@ -166,6 +209,13 @@ impl Abilities {
             }
             if extensions.contains(Self::FMA) {
                 features = features.push_next(&mut fma);
+            }
+            if extensions.contains(Self::LAYOUTS) {
+                features = features.push_next(&mut unified);
+            }
+            #[cfg(feature = "surface")]
+            if extensions.contains(Self::PRESENT_FENCES) {
+                features = features.push_next(&mut fences);
             }
             functions.get_physical_device_features2(device, &mut features);
             let core = features.features;
@@ -195,6 +245,8 @@ impl Abilities {
                 core.shader_int16,
                 core.shader_storage_image_read_without_format,
                 core.shader_storage_image_write_without_format,
+                core.shader_sampled_image_array_dynamic_indexing,
+                core.shader_storage_image_array_dynamic_indexing,
                 v11.storage_buffer16_bit_access,
                 v12.shader_int8,
                 v12.storage_buffer8_bit_access,
@@ -317,7 +369,7 @@ impl Abilities {
                 own_math: true,
                 fma: true,
                 exact_fma: options.fma[1] && (options.fma[2] || !info.float64),
-                reductions: Target::WORDS,
+                reductions: Self::reductions(float16, has(core.shader_float64)),
                 float_atomics: float_atomics == [true; 2],
                 long_loops: false,
                 tiles,
@@ -341,24 +393,54 @@ impl Abilities {
                 updates_unused: has(v12.descriptor_binding_update_unused_while_pending),
                 is_1_3,
                 has_maintenance: has(later.maintenance.maintenance4),
+                unifies_layouts: has(unified.layouts),
+                #[cfg(feature = "surface")]
+                tells_shown: has(fences.swapchain_maintenance1),
             })
         }
     }
 
     /// Those of the extensions of a device that Mibri makes use of.
-    fn extensions(known: &[vk::ExtensionProperties], is_1_3: bool) -> HashSet<&'static CStr> {
+    fn extensions(instance: &Instance, known: &[vk::ExtensionProperties], is_1_3: bool) -> HashSet<&'static CStr> {
         let mut extensions: HashSet<&'static CStr> = HashSet::new();
-        let wanted = [Self::FLOAT_ATOMICS, Self::MATRIX, Self::IMPORT, Self::RECONVERGENCE, Self::FMA, Self::BUDGET];
+        let wanted = [
+            Self::FLOAT_ATOMICS,
+            Self::MATRIX,
+            Self::IMPORT,
+            Self::RECONVERGENCE,
+            Self::FMA,
+            Self::BUDGET,
+            Self::LAYOUTS,
+        ];
         let later = if is_1_3 { &[] } else { &Later::EXTENSIONS[..] };
         let wanted = wanted.into_iter().chain(later.iter().copied());
-        #[cfg(feature = "surface")]
-        let wanted = wanted.chain([Self::SWAPCHAIN]);
+        let wanted = wanted.chain(instance.window_extensions().iter().copied());
         for name in wanted {
             if known.iter().any(|e| e.extension_name_as_c_str() == Ok(name)) {
                 extensions.insert(name);
             }
         }
         extensions
+    }
+
+    /// The types that lanes can put together: all there are, as
+    /// `shaderSubgroupExtendedTypes` says.
+    fn reductions(float16: bool, float64: bool) -> &'static [Scalar] {
+        // (Those that may be missing are at the ends.)
+        const ALL: &[Scalar] = &[
+            Scalar::F16,
+            Scalar::I8,
+            Scalar::U8,
+            Scalar::I16,
+            Scalar::U16,
+            Scalar::I32,
+            Scalar::U32,
+            Scalar::F32,
+            Scalar::I64,
+            Scalar::U64,
+            Scalar::F64,
+        ];
+        &ALL[usize::from(!float16)..ALL.len() - usize::from(!float64)]
     }
 
     /// How many textures, samplers and storage textures can exist at a time.

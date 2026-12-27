@@ -178,10 +178,19 @@ impl Team {
         let shared: Arc<Shared> = Arc::default();
         let start = |index| {
             let shared = shared.clone();
-            std::thread::Builder::new().name(format!("mibri-{index}")).spawn(move || shared.work()).ok()
+            Self::thread(format!("mibri-{index}")).spawn(move || shared.work()).ok()
         };
         let threads = (1..size).map_while(start).collect();
         Self { shared, threads }
+    }
+
+    /// A thread that runs kernels. Without optimization, those that are compiled
+    /// with the program can take megabytes of stack. (The system gives the memory
+    /// when it is used. With 32 bits there may be no addresses for so much.)
+    pub fn thread(name: String) -> std::thread::Builder {
+        const STACK: usize = 16 << 20;
+        let thread = std::thread::Builder::new().name(name);
+        if cfg!(target_pointer_width = "64") { thread.stack_size(STACK) } else { thread }
     }
 
     /// How many threads work together at most.

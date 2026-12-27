@@ -93,9 +93,11 @@ Numbers in textures and buffers have the byte order of the host.
 
 Two limits of single backends:
 
-- Vulkan: do not copy from a render target on one queue while another queue samples it.
+- Vulkan: do not copy from a render target on one queue while another queue samples it, unless the device has
+  `VK_KHR_unified_image_layouts`.
 - HIP: atomic operations on host memory (`HostWrite`, `HostRead`) need a computer whose
-  PCIe slots pass them on.
+  PCIe slots pass them on, and those know no sums of `f32`, differences, minimum or maximum. GPUs before the RX 9000
+  leave out what is not possible without an error. Let kernels count in memory of the device, and copy the result.
 
 A `Dispatch::Indirect` on CUDA and HIP makes the submitting thread wait for the work
 before it, because these interfaces have no such dispatch.

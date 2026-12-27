@@ -137,7 +137,7 @@ impl Precompiler {
         if self.written.is_none() {
             if code.exists() {
                 // What an earlier run of the build script left.
-                std::fs::remove_dir_all(&code).map_err(|error| Self::failed(&code, error))?;
+                Self::clean(&code).map_err(|error| Self::failed(&code, error))?;
             }
             std::fs::create_dir_all(&code).map_err(|error| Self::failed(&code, error))?;
         }
@@ -164,7 +164,8 @@ impl Precompiler {
                 );
                 format!("Processor(ProcessorCode::new({name}::run, {}))", source.context_size)
             } else {
-                format!("Bytes(include_bytes!({:?}))", code.join(fingerprint.to_string()))
+                // (Rust looks beside the file that says so.)
+                format!("Bytes(include_bytes!(\"{}/{fingerprint}\"))", Self::CODE)
             };
             let _ = writeln!(
                 entries,
@@ -193,6 +194,23 @@ impl Precompiler {
             processors.join(", ")
         );
         std::fs::write(&path, text).map_err(|error| Self::failed(&path, error))
+    }
+
+    /// Removes the code of kernels from a directory, and nothing else: it may be
+    /// one of the user's that has the same name.
+    fn clean(code: &Path) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(code)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_ours = name.to_str().is_some_and(|name| {
+                let name = name.trim_end_matches(".metallib").trim_end_matches(".metal");
+                name.len() == 2 * size_of::<Fingerprint>() && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+            if is_ours && entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     fn failed(path: &Path, error: std::io::Error) -> Error {

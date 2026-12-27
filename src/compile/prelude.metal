@@ -32,8 +32,9 @@ inline T mibri_saturate(F x) {
   return T(value);
 }
 
-inline uint mibri_count_ones(uint x) { return popcount(x); }
-inline uint mibri_leading_zeros(uint x) { return clz(x); }
+// `popcount` and `clz` look at 16 bits only if the number was made of a `short`.
+inline uint mibri_count_ones(uint x) { return popcount(reverse_bits(x)); }
+inline uint mibri_leading_zeros(uint x) { return ctz(reverse_bits(x)); }
 inline uint mibri_trailing_zeros(uint x) { return ctz(x); }
 inline uint mibri_reverse_bits(uint x) { return reverse_bits(x); }
 
@@ -53,8 +54,26 @@ inline uint mibri_divide(uint a, uint b) {
   return q + uint(a - q * b >= b);
 }
 
-inline uint mibri_remainder(uint a, uint b) {
+// It takes this way for longer numbers, too, if it knows that they are short.
+inline ulong mibri_divide(ulong a, ulong b) {
+  if (((a | b) >> 32) == 0) return mibri_divide(uint(a), uint(b));
+  return a / b;
+}
+
+inline long mibri_divide(long a, long b) {
+  const ulong q = mibri_divide(a < 0 ? 0 - ulong(a) : ulong(a), b < 0 ? 0 - ulong(b) : ulong(b));
+  return long((a < 0) != (b < 0) ? 0 - q : q);
+}
+
+template <typename T>
+inline T mibri_remainder(T a, T b) {
   return a - mibri_divide(a, b) * b;
+}
+
+// What is too large for a half becomes infinite. By itself it was the largest half
+// now and then, in large kernels.
+inline half mibri_narrow(float x) {
+  return fabs(x) >= 65520.0f ? copysign(half(INFINITY), x < 0 ? -1.0h : 1.0h) : half(x);
 }
 
 // Metal's exchange may fail for no reason; ours fails only for another value.

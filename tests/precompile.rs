@@ -136,6 +136,20 @@ fn known_profiles_are_those_of_devices() {
     });
 }
 
+/// The directory for kernels may have the name of something else.
+#[test]
+fn files_of_others_stay() {
+    let directory = Directory::new("others");
+    let code = directory.0.join("mibri");
+    std::fs::create_dir_all(code.join("src")).unwrap();
+    let (own, others) = (code.join("0123456789abcdef".repeat(4)), [code.join("notes"), code.join("src/lib.rs")]);
+    std::fs::write(&own, "old").unwrap();
+    others.iter().for_each(|file| std::fs::write(file, "precious").unwrap());
+    Precompiler::new(&directory.0).finish().unwrap();
+    assert!(others.iter().all(|file| std::fs::read(file).unwrap() == b"precious"));
+    assert!(!own.exists(), "what an earlier run left");
+}
+
 /// Every target of Rust gives processors, and they build all kernels.
 #[test]
 fn processors_of_targets() {

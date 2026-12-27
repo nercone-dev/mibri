@@ -83,7 +83,11 @@ pub trait Convert<To> {
 }
 
 /// The same bits as another type of the same size.
-pub trait Reinterpret<To> {
+///
+/// # Safety
+///
+/// Both are plain numbers of one size, for which any bits are right.
+pub unsafe trait Reinterpret<To> {
     fn reinterpret(self) -> To;
 }
 
@@ -111,7 +115,8 @@ casts_to_all!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
 macro_rules! same_size {
     ($($from:ty => $($to:ty),*;)*) => {
         $($(
-            impl Reinterpret<$to> for $from {
+            // SAFETY: they are, or the bytes would not fit.
+            unsafe impl Reinterpret<$to> for $from {
                 #[inline(always)]
                 fn reinterpret(self) -> $to {
                     <$to>::from_ne_bytes(self.to_ne_bytes())

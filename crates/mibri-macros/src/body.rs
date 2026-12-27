@@ -155,6 +155,8 @@ impl Translator {
         }
     }
 
+    const NO_COPIES: &str = "an array cannot be copied in a kernel; borrow it with `&mut`, or copy its elements";
+
     /// The statements of a block, without braces.
     pub fn block(&mut self, block: &Block) -> Result<TokenStream> {
         self.scopes.push(HashMap::new());
@@ -192,7 +194,9 @@ impl Translator {
                 let conditions = Self::conditions(&m.attrs)?;
                 let inner = &m.mac;
                 let expr = self.macro_call(inner);
-                Ok(if last && m.semi_token.is_none() { expr } else { quote!(#conditions { #expr; }) })
+                // (With `cfg` it may be gone, so it gives nothing.)
+                let is_result = last && m.semi_token.is_none() && conditions.is_empty();
+                Ok(if is_result { expr } else { quote!(#conditions { #expr; }) })
             }
         }
     }
@@ -244,8 +248,7 @@ impl Translator {
             return Err(Error::new(local.span(), "`let ... else` cannot be used in a kernel"));
         }
         if self.names(&init.expr, Name::Array) {
-            let message = "an array cannot be copied in a kernel; borrow it with `&mut`, or copy its elements";
-            return Err(Error::new(init.expr.span(), message));
+            return Err(Error::new(init.expr.span(), Self::NO_COPIES));
         }
         if host_type {
             let value = self.value(&init.expr)?;
@@ -319,7 +322,8 @@ impl Translator {
             Expr::Paren(paren) => self.staged(&paren.expr),
             Expr::Group(group) => self.staged(&group.expr),
             Expr::Tuple(tuple) => {
-                let elements = tuple.elems.iter().map(|e| self.staged(e)).collect::<Result<Vec<_>>>()?;
+                let element = |e| Self::expect_plain(e).and_then(|()| self.staged(e));
+                let elements = tuple.elems.iter().map(element).collect::<Result<Vec<_>>>()?;
                 Ok(quote!((#(#elements,)*)))
             }
             _ => self.value(expr),
@@ -334,6 +338,14 @@ impl Translator {
                 Some(quote_spanned!(span=> ::mibri::kernel::Language::integer(#sign #int)))
             }
             Lit::Float(float) if float.suffix().is_empty() => {
+                let digits = float.base10_digits();
+                if let (Ok(double), Ok(single)) = (digits.parse::<f64>(), digits.parse::<f32>())
+                    && double as f32 != single
+                {
+                    return Some(
+                        quote_spanned!(span=> ::mibri::kernel::Language::decimal(#sign #float, #sign #single)),
+                    );
+                }
                 Some(quote_spanned!(span=> ::mibri::kernel::Language::float(#sign #float)))
             }
             // Sizes only exist on the host.
@@ -352,19 +364,22 @@ impl Translator {
             Expr::Index(index) => {
                 let base = match self.place(&index.expr)? {
                     Some(place) => place,
-                    None => self.value(&index.expr)?,
+                    None => self.borrowed(&index.expr)?,
                 };
                 let at = self.value(&index.index)?;
                 Some(quote_spanned!(expr.span()=> (#base).at(#at)))
             }
-            Expr::Field(field) => match (self.place(&field.base)?, &field.member) {
-                (Some(base), Member::Named(name)) => match Swizzle::of(name) {
-                    Swizzle::Place => Some(quote_spanned!(expr.span()=> (#base).#name())),
-                    Swizzle::Value => None,
-                    Swizzle::None => Some(quote_spanned!(expr.span()=> (#base).#name)),
-                },
-                _ => None,
-            },
+            Expr::Field(field) => {
+                let Member::Named(name) = &field.member else { return Ok(None) };
+                let swizzle = Swizzle::of(name);
+                if swizzle == Swizzle::Value {
+                    return Ok(None);
+                }
+                self.place(&field.base)?.map(|base| match swizzle {
+                    Swizzle::None => quote_spanned!(expr.span()=> (#base).#name),
+                    _ => quote_spanned!(expr.span()=> (#base).#name()),
+                })
+            }
             Expr::Paren(paren) => self.place(&paren.expr)?,
             Expr::Group(group) => self.place(&group.expr)?,
             Expr::Unary(unary) if matches!(unary.op, UnOp::Deref(_)) => self.place(&unary.expr)?,
@@ -410,9 +425,26 @@ impl Translator {
         )
     }
 
+    /// An expression that may name an array, which is not copied here.
+    fn borrowed(&mut self, expr: &Expr) -> Result<TokenStream> {
+        if self.names(expr, Name::Array) { Ok(quote!(#expr)) } else { self.value(expr) }
+    }
+
+    /// Refuses `cfg` and other attributes where they would be left out without a
+    /// word.
+    fn expect_plain(expr: &Expr) -> Result<()> {
+        match Self::attributes(expr).first() {
+            Some(attribute) => Err(Error::new(attribute.span(), "attributes cannot be used here in a kernel")),
+            None => Ok(()),
+        }
+    }
+
     /// An expression as an operand: literals stay as they are.
     pub fn value(&mut self, expr: &Expr) -> Result<TokenStream> {
         let span = expr.span();
+        if matches!(expr, Expr::Path(_)) && self.names(expr, Name::Array) {
+            return Err(Error::new(span, Self::NO_COPIES));
+        }
         if let Some(place) = self.place(expr)? {
             return Ok(quote_spanned!(span=> ::mibri::kernel::Variable::get(&#place)));
         }
@@ -423,10 +455,11 @@ impl Translator {
                 quote_spanned!(span=> (#inner))
             }
             Expr::Group(group) => self.value(&group.expr)?,
-            Expr::Reference(reference) => match self.place(&reference.expr)? {
-                Some(place) if reference.mutability.is_some() => place,
-                _ => self.value(&reference.expr)?,
+            Expr::Reference(reference) if reference.mutability.is_some() => match self.place(&reference.expr)? {
+                Some(place) => place,
+                None => self.borrowed(&reference.expr)?,
             },
+            Expr::Reference(reference) => self.borrowed(&reference.expr)?,
             Expr::Binary(binary) => self.binary(binary)?,
             Expr::Unary(unary) => {
                 let inner = self.value(&unary.expr)?;
@@ -465,9 +498,10 @@ impl Translator {
             Expr::MethodCall(call) => {
                 let (method, turbofish) = (&call.method, &call.turbofish);
                 let atomic = method.to_string().starts_with("atomic_");
-                let receiver = match self.place(&call.receiver)? {
-                    Some(place) if atomic => place,
-                    _ => self.value(&call.receiver)?,
+                let place = if atomic { self.place(&call.receiver)? } else { None };
+                let receiver = match place {
+                    Some(place) => place,
+                    None => self.borrowed(&call.receiver)?,
                 };
                 let arguments = self.arguments(&call.args)?;
                 quote_spanned!(span=> (#receiver).#method #turbofish(#(#arguments),*))
@@ -506,11 +540,11 @@ impl Translator {
                 quote_spanned!(span=> unsafe { #body })
             }
             Expr::Tuple(tuple) => {
-                let elements = tuple.elems.iter().map(|e| self.value(e)).collect::<Result<Vec<_>>>()?;
+                let elements = self.arguments(&tuple.elems)?;
                 quote_spanned!(span=> (#(#elements,)*))
             }
             Expr::Array(array) => {
-                let elements = array.elems.iter().map(|e| self.value(e)).collect::<Result<Vec<_>>>()?;
+                let elements = self.arguments(&array.elems)?;
                 quote_spanned!(span=> [#(#elements),*])
             }
             Expr::Repeat(repeat) => {
@@ -548,7 +582,8 @@ impl Translator {
     }
 
     fn arguments(&mut self, arguments: &syn::punctuated::Punctuated<Expr, syn::Token![,]>) -> Result<Vec<TokenStream>> {
-        arguments.iter().map(|argument| self.value(argument)).collect()
+        let argument = |argument| Self::expect_plain(argument).and_then(|()| self.value(argument));
+        arguments.iter().map(argument).collect()
     }
 
     fn no_label(label: &Option<syn::Label>) -> Result<()> {
@@ -806,6 +841,9 @@ impl Translator {
         }
         let mut fields = TokenStream::new();
         for field in &structure.fields {
+            if let Some(attribute) = field.attrs.first() {
+                return Err(Error::new(attribute.span(), "attributes cannot be used here in a kernel"));
+            }
             let (member, value) = (&field.member, self.value(&field.expr)?);
             let Member::Named(name) = member else {
                 return Err(Error::new(span, "a structure of a kernel has named fields"));

@@ -162,6 +162,19 @@ pub enum AtomicOp {
     Exchange,
 }
 
+impl AtomicOp {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
+        match self {
+            Self::Load | Self::Store | Self::Exchange => matches!(scalar.size(), 4 | 8),
+            Self::Add => matches!(scalar.size(), 4 | 8) && !matches!(scalar, Scalar::F64),
+            Self::Sub | Self::Min | Self::Max | Self::And | Self::Or | Self::Xor => {
+                matches!(scalar.size(), 4 | 8) && !scalar.is_float()
+            }
+        }
+    }
+}
+
 /// Where a buffer's memory comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Root {

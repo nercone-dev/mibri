@@ -646,3 +646,68 @@ fn constants_can_end_a_recursion() {
         }
     });
 }
+
+#[kernel]
+fn declared_later(out: &mut [u32]) {
+    for i in 0..4u32 {
+        let x: u32;
+        if i == 0 {
+            x = 7;
+        }
+        out[i] = x;
+    }
+}
+
+/// Rust refuses to read such a variable. Here it is zero, and never what another
+/// round left.
+#[test]
+fn variables_do_not_outlive_a_round() {
+    Devices::each(|device| {
+        let out = device.buffer_from(&[9u32; 4]).unwrap();
+        device.run(declared_later(&out), 1).unwrap();
+        assert_eq!(out.read().unwrap(), [7, 0, 0, 0]);
+    });
+}
+
+macro_rules! put {
+    ($out:expr, $value:expr) => {
+        Variable::set(&$out.at(0u32), $value)
+    };
+}
+
+#[kernel]
+fn left_out(out: &mut [u32]) {
+    put! { out, 1u32 }
+    #[cfg(any())]
+    put! { out, 2u32 }
+}
+
+#[test]
+fn what_is_configured_away_is_not_there() {
+    Devices::each(|device| {
+        let out = device.buffer_from(&[0u32]).unwrap();
+        device.run(left_out(&out), 1).unwrap();
+        assert_eq!(out.read().unwrap(), [1]);
+    });
+}
+
+#[allow(clippy::excessive_precision)]
+#[kernel]
+fn literals(out: &mut [f32]) {
+    let typed: f32 = 1.00000017881393432617187499;
+    out[0] = typed;
+    out[1] = -1.00000017881393432617187499;
+    out[2] = 0.1;
+}
+
+/// Literals are the nearest number of their own type.
+#[test]
+#[allow(clippy::excessive_precision)]
+fn literals_are_rounded_once() {
+    Devices::each(|device| {
+        let out = device.buffer::<f32>(3).unwrap();
+        device.run(literals(&out), 1).unwrap();
+        let expected = [1.00000017881393432617187499f32, -1.00000017881393432617187499, 0.1];
+        assert_eq!(out.read().unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), expected.map(f32::to_bits));
+    });
+}

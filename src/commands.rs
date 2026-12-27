@@ -5,6 +5,7 @@ mod queue;
 pub use queue::Fence;
 pub(crate) use queue::{Activity, Queue, Turn};
 
+use crate::backend::host::HostMemory;
 use crate::backend::{Allocation, Command, GroupCount, Resource};
 use crate::buffer::Buffer;
 use crate::device::{Device, Lock, QueueKind};
@@ -417,7 +418,7 @@ impl Commands {
         // SAFETY: `size` bytes from `offset` on lie in the allocation, and no
         // one else uses them: the pool gives memory to one list at a time.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.add(offset as usize).as_ptr(), bytes.len());
+            HostMemory::copy(bytes.as_ptr(), mapped.add(offset as usize).as_ptr(), bytes.len());
         }
         Ok((memory, offset))
     }

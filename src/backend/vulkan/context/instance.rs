@@ -78,6 +78,8 @@ impl Instance {
             ash::khr::wayland_surface::NAME,
             ash::khr::win32_surface::NAME,
             ash::khr::android_surface::NAME,
+            ash::khr::get_surface_capabilities2::NAME,
+            ash::ext::surface_maintenance1::NAME,
         ]
     }
 
@@ -90,6 +92,21 @@ impl Instance {
     #[cfg(feature = "surface")]
     pub fn has(&self, extension: &CStr) -> bool {
         self.extensions.contains(&extension)
+    }
+
+    /// The extensions of devices that windows make use of.
+    #[cfg(feature = "surface")]
+    pub(super) fn window_extensions(&self) -> &'static [&'static CStr] {
+        const WANTED: [&CStr; 2] = [ash::khr::swapchain::NAME, ash::ext::swapchain_maintenance1::NAME];
+        // (The second one needs these of the instance.)
+        let needed =
+            [ash::khr::surface::NAME, ash::khr::get_surface_capabilities2::NAME, ash::ext::surface_maintenance1::NAME];
+        if needed.iter().all(|name| self.has(name)) { &WANTED } else { &WANTED[..1] }
+    }
+
+    #[cfg(not(feature = "surface"))]
+    pub(super) fn window_extensions(&self) -> &'static [&'static CStr] {
+        &[]
     }
 
     pub fn devices(&self) -> Vec<vk::PhysicalDevice> {
