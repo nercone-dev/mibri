@@ -1,7 +1,7 @@
 //! What every operation means for one lane.
 //!
 //! The interpreter goes through rows of lanes with these functions, and the
-//! source of precompiled kernels ([`RustWriter`](super::source::RustWriter))
+//! source of precompiled kernels ([`RustWriter`](super::precompiled::RustWriter))
 //! calls them, so that both compute the same. None of them panics, whatever
 //! lanes hold that nobody looks at.
 

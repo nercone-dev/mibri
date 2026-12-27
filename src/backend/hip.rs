@@ -5,9 +5,10 @@ use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
 use crate::cache::FileCache;
 use crate::compile::c::CWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
+use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
-use crate::precompile::{Format, PrecompiledCode, Profile, Supply};
+use crate::precompile::{Format, PrecompiledCode, Profile};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::{Arc, OnceLock};
@@ -110,8 +111,8 @@ impl StreamCompiler for HIPCompiler {
     fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<ModuleCode> {
         let format = self.supply.format();
         // (Code that the driver refused is compiled again, from the source.)
-        if !fresh && let Some(PrecompiledCode::Bytes(bytes)) = self.supply.find(kernel, BackendKind::HIP)? {
-            return Ok(ModuleCode { bytes: bytes.to_vec(), kept: true });
+        if !fresh && let Some(PrecompiledCode::Bytes(bytes)) = self.supply.precompiled(kernel) {
+            return Ok(ModuleCode { bytes: bytes.into(), kept: self.supply.engines().jit });
         }
         let source = self.supply.source(kernel)?;
         let options = format.options();
@@ -119,14 +120,14 @@ impl StreamCompiler for HIPCompiler {
         let key = |version: &c_int| [format!("HIP {version}\n{}\n", options.join("\n")).as_bytes(), &source].concat();
         let kept = self.cache.as_ref().map(|(cache, version)| (cache, key(version)));
         if !fresh && let Some(bytes) = kept.as_ref().and_then(|(cache, key)| cache.get(key)) {
-            return Ok(ModuleCode { bytes, kept: true });
+            return Ok(ModuleCode { bytes: bytes.into(), kept: true });
         }
         let bytes = HIPBackend::compile_source(&kernel.name, &source, &options)?;
         if let Some((cache, key)) = kept {
             // The kernel runs all the same when it cannot be kept.
             let _ = cache.put(&key, &bytes);
         }
-        Ok(ModuleCode { bytes, kept: false })
+        Ok(ModuleCode { bytes: bytes.into(), kept: false })
     }
 
     fn entry(&self) -> &'static str {

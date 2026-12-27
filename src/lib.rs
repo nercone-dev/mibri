@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 // Clippy reports initializers that are `const` already on targets without native thread
 // locals: https://github.com/rust-lang/rust-clippy/issues/17566
-#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+#![cfg_attr(any(target_os = "android", target_os = "solaris"), allow(clippy::missing_const_for_thread_local))]
 
 // The macros name the crate; inside of it the name has to exist too.
 extern crate self as mibri;
@@ -14,6 +14,7 @@ mod cache;
 mod commands;
 pub mod compile;
 mod device;
+pub mod engine;
 mod error;
 pub mod ir;
 pub mod kernel;
@@ -37,6 +38,7 @@ pub use bytemuck;
 pub use cache::FileCache;
 pub use commands::{Commands, Dispatch, Fence};
 pub use device::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, QueueKind};
+pub use engine::{Engine, Engines};
 pub use error::{Error, Result};
 pub use half;
 pub use ir::Access;

@@ -1,11 +1,12 @@
 # Testing
 
-`cargo test` runs every test on every device of the machine. `MIBRI_BACKEND` limits it to one backend. The CPU interprets
-there, with 32 lanes and with 8.
+`cargo test` runs every test on every device of the machine. `MIBRI_BACKEND` limits it to one backend. The CPU
+is there up to three times: interpreting with 32 lanes and with 8, and with `jit` where that is possible. Each of these devices
+may use only one engine (`Engines::only`), so that none hides the failure of another.
 
 `tests/precompiled.sh` tests kernels that are compiled ahead, for the CPU and for GPUs: it notes the kernels of
 all tests (`MIBRI_TEST_RECORD`), compiles them into the tests (`--cfg mibri_precompiled`), and runs these again. Devices are
-then opened with `require_precompiled`, so that a kernel that is not found fails. A change of `RustWriter`, `lanes.rs`,
+then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is not found fails. A change of `RustWriter`, `lanes.rs`,
 `vectors.rs` or `scalar.rs` has to be tested this way: `cargo test` alone does not compile what they give.
 
 | File | Subject |
@@ -18,6 +19,7 @@ then opened with `require_precompiled`, so that a kernel that is not found fails
 | `tests/language.rs` | What the macros make of Rust's syntax, and corners of the types |
 | `tests/safety.rs` | Mistakes in safe code give errors or defined results |
 | `tests/failures.rs` | Failures of the device reach the program |
+| `tests/engines.rs` | Which engine a device takes, and that it takes no other |
 | `tests/precompile.rs` | Build scripts find the kernels that devices ask for |
 | Documentation | Every example of `README.md` and `docs/` |
 
@@ -89,7 +91,7 @@ The same works for `i686-unknown-linux-musl`, `riscv64gc-unknown-linux-musl`, `p
 32-bit programs run out of addresses when many tests open devices at the same time. Mesa's llvmpipe
 then gives pointers that lead nowhere, and the program crashes: use `RUST_TEST_THREADS=2`.
 
-Comparing the two ways of the CPU backend finds more than either alone. Random kernels with nested
+Comparing the engines of the CPU backend finds more than either alone. Random kernels with nested
 loops, `break`, `return`, arrays, barriers and operations of subgroups (about 1,200, with 4 to 32 lanes, on AArch64, AVX2 and
 SSE2) gave the same results before compiled kernels were first released.
 

@@ -53,6 +53,7 @@ jobs:
       rust-target-checks: |
         x86_64-linux aarch64-linux-android --lib
         x86_64-linux x86_64-unknown-freebsd --lib
+        x86_64-linux x86_64-pc-solaris --lib
         x86_64-linux i686-unknown-linux-gnu --lib
         x86_64-linux armv7-unknown-linux-gnueabihf --lib
         x86_64-linux riscv64gc-unknown-linux-gnu --lib

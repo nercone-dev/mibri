@@ -180,7 +180,8 @@ impl Precompiler {
         let text = format!(
             "// Written by Mibri.\n{{\n\
              #[allow(warnings, clippy::all, clippy::pedantic, clippy::restriction)]\nmod kernels {{\n\
-             use ::mibri::compile::processor::{{Instructions, ProcessorCode, lanes::*}};\n\
+             use ::mibri::compile::processor::Instructions;\n\
+             use ::mibri::compile::processor::precompiled::{{ProcessorCode, lanes::*}};\n\
              use ::mibri::precompile::{{Fingerprint, Precompiled, PrecompiledCode, PrecompiledKernel}};\n\n\
              {functions}\
              const PROCESSORS: &[(Instructions, u32)] = &[{}];\n\

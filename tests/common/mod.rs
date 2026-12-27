@@ -2,7 +2,9 @@
 
 use mibri::backend::Backends;
 use mibri::compile::processor::Processor;
-use mibri::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, FileCache, Precompiled, Precompiler};
+use mibri::{
+    BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, Engine, Engines, FileCache, Precompiled, Precompiler,
+};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -65,7 +67,7 @@ impl Devices {
             // HIP takes minutes to compile all kernels of the tests.
             let cache = std::env::var_os("MIBRI_TEST_CACHE").map(|path| FileCache::open(path).unwrap());
             let options = DeviceOptions { validation: true, program_cache: cache, ..DeviceOptions::default() };
-            // The processor runs kernels in two ways, if some were compiled. The
+            // The processor has several engines, and each of them runs every test. The
             // interpreter has rows that not every subgroup fills.
             let ways = |info: DeviceInfo| -> Vec<Device> {
                 let open = |options: DeviceOptions| {
@@ -76,11 +78,21 @@ impl Devices {
                     return vec![Recording::device(&info, options.clone(), directory.into())];
                 }
                 #[cfg(mibri_precompiled)]
-                let options =
-                    DeviceOptions { precompiled: vec![&KERNELS], require_precompiled: true, ..options.clone() };
-                let mut devices = vec![open(options.clone())];
-                if info.backend == BackendKind::CPU && cfg!(not(mibri_precompiled)) {
-                    devices.push(open(DeviceOptions { cpu_subgroup_size: Some(8), ..options.clone() }));
+                let options = DeviceOptions {
+                    precompiled: vec![&KERNELS],
+                    engines: Engines::only(Engine::Precompiled),
+                    ..options.clone()
+                };
+                if info.backend != BackendKind::CPU || cfg!(mibri_precompiled) {
+                    return vec![open(options.clone())];
+                }
+                let interpreter = Engines::only(Engine::Interpreter);
+                let mut devices = vec![
+                    open(DeviceOptions { engines: interpreter, ..options.clone() }),
+                    open(DeviceOptions { engines: interpreter, cpu_subgroup_size: Some(8), ..options.clone() }),
+                ];
+                if Processor::has_jit() {
+                    devices.push(open(DeviceOptions { engines: Engines::only(Engine::JIT), ..options.clone() }));
                 }
                 devices
             };

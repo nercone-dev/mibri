@@ -33,8 +33,9 @@ fn main() -> mibri::Result<()> {
   looked for at run time, and a program without any still runs on the CPU.
 - **Compiled ahead if you like.** With [a few lines of a build
   script](docs/precompiling.md) kernels become machine code, SPIR-V, PTX or Metal
-  libraries inside of your program. CPUs need this to be fast: Mibri makes no machine
-  code at run time, which many systems do not allow, and interprets what is missing.
+  libraries inside of your program. This is the way to go, above all for CPUs. What is
+  missing is compiled while the program runs, and interpreted where a system does not
+  allow that.
 - **Safe by default.** Indices are kept inside of buffers, buffers live as long as
   work uses them, and commands wait for the ones they depend on.
 - **Fast.** Kernels are compiled for the constants and types they are used with.
@@ -62,8 +63,9 @@ where backends differ.
 cargo add mibri
 ```
 
-Each backend is a feature (`cpu`, `vulkan`, `cuda`, `hip`, `metal`), and so is
-showing pictures in windows (`surface`). All are on by default. Rust 1.98 or newer
+Each backend is a feature (`cpu`, `vulkan`, `cuda`, `hip`, `metal`), and so are
+showing pictures in windows (`surface`) and compiling kernels for CPUs while the program
+runs (`jit`, which brings Cranelift and its crates). All are on by default. Rust 1.98 or newer
 is required.
 
 - [docs/](docs/README.md): how to use Mibri.

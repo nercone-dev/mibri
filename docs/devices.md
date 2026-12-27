@@ -25,8 +25,38 @@ let device = Device::open(largest, options)?;
 ```
 
 The same graphics card can appear more than once, through different backends. The CPU is always there.
-It runs kernels that were compiled with the program, and interprets all others
-([precompiling.md](precompiling.md)).
+It runs kernels in one of three ways ([below](#how-kernels-run)).
+
+## How kernels run
+
+A device takes the first of these *engines* that can run a kernel:
+
+| `Engine` | | CPU | GPUs |
+|---|---|---|---|
+| `Precompiled` | The kernel was compiled together with the program. Recommended; it takes [a few lines of a build script](precompiling.md) | yes | yes |
+| `JIT` | The kernel is compiled when it is first used | x86-64 and AArch64, on systems that let programs make code, with the feature `jit` | yes, by the driver |
+| `Interpreter` | The kernel is gone through step by step | everywhere | no |
+
+`DeviceOptions::engines` says which ones a device may use. All are allowed at first.
+
+```rust,no_run
+use mibri::{Device, DeviceOptions, Engine, Engines};
+
+# fn main() -> mibri::Result<()> {
+// A program that must not make code while it runs.
+let engines = Engines { jit: false, ..Engines::ALL };
+let device = Device::with_options(DeviceOptions { engines, ..DeviceOptions::default() })?;
+
+// One that wants to know which kernels its build script missed: they are errors.
+let engines = Engines::only(Engine::Precompiled);
+let strict = Device::with_options(DeviceOptions { engines, ..DeviceOptions::default() })?;
+# Ok(())
+# }
+```
+
+A kernel that no allowed engine can run is an `Error::Compile`. With `jit: false` the drivers of GPUs get
+nothing but kernels that were compiled with the program. (Metal makes one exception: a small kernel of Mibri's own, for
+`Commands::fill` with values whose bytes differ.)
 
 A `Device` is a handle: clones share the device, threads can use it at the same
 time, and it closes when the last handle, buffer and texture is gone, after its work is

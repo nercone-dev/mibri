@@ -24,7 +24,7 @@ ir::Optimizer       cleans up        what every target gains from
       |
 compile::*          translates       to Rust, steps, MSL, HIP C++, PTX or SPIR-V
       |
-precompile::*       looks up         whether that was done when the program was built
+engine::*           chooses          compiled with the program, compiled now, or interpreted
       |
 backend::*          compiles, runs   through the driver of the device
 ```
@@ -37,7 +37,8 @@ them. A backend never decides that by itself.
 |---|---|
 | `kernel` | The kernel language: `Expr`, `Place`, `View`, control flow, textures |
 | `ir` | The kernel as data, its builder, validator, optimizer and constant evaluation |
-| `compile` | One translator for each target language. `c.rs` writes both MSL and HIP C++, and `processor` has two ways for the CPU |
+| `compile` | One translator for each target language. `c.rs` writes both MSL and HIP C++, and `processor` has the three engines of the CPU, in a module each |
+| `engine` | The ways a kernel gets to run (`Engine`), which of them a device may use (`Engines`), and where it finds code (`Supply`) |
 | `precompile` | Kernels that are compiled with a program: `Precompiler` for build scripts, `Precompiled` in the program, `Profile` and `Format` of devices, `Fingerprint` of kernels |
 | `library` | Loads drivers |
 | `backend` | The traits `Backend`, `QueueObject`, `Allocation`, `Program`, ... and their implementations. `stream.rs` is what CUDA and HIP share, `idle.rs` a device that does nothing, and `recorder.rs` shows kernels to someone else |
@@ -49,7 +50,29 @@ All of these are public where they are useful alone: the intermediate representa
 and the translators can be used without a device, and `Device::from_backend` takes a
 backend from outside of the crate.
 
+Large modules are divided by what their parts are about, and each part has the same name wherever there is one: the three
+writers for processors and the one for SPIR-V have `control`, `memory`, `operations` or `arithmetic`, and so on. Whoever changes
+one of them finds the same place in the others.
+
 ## Decisions
+
+### Three engines, in one order
+
+| | CPU | GPUs |
+|---|---|---|
+| `Precompiled` | `compile/processor/precompiled`: Rust, by the compiler of the program | What `Precompiler` wrote |
+| `JIT` | `compile/processor/jit`: Cranelift | Source from `compile`, by the driver |
+| `Interpreter` | `compile/processor/interpreter` | |
+
+A device takes them in this order (`Supply::code` for GPUs, `CPUBackend::program` for processors). What compiles
+best comes first, and what works everywhere last. `Engines` can only take some away, not change the order: nobody has a
+use for a slower one while a faster one is allowed, except to compare them, and `Engines::only` does that.
+
+The engines of a processor know nothing of each other. They share the analysis of a kernel, the meaning of an
+operation for one lane, and the tiles, which lie beside them in `compile/processor`.
+
+An option that names what is allowed replaced one that only said whether kernels have to be precompiled. A program that must not
+make code would have needed another one, and tests a third.
 
 ### Kernels are described at run time, from an embedded language
 
@@ -74,10 +97,14 @@ Considered and not chosen:
 
 ### What a program needs is compiled with it
 
-Up to 0.6 Cranelift compiled kernels for processors at run time. Some systems (iOS, tvOS, watchOS, visionOS,
+Up to 0.6 Cranelift alone compiled kernels for processors at run time. Some systems (iOS, tvOS, watchOS, visionOS,
 hardened programs) let nobody do that, so there was an interpreter as well, and users of just these systems got a tenth of
 the speed. Cranelift also brought more than half of all crates, vectors of 128 bits only, and no way to other architectures.
 But the compiler of the program is a far better one, and it is there anyway.
+
+Cranelift was taken out when this came, and then put back as the feature `jit`. Without it, a program without a build script
+was interpreted on every processor, which is the first thing that anyone tries. As a feature it costs those nothing who have all of
+their kernels in the program.
 
 A build script therefore runs the program's own work on `IdleBackend`, with the `Profile` of the device it is for.
 Nothing has to be listed or annotated: kernels inside of algorithms and of the rasterizer, with all of
@@ -107,12 +134,13 @@ Considered and not chosen:
 
 ### Few dependencies
 
-What a crate does for Mibri has to be worth its weight. Gone are, beside Cranelift: `libloading` (`library.rs`: three functions of
+What a crate does for Mibri has to be worth its weight. Cranelift is, but not for everyone, so it has a feature of its own. Gone are: `libloading` (`library.rs`: three functions of
 the system), `gpu-allocator` with `log`, `presser` and `thiserror` (`vulkan/allocator.rs`), and `spirv`
 (`spirv/grammar.rs`: the numbers that are used). The crates of `objc2` come without their default features. Kept are:
 
 | | Why |
 |---|---|
+| `cranelift-*` (feature `jit`) | Machine code at run time for two architectures. A compiler of our own would be much code whose mistakes are hard to find |
 | `half`, `bytemuck`, `raw-window-handle` | Types in the interface, which programs share with other crates. Rust's own `f16` is not stable |
 | `ash` | The declarations of Vulkan. Not its loader |
 | `objc2` and its crates, `block2`, `dispatch2` | Memory management and types of Objective-C, where mistakes by hand are hard to find |

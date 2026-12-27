@@ -1,29 +1,63 @@
 //! Programs for the processor.
 //!
-//! A kernel is best compiled together with the program: [`source`] writes it as
-//! Rust, which the compiler of the program turns into machine code
-//! ([`Precompiler`](crate::precompile::Precompiler)). What was not known then is
-//! interpreted, by code that is a part of this library. So no program has to
-//! make code while it runs, which some systems let nobody do. Both ways run one
-//! subgroup at a time, and come back at each barrier until every subgroup of
-//! the workgroup has come so far.
+//! There are three ways to run a kernel, one for each [`Engine`]:
+//!
+//! - [`precompiled`]: it was written as Rust when the program was built, and the
+//!   compiler of the program turned it into machine code
+//!   ([`Precompiler`](crate::precompile::Precompiler)).
+//! - `jit`: Cranelift makes machine code of it now. That takes the feature `jit`,
+//!   a processor that Cranelift knows, and a system that lets programs make code.
+//! - `interpreter`: it is gone through step by step, by code that is a part of
+//!   this library.
+//!
+//! All of them run one subgroup at a time, and come back at each barrier until
+//! every subgroup of the workgroup has come so far ([`ProcessorProgram`]). They
+//! share what is known about the values of a kernel (`analysis`), what operations
+//! mean for one lane ([`scalar`]) and the products of matrices (`tile`).
 
 mod analysis;
-mod interpret;
-pub mod lanes;
+mod interpreter;
+cfg_select! {
+    all(
+        feature = "jit",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        any(
+            windows,
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "illumos"
+        )
+    ) => {
+        mod jit;
+    }
+    _ => {
+        #[path = "processor/jit/absent.rs"]
+        mod jit;
+    }
+}
+pub mod precompiled;
 pub mod scalar;
-pub mod source;
 mod tile;
-pub mod vectors;
+
+pub use precompiled::ProcessorCode;
 
 use crate::device::BackendKind;
+use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target, TextureModel};
-use interpret::Interpreter;
-use std::fmt;
+use interpreter::Interpreter;
+use jit::JITCode;
 use tile::ProcessorTile;
 
 /// What a run of the code gets: a subgroup of a workgroup.
+// (Compiled kernels of `jit` find the fields by their offsets.)
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
     /// The argument block.
@@ -73,7 +107,7 @@ pub struct Processor {
 }
 
 impl Processor {
-    /// Lanes that a subgroup of a compiled kernel has if nobody says: as many as
+    /// Lanes that a subgroup has in machine code if nobody says: as many as
     /// fill one or two registers.
     pub const LANES: u32 = 8;
 
@@ -121,7 +155,12 @@ impl Processor {
         if arch == "x86_64" { vec![Self::with_avx2(apple), usual] } else { vec![usual] }
     }
 
-    /// What kernels are built for that are compiled for this processor.
+    /// Whether kernels can be compiled for this machine while the program runs.
+    pub fn has_jit() -> bool {
+        JITCode::is_supported()
+    }
+
+    /// What kernels are built for that become machine code, by either engine.
     pub fn target(self, lanes: u32, checked: bool) -> Target {
         Target {
             backend: BackendKind::CPU,
@@ -156,39 +195,16 @@ impl Processor {
         }
     }
 
-    /// Lanes that a subgroup has if nothing is compiled. The interpreter needs
+    /// Lanes that a subgroup has if everything is interpreted. The interpreter needs
     /// many, to have something to do between one step and the next.
     pub const fn interpreted_lanes() -> u32 {
         Interpreter::LANES as u32
     }
 }
 
-/// A function that runs a subgroup of a kernel from a state on, 0 at first, and
-/// gives the state at the next barrier, or 0 at the end.
-#[derive(Clone, Copy)]
-pub struct ProcessorCode {
-    run: unsafe fn(&Frame, u32) -> u32,
-    context_size: u32,
-}
-
-impl ProcessorCode {
-    /// # Safety
-    ///
-    /// The function is what [`source::RustWriter`] wrote for the kernel that it
-    /// is used for, and `context_size` what it told.
-    pub const unsafe fn new(run: unsafe fn(&Frame, u32) -> u32, context_size: u32) -> Self {
-        Self { run, context_size }
-    }
-}
-
-impl fmt::Debug for ProcessorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProcessorCode").field("context_size", &self.context_size).finish_non_exhaustive()
-    }
-}
-
 enum Code {
-    Compiled(ProcessorCode),
+    Precompiled(ProcessorCode),
+    JIT(Box<JITCode>),
     Interpreted(Interpreter),
 }
 
@@ -212,19 +228,41 @@ impl ProcessorProgram {
     ///
     /// The code was made of this kernel, for subgroups of so many lanes, and
     /// the processor has the instructions it uses.
-    pub unsafe fn compiled(kernel: &Kernel, lanes: u32, code: ProcessorCode) -> Self {
-        Self::new(kernel, lanes, Code::Compiled(code), code.context_size)
+    pub unsafe fn precompiled(kernel: &Kernel, lanes: u32, code: ProcessorCode) -> Self {
+        Self::new(kernel, lanes, Code::Precompiled(code), code.context_size())
+    }
+
+    /// Compiles a kernel now, for subgroups of one of [`LANES`](Self::LANES). An
+    /// error where that is not possible ([`Processor::has_jit`]).
+    pub fn jit(kernel: &Kernel, lanes: u32) -> Result<Self> {
+        Self::prepared(kernel, lanes, || {
+            if !JITCode::is_supported() {
+                return Err("no machine code can be made for this processor or system".to_owned());
+            }
+            let (code, size) = JITCode::compile(kernel, lanes)?;
+            Ok((Code::JIT(Box::new(code)), size))
+        })
     }
 
     /// Prepares a kernel to be interpreted, with subgroups of one of
     /// [`LANES`](Self::LANES).
     pub fn interpreted(kernel: &Kernel, lanes: u32) -> Result<Self> {
-        let failed = |message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message };
-        if !Self::LANES.contains(&lanes) {
-            return Err(failed(format!("a subgroup cannot have {lanes} lanes")));
-        }
-        let (code, context_size) = Interpreter::compile(kernel, lanes).map_err(failed)?;
-        Ok(Self::new(kernel, lanes, Code::Interpreted(code), context_size))
+        Self::prepared(kernel, lanes, || {
+            let (code, size) = Interpreter::compile(kernel, lanes)?;
+            Ok((Code::Interpreted(code), size))
+        })
+    }
+
+    fn prepared(
+        kernel: &Kernel,
+        lanes: u32,
+        make: impl FnOnce() -> std::result::Result<(Code, u32), String>,
+    ) -> Result<Self> {
+        let known = Self::LANES.contains(&lanes);
+        let made = if known { make() } else { Err(format!("a subgroup cannot have {lanes} lanes")) };
+        let (code, context_size) =
+            made.map_err(|message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message })?;
+        Ok(Self::new(kernel, lanes, code, context_size))
     }
 
     fn new(kernel: &Kernel, lanes: u32, code: Code, context_size: u32) -> Self {
@@ -233,6 +271,15 @@ impl ProcessorProgram {
             context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
             shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
             subgroups: kernel.workgroup.iter().product::<u32>().div_ceil(lanes),
+        }
+    }
+
+    /// What runs the kernel.
+    pub fn engine(&self) -> Engine {
+        match self.code {
+            Code::Precompiled(_) => Engine::Precompiled,
+            Code::JIT(_) => Engine::JIT,
+            Code::Interpreted(_) => Engine::Interpreter,
         }
     }
 
@@ -296,7 +343,8 @@ impl ProcessorProgram {
                 // code gave for this workgroup.
                 let stop = unsafe {
                     match &self.code {
-                        Code::Compiled(code) => (code.run)(&frame, state),
+                        Code::Precompiled(code) => code.run(&frame, state),
+                        Code::JIT(code) => code.run(&frame, state),
                         Code::Interpreted(code) => code.run(&frame, state),
                     }
                 };

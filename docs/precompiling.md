@@ -1,9 +1,10 @@
 # Compiling kernels with the program
 
-Without preparation, kernels are compiled when they are first used: by the driver of a GPU, which takes
-between a tenth of a millisecond and a second for each. On the CPU backend they are interpreted, because
-Mibri makes no machine code while a program runs. That works on every system, also on those that let no program
-make code, but takes 4 to 50 times as long as compiled code for most kernels.
+Without preparation, kernels are compiled when they are first used ([devices.md](devices.md#how-kernels-run)). The
+driver of a GPU takes between a tenth of a millisecond and a second for each. For the CPU backend Cranelift does it,
+whose code is slower than that of Rust's compiler. Where it cannot, because the system lets no program make code, it does
+not know the processor, or the feature `jit` is off, kernels are interpreted. That takes many times as
+long for most of them ([platforms.md](platforms.md#the-three-engines-of-the-cpu-backend)).
 
 A build script changes that. It goes through the work of the program once, on a device that does nothing,
 and every kernel that this device is asked for becomes a part of the program:
@@ -87,8 +88,8 @@ blend mode, format, number of samples and pair of shaders. Algorithms choose amo
 the sizes that you will use. Buffers cost little there, because nothing is computed. What the device gives
 back is zero, or what was written.
 
-To find what is missing, set `DeviceOptions::require_precompiled`: then a device refuses all other kernels, and
-the error names them. Without it they are compiled by the driver, or interpreted, as if there was no build script.
+To find what is missing, set `DeviceOptions::engines` to `Engines::only(Engine::Precompiled)`: then a device refuses all
+other kernels, and the error names them. Otherwise they go to the next engine, as if there was no build script.
 A kernel is found by a hash of all that it is made of. If you change one and it is not compiled
 anew, the old code is not used by mistake.
 
@@ -106,6 +107,9 @@ others, and one for every other architecture. For GPUs say which ones you expect
 
 GPUs run kernels as fast without this. They only start sooner, which matters most for HIP. A kernel for a
 Vulkan device with other abilities than the profile says is translated when it is used.
+
+A program that has all of its kernels can leave Cranelift out, with `default-features = false` and the features it needs
+without `jit`.
 
 ## Optimization
 

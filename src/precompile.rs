@@ -8,8 +8,8 @@
 //!
 //! When the program runs, a kernel is recorded as always, and then looked up by
 //! everything it is made of ([`Fingerprint`]). So what was compiled for another
-//! kernel is never used by mistake, and what is missing is translated or
-//! interpreted as if nothing had been compiled.
+//! kernel is never used by mistake, and what is missing goes to the next
+//! [`Engine`](crate::engine::Engine).
 
 mod compiler;
 mod fingerprint;
@@ -22,9 +22,6 @@ pub use format::Format;
 pub use profile::Profile;
 
 use crate::compile::processor::{Instructions, ProcessorCode};
-use crate::device::{BackendKind, DeviceOptions};
-use crate::error::{Error, Result};
-use crate::ir::Kernel;
 use std::fmt;
 
 /// Code of one kernel for one format.
@@ -45,6 +42,7 @@ pub struct PrecompiledKernel {
 /// The kernels that were compiled with a program. [`precompiled!`] gives those
 /// of a build script, and [`DeviceOptions::precompiled`] takes them.
 ///
+/// [`DeviceOptions::precompiled`]: crate::DeviceOptions::precompiled
 /// [`precompiled!`]: crate::precompiled
 #[derive(Clone, Copy)]
 pub struct Precompiled {
@@ -87,56 +85,6 @@ impl fmt::Debug for Precompiled {
 impl PartialEq for Precompiled {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.kernels, other.kernels)
-    }
-}
-
-/// Where a device looks for the code of kernels.
-#[derive(Clone, Debug)]
-pub struct Supply {
-    format: Format,
-    precompiled: Vec<&'static Precompiled>,
-    is_required: bool,
-}
-
-impl Supply {
-    pub fn new(format: Format, options: &DeviceOptions) -> Self {
-        Self { format, precompiled: options.precompiled.clone(), is_required: options.require_precompiled }
-    }
-
-    pub fn format(&self) -> &Format {
-        &self.format
-    }
-
-    /// The code of a kernel, if there is any. It is an error if there has to be.
-    pub fn find(&self, kernel: &Kernel, backend: BackendKind) -> Result<Option<PrecompiledCode>> {
-        if self.precompiled.is_empty() && !self.is_required {
-            return Ok(None);
-        }
-        let find = |format: &Format| {
-            let fingerprint = Fingerprint::of(format, kernel);
-            self.precompiled.iter().find_map(|precompiled| precompiled.find(&fingerprint))
-        };
-        let code = find(&self.format).or_else(|| find(&self.format.general()?));
-        if code.is_none() && self.is_required {
-            let message = "it was not compiled with the program, which `DeviceOptions` require".to_owned();
-            return Err(Error::Compile { backend, kernel: kernel.name.clone(), message });
-        }
-        Ok(code)
-    }
-
-    /// What the driver takes for a kernel: as it was compiled with the program, or
-    /// [`source`](Self::source).
-    pub fn bytes(&self, kernel: &Kernel, backend: BackendKind) -> Result<Vec<u8>> {
-        match self.find(kernel, backend)? {
-            Some(PrecompiledCode::Bytes(bytes)) => Ok(bytes.to_vec()),
-            _ => self.source(kernel),
-        }
-    }
-
-    /// What Mibri writes for a kernel now.
-    pub fn source(&self, kernel: &Kernel) -> Result<Vec<u8>> {
-        let written = self.format.write(kernel);
-        written.map_err(|message| Error::Kernel(format!("{}: {message}", kernel.name)))
     }
 }
 

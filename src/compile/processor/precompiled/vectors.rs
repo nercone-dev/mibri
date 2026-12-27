@@ -5,8 +5,8 @@
 //! made of name their instructions here, where the standard library has them.
 //! Everything else is one lane after the other, and left to the compiler.
 
+use super::super::scalar::{Convert, Float, Half, Integer, Number, Word};
 use super::lanes::{Lanes, Mask};
-use super::scalar::{Convert, Float, Half, Integer, Number, Word};
 #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
 use std::mem::MaybeUninit;
 
@@ -14,7 +14,7 @@ use std::mem::MaybeUninit;
 #[derive(Clone, Copy, Debug)]
 pub struct Usual;
 
-/// Those of [`Instructions::AVX2`](super::Instructions::AVX2).
+/// Those of [`Instructions::AVX2`](super::super::Instructions::AVX2).
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug)]
 pub struct AVX2;

@@ -9,7 +9,7 @@ use mibri::compile::processor::{Instructions, Processor};
 use mibri::half::f16;
 use mibri::precompile::{Format, Precompiled};
 use mibri::prelude::*;
-use mibri::{DeviceOptions, Error, Precompiler, Profile, Result};
+use mibri::{DeviceOptions, Engine, Engines, Error, Precompiler, Profile, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -163,9 +163,9 @@ fn processors_of_targets() {
 
 /// A device that has to have every kernel says which one is missing.
 #[test]
-fn required_kernels_are_not_interpreted() {
+fn engines_that_are_not_allowed_do_not_run() {
     for device in Devices::all() {
-        let options = DeviceOptions { require_precompiled: true, ..DeviceOptions::default() };
+        let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), ..DeviceOptions::default() };
         let backend = Compiling::open(device, options.clone());
         // SAFETY: it is Mibri's own backend.
         let device = unsafe { Device::from_backend(backend, &options) }.unwrap();
@@ -195,8 +195,11 @@ fn broken_libraries_are_replaced() {
         let kernels = noted.fingerprints().into_iter().map(broken).collect::<Vec<_>>().leak();
         // SAFETY: Metal checks libraries, and refuses these.
         let precompiled = Box::leak(Box::new(unsafe { Precompiled::new(&[], kernels) }));
-        let options =
-            DeviceOptions { precompiled: vec![precompiled], require_precompiled: true, ..DeviceOptions::default() };
-        assert_eq!(run(&Device::open(device.info(), options).unwrap()).unwrap(), [2.0]);
+        let options = DeviceOptions { precompiled: vec![precompiled], ..DeviceOptions::default() };
+        assert_eq!(run(&Device::open(device.info(), options.clone()).unwrap()).unwrap(), [2.0]);
+        // Unless the driver may not compile it.
+        let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), ..options };
+        let error = run(&Device::open(device.info(), options).unwrap()).unwrap_err();
+        assert!(matches!(&error, Error::Compile { kernel, .. } if kernel == "scale"), "{error}");
     }
 }

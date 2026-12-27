@@ -445,8 +445,8 @@ struct Module<'a> {
 
 impl<'a> Module<'a> {
     fn new(context: &'a Context, kernel: &Kernel) -> Result<Self> {
-        let bytes = context.supply.bytes(kernel, BackendKind::Vulkan)?;
-        let code: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        let source = context.supply.code(kernel)?;
+        let code: Vec<u32> = source.bytes().as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
         let info = vk::ShaderModuleCreateInfo::default().code(&code);
         // SAFETY: the writer gives valid modules, which use only what was
         // enabled.

@@ -4,9 +4,10 @@ use super::Backend;
 use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
 use crate::compile::ptx::PTXWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock};
+use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
-use crate::precompile::{Format, Profile, Supply};
+use crate::precompile::{Format, Profile};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
@@ -18,7 +19,7 @@ struct CUDACompiler {
 
 impl StreamCompiler for CUDACompiler {
     fn compile(&self, kernel: &Kernel, _fresh: bool) -> Result<ModuleCode> {
-        let bytes = self.supply.bytes(kernel, BackendKind::CUDA)?;
+        let bytes = self.supply.code(kernel)?.into_bytes();
         Ok(ModuleCode { bytes, kept: false })
     }
 

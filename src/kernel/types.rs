@@ -1,4 +1,4 @@
-use super::{Bits, Expr, Place, PlaceBase};
+use super::{Bits, Expr, Place, PlaceBase, Variable};
 use crate::ir::{Builder, Constant, Scalar, ValueID};
 use crate::program::Invocation;
 use half::f16;
@@ -61,8 +61,6 @@ pub unsafe trait KernelType: Copy + Send + Sync + 'static {
         Self::leaf_list().len()
     }
 }
-
-use super::Variable;
 
 /// A kernel type that can be in a buffer: plain data without padding.
 pub trait Element: KernelType + bytemuck::Pod {}

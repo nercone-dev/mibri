@@ -1,8 +1,9 @@
 use crate::compile::c::{CWriter, Dialect};
 use crate::compile::processor::Instructions;
-use crate::compile::processor::source::{RustSource, RustWriter};
+use crate::compile::processor::precompiled::{RustSource, RustWriter};
 use crate::compile::ptx::PTXWriter;
 use crate::compile::spirv::{SPIRVOptions, SPIRVWriter};
+use crate::device::BackendKind;
 use crate::ir::Kernel;
 
 /// What a device takes kernels as. Two devices with equal formats run the same
@@ -23,6 +24,17 @@ pub enum Format {
 }
 
 impl Format {
+    /// The backend whose devices take it.
+    pub const fn backend(&self) -> BackendKind {
+        match self {
+            Self::Processor { .. } => BackendKind::CPU,
+            Self::Metal => BackendKind::Metal,
+            Self::SPIRV(_) => BackendKind::Vulkan,
+            Self::PTX { .. } => BackendKind::CUDA,
+            Self::HIP { .. } => BackendKind::HIP,
+        }
+    }
+
     /// A format whose code this device runs as well: that of an architecture of AMD
     /// which leaves open how memory is set up (`gfx90a` for `gfx90a:xnack-`).
     pub fn general(&self) -> Option<Self> {

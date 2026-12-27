@@ -17,18 +17,24 @@ With Vulkan 1.2 a device needs `VK_KHR_synchronization2`, `VK_KHR_dynamic_render
 `VK_EXT_subgroup_size_control` and `VK_EXT_shader_demote_to_helper_invocation`. Matrix units
 (`Tile`) are used from 1.3 on.
 
-## The two ways of the CPU backend
+## The three engines of the CPU backend
 
-| | Compiled with the program | Interpreted |
-|---|---|---|
-| Which kernels | Those that a build script [found](precompiling.md) | All others |
-| Speed | | A quarter to a fiftieth for most kernels, and the same for products of large matrices |
-| Lanes of a subgroup | 8 | 32 if nothing is compiled, and otherwise 8, too |
+| | `Precompiled` | `JIT` | `Interpreter` |
+|---|---|---|---|
+| Which kernels | Those that a build script [found](precompiling.md) | All others, where this is possible | What is left |
+| Where | Everywhere | x86-64 with SSE4.2 and AArch64, on Linux, Android, Windows, macOS, FreeBSD, NetBSD, OpenBSD and illumos, with the feature `jit` | Everywhere |
+| Speed, on an M5 | | The same to half, for most kernels | A quarter to a hundredth, and the same for products of large matrices |
+| Lanes of a subgroup | 8 | 8 | 32, or 8 if kernels were compiled with the program |
 
-Both work on every system and processor, because neither makes code while the program runs. Compiled kernels use
-AVX2 with FMA and F16C on x86-64 where the processor has them, and what every processor of the architecture has
-elsewhere. The results are the same, but for the last bits of `sin`, `exp` and the like, and of sums of products where
-only one of the two has an instruction that rounds once.
+[devices.md](devices.md#how-kernels-run) says how to choose among them. Only the JIT makes code while the program runs. iOS, tvOS, watchOS
+and visionOS allow no program to do so, and hardened or sandboxed programs elsewhere may not either: Mibri tries once, and
+interprets if the system refuses. On macOS, a program with the hardened runtime, which Apple asks for to
+notarize it, needs the entitlement `com.apple.security.cs.allow-jit` for the JIT.
+
+Kernels that are compiled with the program use AVX2 with FMA and F16C on x86-64 where the processor has them, and what every
+processor of the architecture has elsewhere. The JIT keeps to vectors of 128 bits. It leaves kernels to the interpreter that would
+take long to compile (some thousands of operations with many barriers or branches) or need more than 64 KiB of stack. The results are the same, but for the
+last bits of `sin`, `exp` and the like, and of sums of products where not every engine has an instruction that rounds once.
 
 Where a program cannot start threads, as on `wasm32-unknown-unknown` and `wasm32-wasip1`, work is
 done when it is submitted, by the thread that does so.

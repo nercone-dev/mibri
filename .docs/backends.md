@@ -13,18 +13,20 @@ this: its base has to keep to the same limit.
 
 ## CPU
 
-There are two ways: machine code that was compiled with the program (`ProcessorCode`), and an interpreter. Both run a
+There are three engines, each in a module of `compile/processor`: machine code that was compiled with the program
+(`precompiled`), machine code that Cranelift makes now (`jit`), and an interpreter (`interpreter`). All run a
 subgroup at a time, and share the analysis, the tiles, the loop over the subgroups of a workgroup, and what
 each operation means for one lane (`scalar.rs`). Their results differ in the last bits of functions like `sin`, and where only
 one of them has `Target::fma`.
 
-A device has one `Target` for all kernels. If some were compiled for its processor (`CPUBackend::compiled_for`), it is that of
-compiled kernels, also for those that are missing and get interpreted. That is slower for them than with 32
-lanes. But the size of a subgroup is seen by programs, and cannot change from kernel to kernel.
+A device has one `Target` for all kernels. Both kinds of machine code have the same one, so that a kernel that is missing in the
+program can be compiled now. Where only the interpreter is left it is another one, with 32 lanes. If some
+kernels were compiled for the processor (`CPUBackend::precompiled_for`) but no code can be made, those that are missing are
+interpreted with the target of machine code. That is slower for them than with 32 lanes. But the size of a subgroup is seen by programs, and cannot change from kernel to kernel.
 
-### Compiled kernels
+### Compiled with the program
 
-`compile/processor/source.rs` (`RustWriter`) writes a function for a kernel. A subgroup is one call, and each value is
+`compile/processor/precompiled/source.rs` (`RustWriter`) writes a function for a kernel. A subgroup is one call, and each value is
 a scalar or a row, `Lanes<T, N>`.
 
 - `Analysis` finds values that are the same in all lanes (kept as one scalar) or grow
@@ -62,9 +64,31 @@ On x86-64 there are two versions of each kernel, chosen when the device is opene
 
 Each kernel is a module: the compiler divides its work by modules.
 
+### JIT
+
+`compile/processor/jit` (`Emitter`) gives a kernel to Cranelift. It works as the writer above does: the same analysis, masks for
+lanes that go different ways, and a function that ends at each barrier. What differs:
+
+- Vectors have 128 bits, the only ones that Cranelift has on both architectures. A row is a list of them.
+- Variables that are alive at a barrier are written to the context there and read afterwards (`Emitter::barrier`).
+- Functions that Cranelift has no instruction for are calls of the library (`Host`), once for each lane.
+- Its fields of `Frame` are found by their offsets, so `Frame` is `repr(C)`.
+- `JITCode::is_supported` compiles an empty kernel once: a hardened or sandboxed program gets no memory for code. On macOS
+  such memory has to be asked for with `MAP_JIT` (`CodeMemory`). Without that the system would end the program
+  when the code runs, instead of giving an error before. With the hardened runtime the program needs the entitlement
+  `com.apple.security.cs.allow-jit`.
+- Where there is no compiler, `jit/absent.rs` takes its place, so that nobody else has to ask for the platform.
+- On AArch64, Linux has to be asked to show new code to other threads (`membarrier`). Cranelift ends the program if the system
+  refuses, as some sandboxes do, so `JITCode::can_synchronize` tries it before.
+- What does not fit into registers is on the stack: 6000 values that are alive at once took 3 MiB. Kernels also run on threads of the
+  program that wait for them, so `JITCode::MOST_STACK` limits a frame, and large frames touch each page (`enable_probestack`).
+- `JITCode::MOST_INSTRUCTIONS` limits the time for compiling. Every barrier stores all variables that are in scope, so 1000 rounds
+  of a loop with two barriers, unrolled, took 4.4 s. To store only what is read later would be better, and is not done.
+- A kernel that is refused for one of these reasons goes to the interpreter, if that is allowed.
+
 ### The interpreter
 
-`compile/processor/interpret` turns a kernel into a list of steps (`Writer`). A step is a function of the
+`compile/processor/interpreter` turns a kernel into a list of steps (`Writer`). A step is a function of the
 library, chosen when the kernel is compiled, that does one operation for 32 lanes in a loop that the compiler of
 the library made vectors of. So looking for the next step, which makes interpreters slow, happens once for 32
 invocations.
@@ -89,7 +113,7 @@ Considered and not chosen:
 - **All invocations of a workgroup at once**, which would need no barriers: the rows of large workgroups leave
   the cache.
 
-### Both
+### All of them
 
 Kernels keep to vectors of 256 bits, and to one row for each operation. Matrix products are therefore a unit of their own
 (`processor/tile.rs`): code of the library for AVX2, AVX-512 or NEON, which kernels call for the tile

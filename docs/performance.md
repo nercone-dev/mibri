@@ -71,7 +71,7 @@ assert_eq!(out.read()?, [64.0, 64.0]);
 ```
 
 Subgroups have 32 lanes on NVIDIA, Apple and most AMD GPUs, 8 to 32 on Intel, and by
-default 32 on the CPU, or 8 with compiled kernels (`DeviceOptions::cpu_subgroup_size`).
+default 8 on the CPU, or 32 where it interprets (`DeviceOptions::cpu_subgroup_size`).
 
 ## Matrix units
 
@@ -101,8 +101,8 @@ Threads look for more work for a tenth of a millisecond before they sleep.
 thread that calls it: that is sooner than to wake another. (Except with a time limit.) It
 computes with the usual float mode there, and leaves the thread's own as it was.
 
-Compile your kernels with the program ([precompiling.md](precompiling.md)): nothing else makes them faster by
-as much. Where they are interpreted, each operation of a kernel is a step for 32 lanes at once. There, what matters is how many steps a kernel takes, and that all
+Compile your kernels with the program ([precompiling.md](precompiling.md)): that code is up to twice as fast as what
+is made while the program runs, and nothing is left to compile then. Where they are interpreted, each operation of a kernel is a step for 32 lanes at once. There, what matters is how many steps a kernel takes, and that all
 lanes have something to do: use workgroups of whole subgroups, and `MatMul` or `Tile` for products,
 which are as fast as ever.
 

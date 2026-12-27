@@ -4,9 +4,9 @@
 //! Everything is inlined into the kernel, whose compiler turns the loops over
 //! lanes into vectors. A row of `bool` is a mask: all bits of a lane are equal.
 
-pub use super::Frame;
-pub use super::scalar::{Convert, Element, Flag, Float, Half, Integer, Number, Reinterpret, Word};
-use super::tile::ProcessorTile;
+pub use super::super::Frame;
+pub use super::super::scalar::{Convert, Element, Flag, Float, Half, Integer, Number, Reinterpret, Word};
+use super::super::tile::ProcessorTile;
 #[cfg(target_arch = "x86_64")]
 pub use super::vectors::AVX2;
 pub use super::vectors::{FloatRows, IntegerRows, NumberRows, Usual, Vectors};
