@@ -1,4 +1,4 @@
-use super::{Argument, Element, Expr, Flow, IntoValue, KernelType, Leaf, Number, Staged, Vector};
+use super::{Argument, Element, Expr, Flow, Integer, IntoValue, KernelType, Leaf, Number, Staged, Vector};
 use crate::ir::{
     Access, Address, AtomicOp, BinaryOp, Builder, Constant, LocalID, MemoryPlace, Op, Root, Scalar, SharedID,
     Statement, ValueID,
@@ -234,49 +234,48 @@ place_components! {
     yzw | gba => 1 3;
 }
 
-/// Scalars with atomic operations.
-pub trait AtomicNumber: Number {
-    /// Whether only addition, exchange, load and store exist.
-    const FLOAT: bool = false;
-}
+/// Scalars with atomic operations. Those of an [`Integer`] have more than `f32`.
+pub trait AtomicNumber: Number {}
 
 impl AtomicNumber for u32 {}
 impl AtomicNumber for i32 {}
 impl AtomicNumber for u64 {}
 impl AtomicNumber for i64 {}
-impl AtomicNumber for f32 {
-    const FLOAT: bool = true;
-}
+impl AtomicNumber for f32 {}
 
 /// Atomic operations. All are relaxed: they order nothing but themselves.
 /// Each gives the value from before.
 impl<T: AtomicNumber> Place<T> {
     fn atomic(self, op: AtomicOp, value: impl IntoValue<T>) -> Expr<T> {
-        let value = value.into_value().id();
-        if T::FLOAT {
-            // Metal knows atomic floats in buffers only.
-            let bits_only = matches!(self.base.root, PlaceRoot::Shared { .. })
-                && Builder::with(|b| b.target().backend == crate::BackendKind::Metal);
-            let own = bits_only || Builder::with(|b| !b.target().float_atomics);
-            match op {
-                AtomicOp::Load | AtomicOp::Store | AtomicOp::Exchange if bits_only => {
-                    let place = self.atomic_place();
-                    return Expr::new(Builder::with(|b| {
-                        let value = b.bitcast(value, Scalar::U32);
-                        let old = b.emit(Scalar::U32, Op::Atomic { op, place, value });
-                        b.bitcast(old, T::SCALAR)
-                    }));
-                }
-                AtomicOp::Load | AtomicOp::Store | AtomicOp::Exchange => {}
-                AtomicOp::Add if !own => {}
-                AtomicOp::Add => return self.add_by_exchange(Expr::new(value)),
-                _ => {
-                    Builder::with(|b| b.error("floats can only be added, exchanged, loaded and stored atomically"));
-                }
+        let value = value.into_value();
+        if T::SCALAR.is_float() {
+            let is_shared = matches!(self.base.root, PlaceRoot::Shared { .. });
+            let (has_sums, bits_only) = Builder::with(|b| {
+                let target = b.target();
+                (target.float_atomics, is_shared && !target.shared_float_atomics)
+            });
+            if op == AtomicOp::Add && (bits_only || !has_sums) {
+                return self.add_by_exchange(value);
+            }
+            if bits_only {
+                return Self::from_bits(self.bits().atomic(op, Self::to_bits(value)));
             }
         }
         let place = self.atomic_place();
-        Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::Atomic { op, place, value })))
+        Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::Atomic { op, place, value: value.id() })))
+    }
+
+    /// The place of the bits. The type has 32 of them, as the only float here.
+    fn bits(self) -> Place<u32> {
+        Place::new(self.base)
+    }
+
+    fn to_bits(value: Expr<T>) -> Expr<u32> {
+        Expr::new(Builder::with(|b| b.bitcast(value.id(), Scalar::U32)))
+    }
+
+    fn from_bits(bits: Expr<u32>) -> Expr<T> {
+        Expr::new(Builder::with(|b| b.bitcast(bits.id(), T::SCALAR)))
     }
 
     fn atomic_place(self) -> MemoryPlace {
@@ -291,23 +290,21 @@ impl<T: AtomicNumber> Place<T> {
         }
     }
 
+    /// Exchanges the sum until nobody was faster. What is compared stays an integer: on its
+    /// way through a float a device may change the bits of a NaN, and the loop would not end.
     fn add_by_exchange(self, value: Expr<T>) -> Expr<T> {
-        let old = Flow::variable(self.atomic_load());
-        let bits = Place::<u32>::new(self.base);
+        let old = Flow::variable(self.bits().atomic_load());
         Flow::while_loop(
             || true,
             || {
                 let expected = old.get();
-                let place = bits.atomic_place();
-                let (expected_bits, new) = (expected.bitcast_u32(), (expected + value).bitcast_u32());
-                let found = Expr::<u32>::new(Builder::with(|b| {
-                    b.emit(Scalar::U32, Op::CompareExchange { place, expected: expected_bits.id(), value: new.id() })
-                }));
-                old.set(Expr::<T>::new(Builder::with(|b| b.bitcast(found.id(), T::SCALAR))));
-                Flow::if_then(found.compare(crate::ir::CompareOp::Eq, expected_bits), Flow::break_loop);
+                let sum = Self::to_bits(Self::from_bits(expected) + value);
+                let found = self.bits().atomic_compare_exchange(expected, sum);
+                old.set(found);
+                Flow::if_then(found.compare(crate::ir::CompareOp::Eq, expected), Flow::break_loop);
             },
         );
-        old.get()
+        Self::from_bits(old.get())
     }
 
     /// Reads the element.
@@ -329,7 +326,10 @@ impl<T: AtomicNumber> Place<T> {
     pub fn atomic_add(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Add, value)
     }
+}
 
+/// The atomic operations that only integers have.
+impl<T: AtomicNumber + Integer> Place<T> {
     /// Subtracts from the element, and gives what it held before. Integers wrap.
     pub fn atomic_sub(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Sub, value)
@@ -364,17 +364,8 @@ impl<T: AtomicNumber> Place<T> {
     /// `expected` exactly if it did.
     pub fn atomic_compare_exchange(self, expected: impl IntoValue<T>, value: impl IntoValue<T>) -> Expr<T> {
         let (expected, value) = (expected.into_value().id(), value.into_value().id());
-        if T::FLOAT {
-            Builder::with(|b| b.error("compare-exchange floats as the integers of their bits"));
-        }
         let place = self.atomic_place();
         Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::CompareExchange { place, expected, value })))
-    }
-}
-
-impl<T: AtomicNumber> Expr<T> {
-    fn bitcast_u32(self) -> Expr<u32> {
-        Expr::new(Builder::with(|b| b.bitcast(self.id(), Scalar::U32)))
     }
 }
 

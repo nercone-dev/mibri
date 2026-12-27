@@ -178,6 +178,8 @@ enum Step {
     /// To the element at an index, after a remainder, a value.
     Write(Place, u32, usize, usize),
     If(usize, Vec<Step>, Vec<Step>),
+    /// The same with a condition that all of a workgroup agree on, and steps that they do together.
+    Choose(usize, Vec<Step>, Vec<Step>),
     /// Counts to a limit from four below it, or to a value before. Without one, the workgroup
     /// goes through the loop together.
     For(usize, i128, Option<usize>, Vec<Step>),
@@ -345,7 +347,7 @@ impl Generator {
         for _ in 0..count.min(self.left) {
             self.left = self.left.saturating_sub(1);
             let step = match self.below(10) {
-                0..=2 if together => self.share(depth),
+                0..=2 if together => self.share(&mut steps, depth),
                 3 | 4 if depth > 0 => self.branch(&mut steps, depth, in_loop),
                 5 => {
                     let scalar = self.scalar();
@@ -468,8 +470,18 @@ impl Generator {
     }
 
     /// A step that a workgroup does together.
-    fn share(&mut self, depth: u32) -> Step {
-        let kind = self.below(if depth < 2 { 6 } else { 7 });
+    fn share(&mut self, steps: &mut Vec<Step>, depth: u32) -> Step {
+        let kind = self.below(if depth < 2 { 6 } else { 8 });
+        if kind == 7 {
+            // (By the place of the workgroup, which differs between them.)
+            let axis = 5 + self.below(3) as usize;
+            let place = self.add(steps, Scalar::U32, Function::Position(axis), &[]);
+            let limit = Function::Constant(Value::Integer(self.below(3) as i128));
+            let limit = self.add(steps, Scalar::U32, limit, &[]);
+            let condition = self.add(steps, Scalar::Bool, Function::Compare(CompareOp::Lt), &[place, limit]);
+            let (then, otherwise) = (self.block(8, depth - 1, false, true), self.block(8, depth - 1, false, true));
+            return Step::Choose(condition, then, otherwise);
+        }
         if kind == 6 {
             // (Nobody may leave this loop alone.)
             let (counter, body) = (self.name(Scalar::U32), self.block(12, depth - 1, false, true));
@@ -540,6 +552,10 @@ impl<'a> Reference<'a> {
                         self.together(body, lanes);
                     }
                 }
+                Step::Choose(condition, then, otherwise) => {
+                    let is_true = lanes[0].values[*condition].integer() == 1;
+                    self.together(if is_true { then } else { otherwise }, lanes);
+                }
                 _ => lanes.iter_mut().for_each(|lane| _ = self.step(step, lane)),
             }
         }
@@ -602,6 +618,7 @@ impl<'a> Reference<'a> {
                     }
                 }
             }
+            Step::Choose(..) => unreachable!("workgroups do this together"),
             Step::Leave(exit) => return Some(*exit),
         }
         None
@@ -741,7 +758,7 @@ impl<'a> Writer<'a> {
                     _ => Statement::Store { address: self.address(*place, *end, *index, scalar), value },
                 });
             }
-            Step::If(condition, then, otherwise) => {
+            Step::If(condition, then, otherwise) | Step::Choose(condition, then, otherwise) => {
                 let (then, otherwise) = (self.block(then), self.block(otherwise));
                 Self::push(Statement::If { condition: self.values[*condition], then, otherwise });
             }

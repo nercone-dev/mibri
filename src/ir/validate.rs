@@ -138,6 +138,9 @@ impl<'a> Validator<'a> {
             Statement::Break | Statement::Continue if !in_loop => {
                 return Err("`break` or `continue` outside of a loop of the kernel".to_owned());
             }
+            Statement::Return if self.kernel.stage != Stage::Compute => {
+                return Err("a shader cannot stop before its end: see `Builder::contain_exits`".to_owned());
+            }
             Statement::Discard if self.kernel.stage != Stage::Fragment => {
                 return Err("only a fragment shader can discard".to_owned());
             }
@@ -243,7 +246,8 @@ impl<'a> Validator<'a> {
         let Root::Parameter(index) = address.root else { return Ok(()) };
         match self.kernel.parameters.get(index as usize) {
             Some(Parameter::Buffer { access: Access::Read, .. }) => {
-                Err("a kernel writes to a buffer it takes as `&[T]`; take it as `&mut [T]`".to_owned())
+                Err("what a kernel writes to, or uses atomically, it has to take as `&mut [T]`, not as `&[T]`"
+                    .to_owned())
             }
             _ => Ok(()),
         }
@@ -341,10 +345,6 @@ impl<'a> Validator<'a> {
             Op::Load(address) => self.address(address),
             Op::LoadLocal { id, index } => self.local(*id, *index, result),
             Op::LoadShared { id, index } => self.shared(*id, *index, result),
-            Op::AddressOf(index) => match self.kernel.parameters.get(*index as usize) {
-                Some(Parameter::Buffer { .. }) => Self::gives(result, Scalar::U64),
-                _ => Err("only a buffer has an address".to_owned()),
-            },
             Op::Subgroup(op, a) => accepts(op.accepts(result), op).and_then(|()| self.expect(*a, result)),
             Op::Shuffle(a, lane) => {
                 accepts(result.size() == 4 && result != Scalar::Bool, &"Shuffle")?;

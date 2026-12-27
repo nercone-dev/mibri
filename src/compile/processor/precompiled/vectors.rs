@@ -512,6 +512,22 @@ mod neon {
 
     impl Vectors for Usual {
         #[inline(always)]
+        unsafe fn any<const N: usize>(mask: Mask<N>) -> bool {
+            if !N.is_multiple_of(4) {
+                return mask.any();
+            }
+            // SAFETY: every processor has these instructions, and the mask has that many parts.
+            unsafe {
+                let parts = std::ptr::from_ref(&mask).cast::<u32>();
+                let mut all = vdupq_n_u32(0);
+                for part in 0..N / 4 {
+                    all = vorrq_u32(all, vld1q_u32(parts.add(part * 4)));
+                }
+                vmaxvq_u32(all) != 0
+            }
+        }
+
+        #[inline(always)]
         unsafe fn select<T: Copy, const N: usize>(mask: Mask<N>, yes: Lanes<T, N>, no: Lanes<T, N>) -> Lanes<T, N> {
             if size_of::<T>() != 4 {
                 return mask.select(yes, no);

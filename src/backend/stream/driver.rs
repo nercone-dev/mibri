@@ -5,6 +5,7 @@ use crate::device::BackendKind;
 use crate::error::{Error, Result};
 use crate::library::Library;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::sync::{PoisonError, RwLock};
 
 /// Declares the functions of a driver and what each vendor calls them.
 macro_rules! stream_functions {
@@ -86,6 +87,9 @@ pub struct StreamDriver {
     pub library: Library,
     pub functions: StreamFunctions,
     vendor: VendorFunctions,
+    /// Devices that work no more, and why. Neither driver takes that back while the
+    /// process lives.
+    lost: RwLock<Vec<(c_int, Error)>>,
 }
 
 impl StreamDriver {
@@ -96,7 +100,7 @@ impl StreamDriver {
     ///
     /// The documentation of CUDA says so of all these. HIP has some of them, with
     /// the same meaning. (226 is an error that the device kept from spreading.)
-    const FAULTS: [c_int; 12] = [226, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 721];
+    const FAULTS: [c_int; 14] = [226, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 721, 810, 911];
 
     /// The first of these libraries of a vendor that is there. `what` it is
     /// goes into the error. It is never unloaded: drivers have threads of
@@ -130,7 +134,7 @@ impl StreamDriver {
         };
         // SAFETY: the library is the driver of this kind and never unloaded.
         let functions = unsafe { StreamFunctions::load(&library, kind) }.map_err(missing)?;
-        let driver = Self { kind, library, functions, vendor };
+        let driver = Self { kind, library, functions, vendor, lost: RwLock::default() };
         // SAFETY: zero is the only flag there is.
         driver.check(unsafe { (driver.functions.initialize)(0) })?;
         Ok(driver)
@@ -264,18 +268,52 @@ impl StreamDevice {
     /// Makes this device the one the calling thread works with, and gives the
     /// functions to do so.
     pub(super) fn functions(&self) -> Result<&'static StreamFunctions> {
+        self.expect_working()?;
         // SAFETY: the context and the device exist.
-        self.driver.check(unsafe {
+        let code = unsafe {
             match &self.driver.vendor {
                 VendorFunctions::CUDA { set_context, .. } => set_context(self.context),
                 VendorFunctions::HIP { set_device, .. } => set_device(self.index),
             }
-        })?;
+        };
+        // With a device that exists this only fails in HIP once it refuses everything. It says
+        // so with many codes, which mean something else at other times.
+        let is_hip = self.driver.kind == BackendKind::HIP;
+        self.check(code).map_err(|error| if is_hip { self.lose(error) } else { error })?;
         Ok(&self.driver.functions)
     }
 
+    /// The error of a code. If it means that the device is lost, everyone who asks gets to
+    /// know from then on.
     pub(super) fn check(&self, code: c_int) -> Result<()> {
-        self.driver.check(code)
+        match self.driver.check(code) {
+            Err(error @ Error::DeviceLost { .. }) => Err(self.lose(error)),
+            result => result,
+        }
+    }
+
+    /// An error if the device is known to be lost.
+    fn expect_working(&self) -> Result<()> {
+        let lost = self.driver.lost.read().unwrap_or_else(PoisonError::into_inner);
+        lost.iter().find(|(index, _)| *index == self.index).map_or(Ok(()), |(_, error)| Err(error.clone()))
+    }
+
+    /// Notes that the device is lost, and gives the error that says so. What waits for work
+    /// has to hear the same from every event: were some of them still taken for unfinished,
+    /// nobody would learn that their results are missing.
+    pub(super) fn lose(&self, error: Error) -> Error {
+        let error = match error {
+            lost @ Error::DeviceLost { .. } => lost,
+            other => Error::DeviceLost { backend: self.driver.kind, message: other.to_string() },
+        };
+        let mut lost = self.driver.lost.write().unwrap_or_else(PoisonError::into_inner);
+        match lost.iter().find(|(index, _)| *index == self.index) {
+            Some((_, first)) => first.clone(),
+            None => {
+                lost.push((self.index, error.clone()));
+                error
+            }
+        }
     }
 
     /// # Safety

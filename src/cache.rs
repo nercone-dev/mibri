@@ -26,7 +26,7 @@ impl FileCache {
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self> {
         let directory = directory.into();
         std::fs::create_dir_all(&directory)
-            .map_err(|error| Error::Invalid(format!("the directory {}: {error}", directory.display())))?;
+            .map_err(|error| Error::File(format!("the directory {}: {error}", directory.display())))?;
         Ok(Self { directory })
     }
 
@@ -70,7 +70,7 @@ impl FileCache {
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         // Written beside its place and moved there, so that nobody reads half.
         let path = self.path(key);
-        let failed = |error| Error::Invalid(format!("the file {}: {error}", path.display()));
+        let failed = |error| Error::File(format!("the file {}: {error}", path.display()));
         let (partial, file) = Self::partial(&path).map_err(failed)?;
         let write = |mut file: File| -> std::io::Result<()> {
             let hash = Self::hash(&[key, value]).to_le_bytes();

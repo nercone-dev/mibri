@@ -37,7 +37,7 @@ a scalar or a row, `Lanes<T, N>`.
 - A barrier ends the function: it returns a number for where to go on, and the caller
   runs all subgroups of the workgroup up to the barrier before the next part. Statements with a barrier inside are written as
   a machine, `loop { match part { .. } }`, and all others with the `if`, `loop` and labels of Rust. The compiler
-  turns the machine back into jumps. Values that are needed after a barrier are kept in the context (`Spans`). Coroutines
+  turns the machine back into jumps. Values that are needed after a barrier are kept in the context (`Uses`, which the JIT has, too). Coroutines
   (`async`) would do that alone, but keep every such value in memory all the time. Threads for each
   invocation or fibers were considered; both cost much more for each barrier.
 - A `bool` that is loaded counts by its lowest bit. Shared memory starts with any bytes, and a
@@ -70,8 +70,9 @@ Each kernel is a module: the compiler divides its work by modules.
 lanes that go different ways, and a function that ends at each barrier. What differs:
 
 - Vectors have 128 bits, the only ones that Cranelift has on both architectures. A row is a list of them.
-- What is read after a barrier is written to the context there and read afterwards (`Emitter::barrier`, `Uses`).
-  Once it was all that was in scope, and kernels with many barriers ran slower than interpreted.
+- What is read after a barrier is written to the context there and read afterwards (`Emitter::barrier`, `processor/uses.rs`).
+  Once it was all that was in scope, and kernels with many barriers ran slower than interpreted. `RustWriter` went on doing so for longer:
+  60 variables and 40 barriers took 2.7 ms instead of 0.8.
 - Functions that Cranelift has no instruction for are calls of the library (`Host`), once for each lane.
 - Its fields of `Frame` are found by their offsets, so `Frame` is `repr(C)`.
 - `JITCode::is_supported` compiles an empty kernel once: a hardened or sandboxed program gets no memory for code. On macOS
@@ -91,6 +92,12 @@ lanes that go different ways, and a function that ends at each barrier. What dif
 - Lanes that reach memory at equal distances, such as the fields of structures, are checked once, by the last of them. Division by a
   constant multiplies with the inverse, as vectors.
 - A kernel that is refused for one of these reasons goes to the interpreter, if that is allowed.
+
+Both writers of machine code know the same of a kernel from `Analysis` (what differs between lanes) and `Uses` (what is needed where, and how a
+value was computed). They had rules of their own for that, which said the same in other words.
+
+A kernel whose parts share nothing still is a machine if it has a barrier (`RustWriter::function`). The parts before the last one were forgotten when no
+variable was declared: a store of a constant without a check, and then a barrier. `tests/compute.rs` has it.
 
 ### The interpreter
 
@@ -174,8 +181,10 @@ side by side.
 Threads that run kernels have 16 MiB of stack where addresses are plenty (`Team::thread`): kernels that were compiled with
 the program, but without optimization, took up to 10 MiB for 6000 values. The threads of the program, which run work that they wait for,
 have less: 512 KiB on some systems, where 400 values were too many and ended the program. So `ProcessorProgram::stack` estimates what
-such a kernel may take, and a waiting thread leaves large ones to the queue's (`Job::is_large`). Whether the compiler optimized is not
-known, so optimized kernels are taken for as large. That costs them up to a hundred microseconds where a thread waits already, which is little beside what they do.
+such a kernel may take, and a waiting thread leaves large ones to the queue's (`Job::is_large`). The build script
+knows whether the compiler optimizes (`OPT_LEVEL`) and says so in the code (`ProcessorCode::is_optimized`): without that all kernels were taken for as large as those that are
+not optimized, and most went to the queue's thread, which costs up to a hundred microseconds where a thread waits already. A load at another index in each lane takes 1.6 KiB without
+optimization, four times as much as arithmetic. The estimate was made for the latter once, and 480 loads in a row ended a program.
 
 The lanes of a whole subgroup are added up in one order by all engines, and by `Subgroup::reduce` where it is made of shuffles: the upper half to the
 lower one, until one is left. The JIT had another one once, and sums of floats depended on whether there was a build script. Running sums, and sums in
@@ -230,6 +239,15 @@ its vector (`lane_addresses`).
 - A new texture is not filled with zeros by Mibri, though `docs/rendering.md` promises them: memory comes from the system
   empty, also if the program just let go of some. Apple documents that for buffers only. 2112 textures that were
   made where others with contents had been held nothing but zeros.
+- Libraries that a build script makes (`Precompiler::metal_library`) name the oldest system they are for. With tensors that has to be 26.2:
+  Apple's headers choose the implementation by it (`__TENSOR_OPS_SUPPORT_DEPLOYMENT_TARGET_26_2`), and for 26.0 and 26.1 factors that the kernel
+  loaded itself are not there. The compiler says nothing, and all products were wrong. Libraries were first tested when this was
+  found. `xcrun metal` may not find the toolchain though it is installed: set `TOOLCHAINS` to the identifier that
+  `xcodebuild -showComponent MetalToolchain` prints. Without it the kernels stay source, with a warning only, and nothing is tested.
+- A command buffer holds its resources for some microseconds after it is done, so an `MTLBuffer` may outlive `Fence::wait` by that. The GPU does nothing with
+  it any more.
+- `MTLCommandBufferError::AccessRevoked` means that the system lets the process use the GPU no more, after too much work that hung. It is
+  `Error::DeviceLost`, as is a device that was removed.
 - GPUs from the M5 on have matrix units in their cores, which Metal 4 offers as tensor operations.
   Their source code comes with the system (`MetalPerformancePrimitives`) and is compiled into the
   kernels that have such tiles (`tensors.metal`), which takes about 0.15 s more for each. An M5
@@ -269,7 +287,8 @@ its vector (`lane_addresses`).
   `VK_EXT_depth_range_unrestricted`. What comes from a buffer is up to the caller.
 - With Mesa 25.0, making and dropping queues on many threads at once crashed in the driver now and then: its thread touched the semaphore of
   work that was over already. Newer versions count who uses it.
-- One descriptor set holds all textures and samplers for the life of the device.
+- One descriptor set holds all textures and samplers for the life of the device. It changes while work runs that uses others of its
+  descriptors. `descriptorBindingUpdateUnusedWhilePending` allows that, which every device with `descriptorIndexing` has to have.
 - A pipeline fixes its subgroup size where the device allows it, because the kernel was
   recorded for that size.
 - `VK_KHR_shader_fma` gives an `Fma` that rounds once. Without it GLSL's `Fma` is used, which
@@ -326,6 +345,9 @@ its vector (`lane_addresses`).
   not need its semaphores any more (`VK_EXT_swapchain_maintenance1`, or the queue is waited for). Once the whole
   device was waited for with all queues locked, so that a long kernel stopped the window, and everyone who submitted, for as
   long as it ran. With RADV (Mesa 26.3) it still does: `vkDestroySwapchainKHR` itself waits there, and lets nobody else submit.
+- `present` waits for what other queues still do with the frame, because the layout of the image changes. `VulkanSurface::release` moves the list of
+  that work from the texture to the image. `present` looked at the texture after that for a while, where nothing was left, and
+  waited for nobody. The validation layers said nothing: the order of two queues showed it.
 - Kernels use the memory model of GLSL without `Coherent`, and rely on barriers. The specification does not say in
   so many words that this suffices; no driver was seen to differ.
 
@@ -382,7 +404,12 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
 - HIP's compiler is told `-fno-finite-loops` (see Metal), and `-fno-strict-float-cast-overflow`: with that a cast
   gives what Rust's `as` gives, in one instruction instead of several branches.
 - An event whose driver cannot answer does not count as over, unless the device is lost or this goes on for ten
-  seconds (`Event::is_done`): the memory of work that still runs would be freed.
+  seconds (`Event::is_done`): the memory of work that still runs would be freed. After that the device counts as lost
+  (architecture.md).
+- Memory of the host is coherent (`hipHostMallocMapped`), and HIP's compiler takes for granted that atomic operations do not
+  reach such memory. Before the RX 9000 series some of them do nothing there (docs/platforms.md). `-fatomic-fine-grained-memory` would turn all atomic operations into
+  loops, also those on memory of the device, and memory that is not coherent (`hipHostMallocNonCoherent`) could not be
+  tested: there was no such GPU.
 - On Windows `long` has 32 bits, and HIP's compiler takes that over for the device. Kernels use types of
   their own (`mibri_long`), made of `long long`.
 - The thread that calls Mibri has this device as its current one afterwards. Programs that use CUDA or

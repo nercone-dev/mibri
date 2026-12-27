@@ -2,7 +2,8 @@
 
 Shaders are written like [kernels](kernels.md). A vertex shader gives a position in
 clip space, and may give a value for the fragment shader as well. A fragment shader
-gives a colour, or a tuple of up to four, one for each target.
+gives a colour, or a tuple of up to four, one for each target. For a pass that only has a depth, as for
+shadows, it has no result: `#[fragment] fn shadow() {}`.
 
 ```rust
 use mibri::prelude::*;
@@ -79,7 +80,8 @@ All of them together may have 60 numbers of 32 bits.
 `Targets` names the textures a pass draws to: up to four colours and a depth, with
 what happens to their old contents (`Load::Clear` or `Load::Keep`). If a draw of a pass is refused, nothing of the pass is
 recorded. `ColorTarget`
-draws to a mip level or layer of a texture. A texture with four samples per pixel
+draws to a mip level or layer of a texture. A pass cannot sample a texture that it draws to, not even another level of it:
+draw to a texture of its own and copy that, or use a kernel. A texture with four samples per pixel
 gives smooth edges, and `resolve` averages it into a plain one at the end of the pass.
 
 ## Textures
@@ -118,7 +120,8 @@ assert!((red - 100.0 / 255.0).abs() < 0.01);
 | `TextureCube` | `.cube()` |
 | `StorageTexture2D` | `.storage()`, which kernels can write |
 
-`sample` chooses the mip level by itself, which only fragment shaders can do. Kernels
+`sample` chooses the mip level by itself, which only fragment shaders can do. It compares four pixels that form a square, as
+`ddx` and `ddy` do, so all four have to get there: under a condition that differs between neighbours the result is undefined. Kernels
 and vertex shaders use `sample_level`. `load` reads a texel without a sampler; outside
 of the texture it gives zero.
 

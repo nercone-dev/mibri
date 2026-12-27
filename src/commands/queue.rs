@@ -126,6 +126,10 @@ pub(super) struct Load {
     running: Mutex<VecDeque<Running>>,
     /// The first failure of submitted work that [`Queue::wait_all`] has not reported.
     failure: Mutex<Option<Error>>,
+    /// Finished work whose resources some thread is about to free.
+    leaving: Mutex<Vec<u64>>,
+    /// One of `leaving` is gone.
+    left: Condvar,
 }
 
 impl Load {
@@ -148,9 +152,21 @@ impl Load {
                     load.release_until(fence.submission);
                 }
             }
-            let finished = self.finish(&activity, submission);
-            // Resources are freed here, without the lock.
-            drop(finished);
+            if let Some(finished) = self.finish(&activity, submission) {
+                // Resources are freed here, without the lock.
+                drop(finished);
+                Lock::get(&self.leaving).retain(|leaving| *leaving != submission);
+                self.left.notify_all();
+            }
+        }
+    }
+
+    /// The same, and waits for other threads that let go of such work at this moment.
+    fn release_all_until(&self, last: u64) {
+        self.release_until(last);
+        let mut leaving = Lock::get(&self.leaving);
+        while leaving.iter().any(|submission| *submission <= last) {
+            leaving = self.left.wait(leaving).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -166,6 +182,7 @@ impl Load {
     fn finish(&self, activity: &Activity, submission: u64) -> Option<Running> {
         let mut running = Lock::get(&self.running);
         let first = running.pop_front_if(|first| first.submission == submission)?;
+        Lock::get(&self.leaving).push(submission);
         let failure = self.object.is_done(submission).err();
         Lock::get(&activity.losses).settle(&first.commands, failure.as_ref());
         if let Some(failure) = failure {
@@ -194,6 +211,8 @@ impl Queue {
             object: object.clone(),
             running: Mutex::default(),
             failure: Mutex::default(),
+            leaving: Mutex::default(),
+            left: Condvar::new(),
         });
         Lock::get(&activity.loads).push(load.clone());
         Arc::new(Self { activity, kind, turn: Mutex::default(), object, load })
@@ -232,6 +251,7 @@ impl Queue {
     /// since the last call.
     pub fn wait_all(&self) -> Result<()> {
         let waited = self.settle();
+        self.load.release_all_until(u64::MAX);
         match Lock::get(&self.load.failure).take() {
             Some(failure) => Err(failure),
             None => waited,
@@ -294,13 +314,19 @@ impl std::fmt::Debug for Fence {
 }
 
 impl Fence {
-    /// Waits, and reports if the work failed.
+    /// Waits, and reports if the work failed. After this nothing that the work used is
+    /// kept for its sake: buffers without a handle are freed.
     pub fn wait(&self) -> Result<()> {
-        self.queue.wait(self.submission, None)
+        let result = self.queue.wait(self.submission, None);
+        if let Some(load) = self.owner.upgrade() {
+            load.release_all_until(self.submission);
+        }
+        result
     }
 
-    /// The same, but gives [`Error::Timeout`] if the work takes longer than that.
-    pub fn wait_for(&self, timeout: Duration) -> Result<()> {
+    /// Waits no longer than that, and gives [`Error::Timeout`] if the work is not over then.
+    /// What it used is freed later, as that can take time of its own.
+    pub fn wait_timeout(&self, timeout: Duration) -> Result<()> {
         self.queue.wait(self.submission, Some(timeout))
     }
 

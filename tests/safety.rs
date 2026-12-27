@@ -474,7 +474,7 @@ fn meaningless_operations_are_errors() {
                 let _ = 1.0f32.constant().binary(BinaryOp::And, 1.0);
             },
             || {
-                let _ = 1u32.constant().binary(BinaryOp::Pow, 1);
+                let _ = 1u32.constant().binary(BinaryOp::Atan2, 1);
             },
             || {
                 let _ = 1.0f32.constant().binary(BinaryOp::Shl, 1.0);
@@ -503,10 +503,10 @@ fn plain_remainder(pairs: &[Float2], out: &mut [f32]) {
 }
 
 #[kernel]
-fn plain_power(pairs: &[Float2], out: &mut [f32]) {
+fn plain_angle(pairs: &[Float2], out: &mut [f32]) {
     let i = Global::id().x;
     let pair = pairs[i];
-    out[i] = pair.x.binary(mibri::ir::BinaryOp::Pow, pair.y);
+    out[i] = pair.x.binary(mibri::ir::BinaryOp::Atan2, pair.y);
 }
 
 #[kernel]
@@ -537,7 +537,7 @@ fn operations_that_a_target_lacks_are_errors() {
             }
         };
         check(plain_remainder, |x, y| x % y);
-        check(plain_power, f32::powf);
+        check(plain_angle, f32::atan2);
         check(plain_exponential, |x, _| x.exp());
     });
 }
@@ -564,8 +564,9 @@ fn kernels_can_only_be_so_deep() {
             let mut invocation = Invocation::new(Stage::Compute, "nested", location);
             invocation.buffer(&out, Access::ReadWrite);
             invocation.body(move || nest(depth));
-            // Describing the kernel is the test's own recursion.
-            let thread = std::thread::Builder::new().stack_size(64 << 20);
+            // Describing a kernel of any depth is the test's own recursion. One that is not too deep
+            // has to do with the stack that Rust gives to threads.
+            let thread = std::thread::Builder::new().stack_size(if works { 2 << 20 } else { 64 << 20 });
             let device = device.clone();
             let result = thread.spawn(move || device.run(invocation, 1).map(|_| ())).unwrap().join().unwrap();
             assert_eq!(result.is_ok(), works, "{depth}");

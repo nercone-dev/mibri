@@ -130,6 +130,18 @@ pub enum GroupCount {
     Indirect(Arc<dyn Allocation>, u64),
 }
 
+/// What is known about the memory that a dispatch may write to. It says who learns of work
+/// that failed; a backend has no use for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writes {
+    /// What the kernel computes. It counts as all of the memory, as nobody can tell.
+    Results,
+    /// Just what it reads, to all of the memory.
+    Copy,
+    /// The same, but it leaves out some of the memory.
+    CopyWithGaps,
+}
+
 /// One step of the work submitted to a queue.
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -139,8 +151,7 @@ pub enum Command {
         workgroup: [u32; 3],
         groups: GroupCount,
         resources: Arc<[(Resource, Access)]>,
-        /// Whether what it writes is just what it reads. Of no use to a backend.
-        copies: bool,
+        writes: Writes,
     },
     /// Offsets and size in bytes.
     Copy {

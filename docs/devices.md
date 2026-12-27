@@ -2,7 +2,8 @@
 
 ## Opening a device
 
-`Device::new` opens the best device of the machine: a GPU before the CPU. The
+`Device::new` opens the best device of the machine: a GPU before the CPU. A device that does not open, or could
+not run any kernel with the engines you allow, is passed over; `Device::info` tells what you got. The
 environment variable `MIBRI_BACKEND` (`metal`, `vulkan`, `cuda`, `hip` or `cpu`), if it is not empty,
 lets the person who runs the program choose another backend.
 
@@ -77,7 +78,7 @@ you opened, before the program ends, because some drivers crash when a process e
 | `buffer.mapped()` | Where the host can reach the memory itself, if it can |
 
 A buffer's memory is freed when no handle is left and no submitted work uses it. Mibri
-notices that work is done when more is submitted or waited for, and when memory runs out.
+notices that work is done when more is submitted, with `Fence::wait` or `Device::wait`, and when memory runs out.
 Algorithms, and draws on devices without rendering hardware, keep memory for the next time, up
 to `DeviceOptions::kept_memory` (64 MiB by default); raise it if your program runs larger ones all
 the time. Uploads keep up to 16 MiB of the host's memory, and `Buffer::read` up to 8 MiB. All that
@@ -248,6 +249,15 @@ A copy queue only copies, and refuses kernels. Render passes need the general qu
 kind `Copy` cannot copy textures with a depth on some devices, nor parts of any texture. `Buffer::read` and `write` follow the
 device's own queue: wait for the fences of other queues before using them.
 
+## Work that takes long
+
+Systems end work of a GPU that takes too long, because nothing else can use the GPU meanwhile, not even the
+screen. The device is lost then, for this program and sometimes for others. Windows allows two seconds, and so does
+Linux with AMD's driver (`lockup_timeout` of `amdgpu`; older kernels allowed ten and more). Each `Commands::submit` counts by
+itself. So divide long work into several submissions, and long kernels into several dispatches, of a tenth of a second or less.
+
+Loops that depend on data need an end of their own. A kernel that goes on for ever takes the device with it.
+
 ## Compiling ahead
 
 A kernel is compiled when it is first dispatched, which takes from a millisecond
@@ -263,8 +273,13 @@ too, once, unless something wrote there again. Reading anything else does not, s
 program does not get the errors of another. Work that waits for a fence runs also if the work before it
 failed.
 
+Mibri cannot see which elements a kernel writes. So a later kernel that takes the buffer as `&mut [T]` and succeeds counts as
+having written all of it, and ends the report. A level of a texture is lost as a whole: whoever reads any part of it is told, and
+writing a part does not make up for the rest. If a result matters, ask its own fence.
+
 `Error::OutOfMemory` comes after Mibri has given back what it could; free something or do with less. It is
 also what comes when a device has no place for one more texture or sampler.
-After `Error::DeviceLost` nothing works with that device any more: open it again and make the buffers
-and textures anew. Vulkan, CUDA and HIP tell it apart from other failures (`Error::Driver`). Mistakes in Rust code that no input can cause, such as a slice outside of a
+After `Error::DeviceLost` nothing works with that device any more. With Vulkan, open it again and make the buffers
+and textures anew. CUDA, HIP and Metal refuse everything until the process ends: go on with
+another backend, or start the program again. `Error::File` is about files and directories that you named. Mistakes in Rust code that no input can cause, such as a slice outside of a
 buffer, panic as they do for Rust's own slices.

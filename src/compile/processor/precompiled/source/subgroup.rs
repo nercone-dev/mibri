@@ -4,25 +4,7 @@ use super::{Data, RustWriter};
 use crate::ir::*;
 
 impl<'a> RustWriter<'a> {
-    /// What changes nothing.
-    pub(super) fn identity(op: SubgroupOp, scalar: Scalar) -> String {
-        Self::constant(match (op, scalar) {
-            (SubgroupOp::Mul, s) if s.is_float() => Constant::float(s, 1.0),
-            (SubgroupOp::Mul, s) => Constant::integer(s, 1),
-            // A NaN loses against every number, but not against another.
-            (SubgroupOp::Min | SubgroupOp::Max, s) if s.is_float() => Constant::float(s, f64::NAN),
-            (SubgroupOp::Min, s) if s.is_signed() => Constant::integer(s, i128::MAX >> (128 - s.bits())),
-            (SubgroupOp::Min, s) => Constant::integer(s, (1i128 << s.bits()) - 1),
-            (SubgroupOp::Max, s) if s.is_signed() => Constant::integer(s, -(1i128 << (s.bits() - 1))),
-            (SubgroupOp::And, s) => Constant::integer(s, -1),
-            // (Not 0.0, which would take the sign of a sum of -0.0. But that is what
-            // the first lane sees before it.)
-            (SubgroupOp::ExclusiveAdd, s) if s.is_float() => Constant::float(s, 0.0),
-            (_, s) if s.is_float() => Constant::float(s, -0.0),
-            (_, s) => Constant::integer(s, 0),
-        })
-    }
-
+    /// The function that puts two values together.
     pub(super) fn combination(op: SubgroupOp, scalar: Scalar) -> String {
         let function = match op {
             SubgroupOp::Add | SubgroupOp::ExclusiveAdd | SubgroupOp::InclusiveAdd => "Number>::add",
@@ -40,7 +22,7 @@ impl<'a> RustWriter<'a> {
     pub(super) fn contributions(&self, op: SubgroupOp, scalar: Scalar, row: &str) -> String {
         match &self.active {
             Some(active) => {
-                let identity = self.splat(scalar, &Self::identity(op, scalar));
+                let identity = self.splat(scalar, &Self::constant(op.identity(scalar)));
                 format!("V::select({}, {row}, {identity})", active.name)
             }
             None => row.to_owned(),
@@ -49,18 +31,6 @@ impl<'a> RustWriter<'a> {
 
     pub(super) fn reduce(&self, op: SubgroupOp, scalar: Scalar, row: &str) -> String {
         format!("{}.reduce({})", self.contributions(op, scalar, row), Self::combination(op, scalar))
-    }
-
-    /// What a `U32` value is in a lane, if that is known now.
-    fn known(&self, value: ValueID, lane: u32, depth: u32) -> Option<Constant> {
-        match self.definitions[value.0 as usize]? {
-            Op::Constant(constant) => Some(constant),
-            Op::Builtin(Builtin::Lane) => Some(Constant::u32(lane)),
-            Op::Binary(op, a, b) if depth > 0 => {
-                self.known(a, lane, depth - 1)?.binary(op, self.known(b, lane, depth - 1)?)
-            }
-            _ => None,
-        }
     }
 
     pub(super) fn shuffle(&self, value: ValueID, lane: ValueID) -> Data {
@@ -77,7 +47,7 @@ impl<'a> RustWriter<'a> {
             return one(lane);
         }
         let known: Option<Vec<u32>> =
-            (0..self.lanes).map(|l| self.known(lane, l, 4).map(|c| c.bits as u32 % self.lanes)).collect();
+            (0..self.lanes).map(|l| self.uses.known(lane, l, 4).map(|c| c.bits as u32 % self.lanes)).collect();
         let lanes = match known {
             Some(sources) => format!("Lanes({sources:?})"),
             None => self.row(lane),

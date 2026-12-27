@@ -49,10 +49,13 @@ next run; the source is a part of the key, so that a change is never missed.
 The shared CI runners have no such GPUs. They test the CPU backend, and what software
 drivers offer.
 
-Do not run the tests of HIP and of CUDA through ZLUDA at the same time. With some 18 processes on
+Do not run the tests of HIP and of CUDA through ZLUDA at the same time, and run at most four test programs with HIP. With some 18 processes on
 one AMD GPU, about one run in ten stood still: ROCm 7.2 waited inside of `hipModuleLoadData` for
-its own packet that clears the cache of code (`AqlQueue::ExecutePM4`), in every process at once.
-Why is not known. Twelve processes of HIP alone did it once, too. Run at most four test programs with HIP at a time.
+its own packet that clears the cache of code (`AqlQueue::ExecutePM4`), in every process at once. Twelve processes of HIP alone did it once, too.
+The GPU has too few queues for that: 4 for kernels (`num_cp_queues` in `/sys/class/kfd/kfd/topology/nodes/1/properties`) and 16 for copies, and one process of
+the tests takes up to 6 (`/sys/class/kfd/kfd/proc/<pid>/queues`). Beyond these the scheduler in the GPU's firmware (MES) takes turns, and on `gfx1200` and `gfx1201` it may leave a process
+without a turn for ever ([ROCm's report](https://github.com/ROCm/rocm-systems/issues/17484), open in December 2026). The kernel's log
+says `No more SDMA queue to allocate (16 total queues)` at such times. Mibri cannot do anything about it.
 
 ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through NVIDIA's
 `ptxas` (`ptxas --gpu-name sm_70`) for `sm_70` and a current architecture.
@@ -63,8 +66,8 @@ work). `MIBRI_BACKEND` chooses the backend there, too.
 
 The version for x86-64 without AVX2 needs a processor without it: `qemu-x86_64 -cpu Nehalem`.
 
-`threads_that_end_can_wait` ends about every third run with ZLUDA: ZLUDA's own thread-local variables are gone when the
-test waits. Leave it out there (`--skip`).
+Use v7-preview.27 of ZLUDA or a newer one. Before, `threads_that_end_can_wait` ended about every third run: ZLUDA looked at a thread-local
+variable of its own that was gone ([fixed](https://github.com/vosen/ZLUDA/commit/9a951904)).
 
 Without a GPU, Mesa's lavapipe runs the tests of Vulkan in any container for Linux that has it: `MIBRI_BACKEND=vulkan cargo test --tests`. It has four
 lanes, no `Fma` that rounds once and little shared memory, and found mistakes that graphics cards hide.
@@ -92,9 +95,10 @@ The same works for `i686-unknown-linux-musl`, `riscv64gc-unknown-linux-musl`, `p
 | Android | Push the test programs to `/data/local/tmp` with `adb` and run them there, with `TMPDIR` set to it |
 | WebAssembly | `wasm32-wasip1` in Node.js (`node:wasi`). Tests that need threads or files fail |
 
-Validation layers stop at the first thing they do not know. Layers older than `VK_KHR_shader_fma` say of each kernel
-that it has an unknown capability, and nothing else: leave the extension out of `Abilities::extensions` once to see the
-rest.
+Validation layers stop at the first thing they do not know, so take new ones. Layers older than `VK_KHR_shader_fma` say of each kernel
+that it has an unknown capability, and nothing else. Set `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1` to have barriers checked, too. Layers from before October 2024
+know no timeline semaphores there, and report every second queue as a race (`SYNC-HAZARD-*-RACING-*`). To see that the layers
+look at all, leave out `Command::Barrier` once: that gives `SYNC-HAZARD-WRITE-AFTER-WRITE`.
 
 32-bit programs run out of addresses when many tests open devices at the same time. Mesa's llvmpipe
 then gives pointers that lead nowhere, and the program crashes: use `RUST_TEST_THREADS=2`.
@@ -102,16 +106,20 @@ then gives pointers that lead nowhere, and the program crashes: use `RUST_TEST_T
 Comparing the engines of the CPU backend finds more than either alone. Random kernels with nested
 loops, `break`, `return`, arrays, barriers and operations of subgroups (about 1,200, with 4 to 32 lanes, on AArch64, AVX2 and
 SSE2) gave the same results before compiled kernels were first released. Later 70,000 of all types against a simple
-interpreter of the representation found one difference, and 1,200 on Metal two faults of Apple's compiler. Take care with
-random kernels on a GPU that shows a desktop: one of some thousands, whose loops all had ends, stopped an RX 9060 XT with RADV, and
-the driver had to reset it. Which one, and why, is not known.
+interpreter of the representation found one difference, and 1,200 on Metal two faults of Apple's compiler.
 
-`tests/random.rs` keeps such a comparison: the same kernels in every run, 200 of each kind on the CPU, and only 20 on a GPU for
-the reason above. A failure names its seed. More seeds are worth a run after a change of the optimizer or a translator: raise the
+Take care with random kernels on a GPU that shows a desktop. Once three processes that ran 4,000 kernels each stopped an RX 9060 XT with RADV,
+and the driver had to reset it. No kernel was at fault. The same version of Mibri ran the same 12,000 again in three processes, with RADV's cache of shaders and without,
+and all gave the right results. The log of that day has `ring gfx_0.0.0 timeout` and `MES(0) failed to respond to msg=REMOVE_QUEUE`: the scheduler in the GPU's firmware
+did not answer, as in [ROCm's report](https://github.com/ROCm/rocm-systems/issues/17484). Why it did not is not known. `amdgpu` resets the GPU after two seconds without
+progress (`lockup_timeout`).
+
+`tests/random.rs` keeps such a comparison: the same kernels in every run, 200 of each kind on the CPU, and only 20 on a GPU, where
+each has to be compiled. A failure names its seed. More seeds are worth a run after a change of the optimizer or a translator: raise the
 numbers in `Trial::run_all`. Its interpreter must not use Mibri's arithmetic. To see that it notices mistakes, change one operation of
 the interpreter at a time, with a time limit for each run: a wrong subtraction makes loops that never end.
 
-It takes the remainder of floats from the kernel language: like `Pow` and `Exp`, `BinaryOp::Rem` of floats is no operation of
+It takes the remainder of floats from the kernel language: like `Atan2` and `Exp`, `BinaryOp::Rem` of floats is no operation of
 Vulkan and CUDA, and `Format::write` refuses it there. This test found that Vulkan got the remainder of integers for it instead.
 
 ## What was learned

@@ -12,6 +12,17 @@ pub enum TextureModel {
     Memory,
 }
 
+/// How a target makes an `f16` of an `f64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HalfCast {
+    /// With one instruction.
+    Direct,
+    /// The same, but numbers that are too large for an `f32` become NaN (Mesa).
+    Limited,
+    /// By way of an `f32`.
+    Stepwise,
+}
+
 /// What a kernel is being built for. A kernel may look at it to choose between
 /// algorithms; the portable parts of the kernel language already do.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +47,13 @@ pub struct Target {
     /// Whether 32-bit float atomic addition exists; otherwise it is a loop of
     /// compare-exchanges.
     pub float_atomics: bool,
+    /// Whether atomic operations on 32-bit floats exist in shared memory, too. Otherwise they
+    /// work on the bits there.
+    pub shared_float_atomics: bool,
+    /// The types smaller than a word that take a whole one in shared memory.
+    pub shared_words: &'static [Scalar],
+    /// How an `f64` becomes an `f16`.
+    pub halves: HalfCast,
     /// Whether one invocation that goes through a long piece of memory is as good
     /// as many that share it.
     pub long_loops: bool,

@@ -607,20 +607,16 @@ impl<'a> Pass<'a> {
         }
         let length = u32::try_from(indices.len()).map_err(|_| Error::Invalid("too many indices".to_owned()))?;
         // Nobody else checks what the draws say.
-        let mut draws = draws.clone();
-        if self.device.backend().target().checked {
-            let memory = self.device.scratch(draws.size())?;
-            let limited = Buffer::from_memory(self.device, memory, draws.len());
-            self.limits.push((Self::limit(length, &draws, &limited), count));
-            draws = limited;
-        }
+        let memory = self.device.scratch(draws.size())?;
+        let limited = Buffer::from_memory(self.device, memory, draws.len());
+        self.limits.push((Self::limit(length, draws, &limited), count));
         let mut vertex = vertex;
         vertex.uses(indices, Access::Read);
-        vertex.uses(&draws, Access::Read);
+        vertex.uses(&limited, Access::Read);
         let vertices = Vertices::IndexedIndirect {
             indices: (indices.memory.clone(), indices.offset),
-            memory: draws.memory.clone(),
-            offset: draws.offset,
+            memory: limited.memory.clone(),
+            offset: limited.offset,
             draws: count,
         };
         self.record(vertex, fragment, state, vertices, 0..1)
@@ -718,7 +714,10 @@ impl<'a> Pass<'a> {
             let before = number.checked_sub(1).map(|before| &self.draws[before]).filter(is_like);
             programs.push(match (before, programs.last()) {
                 (Some(_), Some(program)) => program.clone(),
-                _ => self.device.pipeline(&draw.vertex, &draw.fragment, &state(draw.state))?,
+                _ => {
+                    let pair = self.device.pair(&draw.vertex, &draw.fragment, &state(draw.state))?;
+                    pair.pipeline.ok_or_else(|| Error::Invalid("the device has no hardware that draws".to_owned()))?
+                }
             });
         }
         let mut draws = Vec::with_capacity(self.draws.len());

@@ -43,7 +43,7 @@ impl<'a> RustWriter<'a> {
         let function = format!("<{ty} as Atomic>::{function}");
         let row = self.row(value);
         // Lanes that only add to one place do it together.
-        if let (Some(reduction), false, MemoryPlace::Buffer(address)) = (reduction, self.used.contains(&id), place)
+        if let (Some(reduction), false, MemoryPlace::Buffer(address)) = (reduction, self.uses.is_used(id), place)
             && let Reach::Same(place, inside) = self.reach(address, scalar.size())
         {
             let total = self.reduce(reduction, scalar, &row);

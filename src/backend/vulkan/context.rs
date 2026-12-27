@@ -163,7 +163,7 @@ impl Context {
                 .shader_sampled_image_array_non_uniform_indexing(true)
                 .shader_storage_image_array_non_uniform_indexing(true)
                 .descriptor_binding_partially_bound(true)
-                .descriptor_binding_update_unused_while_pending(abilities.updates_unused)
+                .descriptor_binding_update_unused_while_pending(true)
                 .descriptor_binding_sampled_image_update_after_bind(true)
                 .descriptor_binding_storage_image_update_after_bind(true)
                 .shader_subgroup_extended_types(true)
@@ -290,17 +290,16 @@ impl Context {
         unsafe { ash::Device::load_with(find, device.handle()) }
     }
 
-    fn binding_flags(&self) -> [vk::DescriptorBindingFlags; 3] {
-        let mut flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
-        if self.abilities.updates_unused {
-            flags |= vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-        }
-        [flags; 3]
-    }
+    /// Descriptors change while work runs that uses others of the set.
+    const BINDING_FLAGS: [vk::DescriptorBindingFlags; 3] = [vk::DescriptorBindingFlags::from_raw(
+        vk::DescriptorBindingFlags::PARTIALLY_BOUND.as_raw()
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_raw()
+            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING.as_raw(),
+    ); 3];
 
     /// As many descriptors as one set can have on this device, up to `counts`.
     fn supported_descriptors(&self, types: [(u32, vk::DescriptorType); 3], mut counts: [u32; 3]) -> [u32; 3] {
-        let flags = self.binding_flags();
+        let flags = Self::BINDING_FLAGS;
         loop {
             let bindings = Self::bindings(types, counts);
             let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
@@ -346,7 +345,7 @@ impl Context {
         let counts = self.supported_descriptors(types, self.abilities.descriptors);
         self.slots = Mutex::new(counts.map(Slots::new));
         let bindings = Self::bindings(types, counts);
-        let flags = self.binding_flags();
+        let flags = Self::BINDING_FLAGS;
         let device = &self.device;
         let sizes: Vec<_> = types
             .iter()
@@ -389,14 +388,24 @@ impl Context {
         Ok(())
     }
 
-    /// A queue for work of a kind, and the number of its family.
-    pub fn queue(&self, kind: QueueKind) -> (Arc<Mutex<vk::Queue>>, u32) {
+    fn family(&self, kind: QueueKind) -> &Family {
         let kind = match kind {
             QueueKind::General => 0,
             QueueKind::Compute => 1,
             QueueKind::Copy => 2,
         };
-        let family = &self.families[self.kinds[kind]];
+        &self.families[self.kinds[kind]]
+    }
+
+    /// The number of the family whose queues do work of a kind.
+    #[cfg(feature = "surface")]
+    pub fn family_index(&self, kind: QueueKind) -> u32 {
+        self.family(kind).index
+    }
+
+    /// A queue for work of a kind, and the number of its family.
+    pub fn queue(&self, kind: QueueKind) -> (Arc<Mutex<vk::Queue>>, u32) {
+        let family = self.family(kind);
         let next = family.next.fetch_add(1, Ordering::Relaxed);
         (family.queues[next % family.queues.len()].clone(), family.index)
     }

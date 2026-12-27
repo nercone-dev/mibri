@@ -5,25 +5,6 @@ use crate::ir::*;
 use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind, Value, types};
 
 impl<'a, 'b> Emitter<'a, 'b> {
-    fn identity(&mut self, op: SubgroupOp, scalar: Scalar) -> Value {
-        let constant = match (op, scalar) {
-            (SubgroupOp::Mul, s) if s.is_float() => Constant::float(s, 1.0),
-            (SubgroupOp::Mul, s) => Constant::integer(s, 1),
-            // (An infinity would win where there is nothing else but NaN.)
-            (SubgroupOp::Min | SubgroupOp::Max, s) if s.is_float() => Constant::float(s, f64::NAN),
-            (SubgroupOp::Min, s) if s.is_signed() => Constant::integer(s, i128::MAX >> (128 - s.bits())),
-            (SubgroupOp::Min, s) => Constant::integer(s, (1i128 << s.bits()) - 1),
-            (SubgroupOp::Max, s) if s.is_signed() => Constant::integer(s, -(1i128 << (s.bits() - 1))),
-            (SubgroupOp::And, s) => Constant::integer(s, -1),
-            // (Zero would take the sign of a sum that is -0.0. Where there is nothing to
-            // add, the sum is 0.0.)
-            (SubgroupOp::ExclusiveAdd, s) if s.is_float() => Constant::float(s, 0.0),
-            (_, s) if s.is_float() => Constant::float(s, -0.0),
-            (_, s) => Constant::integer(s, 0),
-        };
-        self.constant(constant)
-    }
-
     const fn combination(op: SubgroupOp) -> BinaryOp {
         match op {
             SubgroupOp::Add | SubgroupOp::ExclusiveAdd | SubgroupOp::InclusiveAdd => BinaryOp::Add,
@@ -41,7 +22,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         if self.active.is_none() {
             return parts.to_vec();
         }
-        let identity = self.identity(op, scalar);
+        let identity = self.constant(op.identity(scalar));
         let identity = self.splat(scalar, identity);
         let active = self.active_mask();
         self.blend(scalar, &active, parts, &identity)
@@ -69,7 +50,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     pub(super) fn scan(&mut self, op: SubgroupOp, scalar: Scalar, parts: &[Value]) -> Vec<Value> {
         let parts = self.contributions(op, scalar, parts);
-        let mut total = self.identity(op, scalar);
+        let mut total = self.constant(op.identity(scalar));
         let lanes: Vec<_> = (0..self.lanes)
             .map(|lane| {
                 let before = total;
@@ -81,25 +62,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.gather(scalar, &lanes)
     }
 
-    /// What a `U32` value is in a lane, if that is known now.
-    fn known(&self, value: ValueID, lane: u32, depth: u32) -> Option<Constant> {
-        match self.definitions[value.0 as usize]? {
-            Op::Constant(constant) => Some(constant),
-            Op::Builtin(Builtin::Lane) => Some(Constant::u32(lane)),
-            Op::Binary(op, a, b) if depth > 0 => {
-                self.known(a, lane, depth - 1)?.binary(op, self.known(b, lane, depth - 1)?)
-            }
-            _ => None,
-        }
-    }
-
     pub(super) fn shuffle(&mut self, scalar: Scalar, value: ValueID, lane: ValueID) -> Data {
         if let Some(value) = self.uniform(value) {
             return Data::Uniform(value);
         }
         let parts = self.varying(value);
         let known: Option<Vec<u32>> =
-            (0..self.lanes).map(|l| self.known(lane, l, 4).map(|c| c.bits as u32 % self.lanes)).collect();
+            (0..self.lanes).map(|l| self.uses.known(lane, l, 4).map(|c| c.bits as u32 % self.lanes)).collect();
         if let Some(sources) = known {
             if sources.iter().all(|source| *source == sources[0]) {
                 return Data::Uniform(self.lane(scalar, &parts, sources[0]));

@@ -6,7 +6,7 @@ pub use queue::Fence;
 pub(crate) use queue::{Activity, Queue, Turn};
 
 use crate::backend::host::HostMemory;
-use crate::backend::{Allocation, Command, GroupCount, Resource};
+use crate::backend::{Allocation, Command, GroupCount, Resource, Writes};
 use crate::buffer::Buffer;
 use crate::device::{Device, Lock, QueueKind};
 use crate::error::{Error, Result};
@@ -72,8 +72,9 @@ impl Command {
         };
         let replaced = |is_all: bool| if is_all { Usage::Replace } else { Usage::Change };
         match self {
-            // A copy of rows leaves out what lies between them.
-            Self::Dispatch { resources: list, copies, .. } => resources(list, replaced(!copies)),
+            Self::Dispatch { resources: list, writes, .. } => {
+                resources(list, replaced(*writes != Writes::CopyWithGaps));
+            }
             Self::Render(pass) => {
                 resources(&pass.resources, Usage::Change);
                 for color in &pass.colors {
@@ -114,7 +115,7 @@ impl Command {
     fn is_copy(&self) -> bool {
         match self {
             Self::Copy { .. } | Self::CopyToTexture { .. } | Self::CopyFromTexture { .. } => true,
-            Self::Dispatch { copies, .. } => *copies,
+            Self::Dispatch { writes, .. } => *writes != Writes::Results,
             _ => false,
         }
     }
@@ -173,14 +174,6 @@ impl Rows {
         let inside = Texels::layout(texture).1[region.level as usize] + first * texel;
         (rows(offset, width, width * height), rows(inside, row, row * lines))
     }
-}
-
-/// What a dispatch is for.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Kernel,
-    /// What it writes is just what it reads.
-    Copy,
 }
 
 /// A list of work for a queue. Commands take effect as if they ran one after
@@ -268,12 +261,12 @@ impl Commands {
             // Some devices could do it, others only fail when it is submitted.
             return Err(Error::Invalid(format!("{}: a copy queue runs no kernels", invocation.name)));
         }
-        self.start(invocation, size, Kind::Kernel)
+        self.start(invocation, size, Writes::Results)
     }
 
     /// The same on any queue. Copies are made of kernels only where every queue
     /// runs them.
-    fn start(&mut self, mut invocation: Invocation, size: impl Into<Dispatch>, kind: Kind) -> Result<&mut Self> {
+    fn start(&mut self, mut invocation: Invocation, size: impl Into<Dispatch>, writes: Writes) -> Result<&mut Self> {
         let compiled = self.device.compiled(&invocation)?;
         let workgroup = invocation.key.workgroup;
         let mut resources = std::mem::take(&mut invocation.resources);
@@ -318,7 +311,6 @@ impl Commands {
             }
         };
         let program = compiled.program;
-        let copies = kind == Kind::Copy;
         let resources: Arc<[(Resource, Access)]> = resources.into();
         let part = |arguments: Vec<u8>, groups: GroupCount| Command::Dispatch {
             program: program.clone(),
@@ -326,7 +318,7 @@ impl Commands {
             workgroup,
             groups,
             resources: resources.clone(),
-            copies,
+            writes,
         };
         let most = self.device.backend().target().groups_at_once(workgroup);
         let parts = match &groups {
@@ -370,9 +362,8 @@ impl Commands {
     /// The three numbers of an indirect dispatch, held to what the device
     /// starts at once. Nobody else would check them.
     fn limited(&mut self, counts: Buffer<u32>, workgroup: [u32; 3]) -> Result<Buffer<u32>> {
-        let target = self.device.backend().target();
-        let most = target.groups_at_once(workgroup);
-        if !target.checked || most == [u32::MAX; 3] {
+        let most = self.device.backend().target().groups_at_once(workgroup);
+        if most == [u32::MAX; 3] {
             return Ok(counts);
         }
         const MANY: u64 = 1 << 14;
@@ -599,8 +590,11 @@ impl Commands {
             let buffer = Buffer::<T>::from_memory(&self.device, memory, end / size_of::<T>()).slice(start..);
             (buffer, Vector([rows.row, rows.image].map(|texels| texels * parts)))
         };
+        let texels = width as u64 * height as u64 * depth as u64;
+        let is_packed = to.1.span == texels * (parts as u64 * size_of::<T>() as u64);
+        let writes = if is_packed { Writes::Copy } else { Writes::CopyWithGaps };
         let ((from, from_rows), (to, to_rows)) = (view(from), view(to));
-        self.start(Self::rows(&from, from_rows, &to, to_rows), [width * parts, height, depth], Kind::Copy)?;
+        self.start(Self::rows(&from, from_rows, &to, to_rows), [width * parts, height, depth], writes)?;
         Ok(())
     }
 

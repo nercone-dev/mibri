@@ -100,7 +100,7 @@ impl Rasterizer {
             let mut count = Self::small(&first.1);
             let most = match count {
                 Some(_) => {
-                    let varyings = device.varyings(&first.1.vertex, &first.1.fragment, &first.0)?;
+                    let varyings = device.pair(&first.1.vertex, &first.1.fragment, &first.0)?.varyings;
                     let whole = Batch::over(size, [0, 0, size[0], size[1]]);
                     Self::most(device, &whole, varyings).min(Self::TOGETHER)
                 }
@@ -240,7 +240,7 @@ impl Rasterizer {
         draw: Recorded,
         scratch: &mut Scratch,
     ) -> Result<()> {
-        let varyings = device.varyings(&draw.vertex, &draw.fragment, &state)?;
+        let varyings = device.pair(&draw.vertex, &draw.fragment, &state)?.varyings;
         let (_, triangles) = Self::vertices(&draw);
         let (first, indices) = match &draw.vertices {
             Vertices::Range(range) => (range.start, None),
@@ -297,7 +297,7 @@ impl Rasterizer {
         let mut around = [u32::MAX, u32::MAX, 0, 0];
         let mut program = None;
         for (state, draw) in draws {
-            let varyings = device.varyings(&draw.vertex, &draw.fragment, &state)?;
+            let varyings = device.pair(&draw.vertex, &draw.fragment, &state)?.varyings;
             let (_, triangles) = Self::vertices(&draw);
             let (vertex, indices, count) = match &draw.vertices {
                 Vertices::Range(range) => (range.start, 0, 0),

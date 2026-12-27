@@ -1,6 +1,7 @@
 # Algorithms
 
-They are written in the kernel language and use only the public API.
+They are written in the kernel language. Beside the public API they use memory that the device keeps
+(`Device::scratch`), and `Commands::together`.
 
 ## Processors
 

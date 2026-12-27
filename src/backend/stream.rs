@@ -177,7 +177,12 @@ impl Backend for StreamBackend {
             let mut module = null_mut();
             // SAFETY: the code is complete and, if it is text, ends with a zero. The program
             // keeps it until the module is unloaded.
-            unsafe { self.device.driver.load_module(&mut module, &code) }.map(|()| (module, code))
+            let loaded = unsafe { self.device.driver.load_module(&mut module, &code) };
+            match loaded {
+                Ok(()) => Ok((module, code)),
+                Err(error @ Error::DeviceLost { .. }) => Err(self.device.lose(error)),
+                Err(error) => Err(error),
+            }
         };
         let code = self.compiler.compile(kernel, false)?;
         let (module, code) = match load(code.bytes) {

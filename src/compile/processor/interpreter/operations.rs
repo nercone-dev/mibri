@@ -232,7 +232,6 @@ impl Operations {
         match (op, scalar) {
             (BinaryOp::MulHigh, Scalar::I32) => return compute!(i32, Word::mul_high_signed),
             (BinaryOp::MulHigh, _) => return compute!(u32, Word::mul_high_unsigned),
-            (BinaryOp::Pow, _) => return compute!(f32, Word::pow),
             (BinaryOp::Atan2, _) => return compute!(f32, Word::atan2),
             _ => {}
         }
@@ -251,7 +250,7 @@ impl Operations {
                     BinaryOp::Xor => compute!($type, Integer::xor),
                     BinaryOp::Shl => compute!($type, Integer::shl),
                     BinaryOp::Shr => compute!($type, Integer::shr),
-                    BinaryOp::MulHigh | BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("handled above"),
+                    BinaryOp::MulHigh | BinaryOp::Atan2 => unreachable!("handled above"),
                 }
             };
         }

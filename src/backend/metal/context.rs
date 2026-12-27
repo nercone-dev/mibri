@@ -10,20 +10,18 @@ use crate::error::{Error, Result};
 use crate::ir::Kernel;
 use crate::render::PipelineState;
 use dispatch2::DispatchData;
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use std::any::Any;
-use std::mem::ManuallyDrop;
-use std::ops::Deref;
 use std::sync::OnceLock;
 
 pub(super) enum MetalProgram {
-    Compute(Pooled<Object<dyn MTLComputePipelineState>>),
+    Compute(Object<dyn MTLComputePipelineState>),
     Render {
-        pipeline: Pooled<Object<dyn MTLRenderPipelineState>>,
-        depth: Pooled<Object<dyn MTLDepthStencilState>>,
+        pipeline: Object<dyn MTLRenderPipelineState>,
+        depth: Object<dyn MTLDepthStencilState>,
         state: PipelineState,
     },
 }
@@ -48,35 +46,9 @@ pub(super) struct Tools {
     pub(super) copy_bytes: Object<dyn MTLComputePipelineState>,
 }
 
-/// An object that is dropped with a pool of its own. Some of Metal's leave others to the
-/// pool of the thread when they go, and a thread of the program may have none: these would
-/// stay, and with them the device, until the thread ends.
-pub(super) struct Pooled<T>(ManuallyDrop<T>);
-
-impl<T> Pooled<T> {
-    pub(super) fn new(object: T) -> Self {
-        Self(ManuallyDrop::new(object))
-    }
-}
-
-impl<T> Deref for Pooled<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T> Drop for Pooled<T> {
-    fn drop(&mut self) {
-        // SAFETY: nobody uses it after this.
-        autoreleasepool(|_| unsafe { ManuallyDrop::drop(&mut self.0) });
-    }
-}
-
 /// What the parts of the backend share.
 pub(super) struct Context {
-    pub(super) device: Pooled<Object<dyn MTLDevice>>,
+    pub(super) device: Object<dyn MTLDevice>,
     pub(super) textures: Table,
     pub(super) samplers: Table,
     pub(super) tools: OnceLock<Tools>,

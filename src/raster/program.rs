@@ -152,8 +152,23 @@ impl Program {
         describe();
         Builder::with(|b| {
             let block = b.close();
+            let interface = std::mem::take(b.interface());
+            if !block.iter().any(|s| s.contains(&|s| matches!(s, Statement::Return))) {
+                return (block, interface);
+            }
+            // A shader that is left early gives zeros, and not what the one before it did.
             let block = b.contain_exits(block);
-            (block, std::mem::take(b.interface()))
+            b.open();
+            // (Those of a fragment shader are what it gets.)
+            let varyings = interface.varyings.iter().filter(|_| interface.position.is_some()).map(|(id, _)| *id);
+            let colors = interface.colors.iter().flatten().copied();
+            for id in interface.position.into_iter().flatten().chain(varyings).chain(colors) {
+                let scalar = b.kernel().locals[id.0 as usize].scalar;
+                let value = b.constant(crate::ir::Constant { scalar, bits: 0 });
+                b.push(Statement::StoreLocal { id, index: None, value });
+            }
+            block.into_iter().for_each(|statement| b.push(statement));
+            (b.close(), interface)
         })
     }
 

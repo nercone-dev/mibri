@@ -52,7 +52,7 @@ pub use ir::Access;
 pub use memory::MemoryStatus;
 pub use mibri_macros::{KernelType, fragment, function, kernel, vertex};
 pub use precompile::{Precompiled, Precompiler, Profile};
-pub use program::{Invocation, ProgramKey, WorkgroupSize};
+pub use program::{Invocation, WorkgroupSize};
 #[cfg(feature = "surface")]
 pub use surface::{Frame, Surface};
 pub use texture::{
@@ -245,6 +245,65 @@ mod documentation {
     ///     let last = host!(out.at(out.len() - 1));
     ///     host!(PairPlace { a: last, b: last, __base: last.base() }.set(PairValue { a: last.get(), b: last.get() }));
     /// }
+    /// ```
+    ///
+    /// A function with a result gives one wherever it is left.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[function]
+    /// fn wrong(c: bool) -> u32 {
+    ///     if c { return; }
+    ///     5
+    /// }
+    /// ```
+    ///
+    /// Literals that are too large for their type are not cut.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     out[4_294_967_296] = 9;
+    /// }
+    /// ```
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     out[0] = 5_000_000_000 as u32;
+    /// }
+    /// ```
+    ///
+    /// What is taken to be read is not written.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(values: &[u32]) {
+    ///     values[0] = 1;
+    /// }
+    /// ```
+    ///
+    /// Floats have few atomic operations.
+    /// ```compile_fail,E0277
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(values: &mut [f32]) {
+    ///     values[0].atomic_min(1.0);
+    /// }
+    /// ```
+    ///
+    /// Loops are unrolled as a whole, and a kernel has one size of workgroups.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     #[unroll(4)]
+    ///     for i in 0..8u32 { out[i] = i; }
+    /// }
+    /// ```
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel(workgroup = 64, workgroup = 8)]
+    /// fn wrong(out: &mut [u32]) {}
     /// ```
     ///
     /// Nothing gets to a second arm for everything.

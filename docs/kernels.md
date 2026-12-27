@@ -116,7 +116,8 @@ Arithmetic means the same everywhere, and nothing is undefined:
 - `as` converts as Rust does: floats to integers saturate, and NaN becomes zero.
 - `min` and `max` of a NaN and a number give the number, and `clamp` of a NaN the lower limit.
 - A product and a sum may be computed with one rounding (fused). Where all devices
-  must agree to the last bit, put the computation into `Language::precise(|| ...)`.
+  must agree to the last bit, put the computation into `Language::precise(|| ...)`. That holds for sums,
+  differences and products. Quotients, roots and functions such as `sin` may still differ.
 
 Arithmetic on constants happens in Rust while the kernel is recorded, by Rust's rules: with
 `#[constant] n: u32`, `n - 1` panics for zero in a debug build.
@@ -161,12 +162,26 @@ assert_eq!(numbers.read()?, [0, 8, 111]);
 
 Not available, and refused by the compiler with a message: labels on loops,
 `let ... else`, `if let` on values of the kernel, `move` closures, copies of whole arrays, and a
-`match` that does not end with a `_` arm or tests more than literals. Kernels cannot allocate,
+`match` that does not end with a `_` arm or tests more than literals (ranges and names cannot be tested). Kernels cannot allocate,
 and cannot index a `Vec` or an array of the host: pass a buffer. Two more things differ from Rust: a
 variable that a function takes as `x: &mut T` is passed on as `&mut *x`, and the field of a structure of the
-host that has the name of a component (`x`, `r`, `xy`) is read with `host!(value.x)`, as is anything else of the
+host that has the name of a component (`x`, `r`, `xy`) is read with `host!(value.x)` (not in the condition of an `if let`, which is
+all of the host), as is anything else of the
 host that the macros take for a value of the kernel. A variable that is declared without a value
 (`let x: f32;`) is zero until one is assigned.
+
+What else has to be written in another way than in Rust:
+
+| Instead of | Write |
+|---|---|
+| `x << n` where `x: u64` and `n: u32` | `x << n as u64`: both sides have one type |
+| `x * 0.5` where `x: T` | `x * T::from_f64(0.5)` |
+| `let (a, b): (f32, f32) = f(x);` | `let (a, b) = f(x);` |
+| `let mut t = (1u32, 2u32);`, `(a, b) = (b, a);` | A variable for each |
+| `for i in 0..=n` | `for i in 0..n + 1` |
+| `values[i as usize]` | `values[i]`: an index is a `u32` |
+| `\|a: f32\| a * 2.0` | `\|a\| a * 2.0`: closures have parameters without types |
+| `return (a, b);` | Tuples as the last expression only |
 
 Kernels call functions marked `#[function]`, which are written like kernels and can
 take and give values:
@@ -190,7 +205,8 @@ fn lengths(vectors: &[Float2], out: &mut [f32]) {
 Such a function can call itself only as far as `#[constant]` parameters decide when to stop.
 A recursion that the device would have to end panics while the kernel is recorded, as does
 one of more than 256 levels. Branches and loops can lie some 200 deep in each other, and 70 with software drivers of
-Vulkan.
+Vulkan. A thread that builds a kernel that deep needs 2 MiB of stack in a program without optimization, which is what Rust gives
+to threads that it starts. The arms of a `match` count, too: each lies inside of the one before.
 
 ## Indices
 
@@ -273,7 +289,7 @@ Elements of buffers and shared memory have `atomic_add`, `atomic_max`,
 `atomic_compare_exchange` and so on, for 32-bit integers everywhere and for 64-bit
 ones where `DeviceInfo::atomic64` is true. `f32` has `atomic_add`, `atomic_exchange`,
 `atomic_load` and `atomic_store`. They are relaxed: they order nothing but the
-element itself.
+element itself. The buffer has to be a `&mut [T]`, also to load from it.
 
 ```rust
 use mibri::prelude::*;

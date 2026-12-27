@@ -29,7 +29,7 @@ unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    /// How long a driver may fail to answer before that counts as the end.
+    /// How long a driver may fail to answer before the device counts as lost.
     const PATIENCE: Duration = Duration::from_secs(10);
 
     fn new(device: StreamDevice) -> Result<Self> {
@@ -46,18 +46,21 @@ impl Event {
     pub(super) fn is_done(&self) -> Result<bool> {
         // SAFETY: the event was recorded.
         let asked = self.device.functions().map(|functions| unsafe { (functions.query_event)(self.event) });
-        let error = match asked {
+        let asked = match asked {
             Ok(0) => return Ok(true),
             Ok(StreamDriver::NOT_READY) => {
                 Lock::get(&self.silent).take();
                 return Ok(false);
             }
-            Ok(code) => self.device.driver.error(code),
-            Err(error) => error,
+            Ok(code) => self.device.check(code),
+            Err(error) => Err(error),
         };
         let since = *Lock::get(&self.silent).get_or_insert_with(Instant::now);
-        let is_over = matches!(error, Error::DeviceLost { .. }) || since.elapsed() >= Self::PATIENCE;
-        if is_over { Err(error) } else { Ok(false) }
+        match asked {
+            Err(error @ Error::DeviceLost { .. }) => Err(error),
+            Err(error) if since.elapsed() >= Self::PATIENCE => Err(self.device.lose(error)),
+            _ => Ok(false),
+        }
     }
 
     /// Waits until it is done, or gives [`Error::Timeout`] at the deadline.

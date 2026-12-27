@@ -403,11 +403,6 @@ impl Word {
     }
 
     #[inline(always)]
-    pub fn pow(a: f32, b: f32) -> f32 {
-        a.powf(b)
-    }
-
-    #[inline(always)]
     pub fn atan2(a: f32, b: f32) -> f32 {
         a.atan2(b)
     }

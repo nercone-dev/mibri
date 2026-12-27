@@ -225,6 +225,14 @@ What the branches of an `if` give goes to variables that know their type (`Merge
 `Buffer` copies bytes, not elements: a structure with `repr(align)` has the alignment of the host, which its place in
 a buffer need not have.
 
+Traits whose promises `unsafe` code relies on are sealed (`seal` in `kernel/expr.rs`), those of numbers and `Merge` above all. `Merge` was
+open once, and said in the documentation of `load` alone that a value has to be stored before. `Flow::if_else_leaving` relied on
+its `PLAIN`, which was true unless somebody said otherwise: a type that forwarded to a texture kept to every word of the contract
+and crashed. Sealed traits can also get more methods in 1.x.
+
+A parameter `&[T]` is refused as the target of an assignment by the macro already (`Name::ReadOnly`), where the compiler shows the
+place. The validator still looks at every kernel, as parameters go through functions.
+
 The arguments of every invocation are compared with the parameters its body took (kind, size and
 alignment of elements, access), also when the program was compiled before.
 
@@ -272,9 +280,29 @@ piece, as large writes come in pieces. Copies of what is lost are lost, too, bec
 staging are read through copies. What a kernel computes from it is not: scratch memory is used again
 and again, and would pass the loss on for ever.
 
+A dispatch counts as having written all of what it may write (`Writes::Results`), since nobody can know better. Copies of rows are
+the exception: Mibri knows whether they leave gaps (`Writes::CopyWithGaps`). A part of a texture that is copied to a buffer fills that
+without any (`Writes::Copy`). For some time every copy of rows was taken for one with gaps, and data that had arrived
+was reported as lost.
+
 Work is taken into account when somebody notices that it is over, but in the order it was done:
 before anything is submitted, everything that is over is looked at, and before the end of some work
 the work of other queues that it waited for (`Queue::release_until`).
+
+`Fence::wait` notices it, too, and lets go of what the work used, or waits for the thread that does so at this moment
+(`Load::leaving`). It only asked the backend at
+first. A program that waited for its last work and then did nothing kept the memory, though the documentation said
+otherwise, and could not know when memory that it had imported was free. `is_done` and `wait_timeout` still only ask: drivers may take as long
+to free memory as other work runs, and who calls these does not want to wait for that.
+
+### A device is lost once, for everybody
+
+With CUDA and HIP every `Event` asks the driver by itself whether it is over. If the driver answers with an error, that need not
+mean the end, so an event has patience for ten seconds. But then the others have to hear of it: `StreamDevice::lose` notes the
+end for the device, and every function looks there first. Before, each event had its own ten seconds. A reader waited for the last
+one, went on, asked the event of the work that should have written its data for the first time, heard "not yet", and got
+the old contents without an error. HIP made this likely: after a fault it answers everything with the same error, which can be 999
+("unknown"), 1 or 218 and not only those that CUDA documents. So with HIP it counts as the end if `hipSetDevice` fails.
 
 ### Drivers are loaded at run time
 
@@ -357,6 +385,17 @@ every one. What the standard library may lack is not needed: threads (`Team`, `C
 (`wasm32-unknown-unknown` panics when asked for the time, so only threads ask), atomic operations of 64 bits
 (`atomic.rs`), files and the environment. `cfg_select!` keeps choices in one place where there are more than
 two; a condition that appears in both `Cargo.toml` and the source has a comment that says so.
+
+### One table for pairs of shaders
+
+`Device::pair` builds and checks two shaders, compiles them where the hardware draws, and notes how many numbers go from one to
+the other. There were two tables for this, one for each kind of device, of which every device used one.
+
+### What differs between targets is in `Target`
+
+The kernel language, the builder and `Device` ask `Target` for abilities (`shared_float_atomics`, `halves`, `shared_words`), not for the name of the
+backend. A backend from outside can say what it can do then. A few places still ask for `BackendKind::CPU`, to choose
+an algorithm that is written for processors.
 
 ## Conventions
 

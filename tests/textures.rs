@@ -707,3 +707,31 @@ fn depths_lie_between_their_limits() {
         assert_eq!(depth.read(0).unwrap(), mibri::bytemuck::cast_slice::<f32, u8>(&[0.0, 1.0]));
     });
 }
+
+#[kernel]
+fn nearest_levels(texture: Texture2D, sampler: Sampler, levels: &[f32], out: &mut [f32]) {
+    let i = Global::id().x;
+    out[i] = texture.sample_level(sampler, float2(0.5, 0.5), levels[i]).x;
+}
+
+/// Between two levels the nearer one counts, and in the middle that with the lower number, which
+/// Vulkan recommends. Devices with samplers of their own may take the other there.
+#[test]
+fn the_nearest_level_is_sampled() {
+    Devices::each(|device| {
+        let texture = device.texture(TextureDescriptor::new(TextureFormat::R32Float, 8, 8).levels(4)).unwrap();
+        for level in 0..4 {
+            let texels = vec![level as f32; 64 >> (2 * level)];
+            texture.write(level, mibri::bytemuck::cast_slice(&texels)).unwrap();
+        }
+        let sampler = SamplerDescriptor { mipmap: mibri::Filter::Nearest, ..SamplerDescriptor::NEAREST };
+        let sampler = device.sampler(sampler).unwrap();
+        let hardware = device.backend().target().textures == mibri::ir::TextureModel::Hardware;
+        let levels = [0.0f32, 0.25, 0.75, 1.0, 1.25, 1.75, 2.75, 3.0, 9.0, 0.5, 1.5, 2.5];
+        let expected = [0.0f32, 0.0, 1.0, 1.0, 1.0, 2.0, 3.0, 3.0, 3.0, 0.0, 1.0, 2.0];
+        let (at, out) = (device.buffer_from(&levels).unwrap(), device.buffer::<f32>(levels.len()).unwrap());
+        device.run(nearest_levels(&texture, &sampler, &at, &out), levels.len() as u32).unwrap();
+        let clear = if hardware { 9 } else { levels.len() };
+        assert_eq!(out.read().unwrap()[..clear], expected[..clear]);
+    });
+}

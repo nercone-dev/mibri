@@ -199,8 +199,8 @@ impl<'a> SPIRVWriter<'a> {
         }
     }
 
-    /// Writes the outputs of a shader and ends the invocation.
-    pub(super) fn leave(&mut self) {
+    /// Writes what a shader gives, at its end.
+    pub(super) fn give_outputs(&mut self) {
         let float = self.scalar_type(Scalar::F32);
         for (local, scalar, id) in self.outputs.clone() {
             let ty = self.scalar_type(scalar);
@@ -213,31 +213,19 @@ impl<'a> SPIRVWriter<'a> {
             };
             self.act(Code::Store, &[id, value]);
         }
-        let mut vectors: Vec<(u32, [LocalID; 4], Option<u32>)> = Vec::new();
         if let Some(position) = self.kernel.interface.position {
-            vectors.push((u32::MAX, position, None));
+            let id = self.give_vector(position);
+            self.decorate(id, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
+            // Equal positions of two pipelines give equal depths.
+            self.decorate(id, Decoration::Invariant, &[]);
         }
         for (location, color) in (0..).zip(&self.kernel.interface.colors) {
-            vectors.push((location, *color, Some(location)));
-        }
-        for (key, locals, location) in vectors {
-            let ty = self.vector_type(Scalar::F32, 4);
-            let id = self.output(key, ty, |this, id| match location {
-                Some(location) => this.decorate(id, Decoration::Location, &[location]),
-                None => {
-                    this.decorate(id, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
-                    // Equal positions of two pipelines give equal depths.
-                    this.decorate(id, Decoration::Invariant, &[]);
-                }
-            });
-            let parts = locals.map(|local| self.result(Code::Load, float, &[self.locals[local.0 as usize]]));
-            let value = self.result(Code::CompositeConstruct, ty, &parts);
-            self.act(Code::Store, &[id, value]);
+            let id = self.give_vector(*color);
+            self.decorate(id, Decoration::Location, &[location]);
         }
         if let Some(local) = self.kernel.interface.depth {
-            let id = self.output(u32::MAX - 1, float, |this, id| {
-                this.decorate(id, Decoration::BuiltIn, &[BuiltIn::FragDepth as u32]);
-            });
+            let id = self.interface_variable(StorageClass::Output, float);
+            self.decorate(id, Decoration::BuiltIn, &[BuiltIn::FragDepth as u32]);
             let value = self.result(Code::Load, float, &[self.locals[local.0 as usize]]);
             // What is no number is no depth: the pixel is left out, as elsewhere.
             let bool = self.scalar_type(Scalar::Bool);
@@ -256,19 +244,15 @@ impl<'a> SPIRVWriter<'a> {
             let value = self.library_call(GLOp::NMin, float, &[value, most]);
             self.act(Code::Store, &[id, value]);
         }
-        self.act(Code::Return, &[]);
     }
 
-    /// The output variable with a number, which is made at its first use.
-    fn output(&mut self, key: u32, ty: ID, decorate: impl FnOnce(&mut Self, ID)) -> ID {
-        // Outputs share the map with inputs, whose numbers are smaller.
-        let key = key.wrapping_add(1 << 31);
-        if let Some(id) = self.builtins.get(&key) {
-            return *id;
-        }
+    /// An output of four floats that holds what these variables do.
+    fn give_vector(&mut self, locals: [LocalID; 4]) -> ID {
+        let (float, ty) = (self.scalar_type(Scalar::F32), self.vector_type(Scalar::F32, 4));
         let id = self.interface_variable(StorageClass::Output, ty);
-        decorate(self, id);
-        self.builtins.insert(key, id);
+        let parts = locals.map(|local| self.result(Code::Load, float, &[self.locals[local.0 as usize]]));
+        let value = self.result(Code::CompositeConstruct, ty, &parts);
+        self.act(Code::Store, &[id, value]);
         id
     }
 }

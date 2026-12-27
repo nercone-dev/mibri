@@ -205,7 +205,9 @@ impl Flow {
                 let trip = b.binary(BinaryOp::Sub, last, trip);
                 b.bitcast(trip, T::SCALAR)
             });
-            body(start + Expr::<T>::new(trip) * step);
+            let number = start + Expr::<T>::new(trip) * step;
+            Self::limit(number.id(), end.id());
+            body(number);
         });
     }
 
@@ -216,17 +218,24 @@ impl Flow {
     fn repeat(scalar: Scalar, start: ValueID, end: ValueID, body: impl FnOnce(ValueID)) {
         let index = Builder::with(|b| {
             let index = b.new_value(scalar);
-            let last = b.maximum(end);
-            if scalar == Scalar::U32 && last < u32::MAX {
-                b.limit(index, last.saturating_sub(1));
-            }
             b.open();
             index
         });
+        Self::limit(index, end);
         body(index);
         Builder::with(|b| {
             let body = b.close();
             b.push(Statement::For { index, start, end, body });
+        });
+    }
+
+    /// Notes that a number of a loop is less than the end of its range.
+    fn limit(number: ValueID, end: ValueID) {
+        Builder::with(|b| {
+            let end = b.maximum(end);
+            if b.scalar(number) == Scalar::U32 && end < u32::MAX {
+                b.limit(number, end.saturating_sub(1));
+            }
         });
     }
 

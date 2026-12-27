@@ -21,10 +21,6 @@ impl Host {
         a.mul_add(b, c)
     }
 
-    pub(super) extern "C" fn pow(a: f32, b: f32) -> f32 {
-        a.powf(b)
-    }
-
     pub(super) extern "C" fn atan2(a: f32, b: f32) -> f32 {
         a.atan2(b)
     }

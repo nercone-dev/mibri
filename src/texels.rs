@@ -402,18 +402,7 @@ impl Texels {
 
     /// Writes one texel of a format known while the kernel is built.
     pub fn encode(format: TextureFormat, address: Expr<u64>, color: Value<Float4>) {
-        let words = Self::pack(format, color);
-        // SAFETY: the caller gives the address of a texel.
-        unsafe {
-            match format.size() {
-                1 => PointerValue::<u8>::from_address(address).view(1).at(0).set(words[0].cast::<u8>()),
-                2 => PointerValue::<u16>::from_address(address).view(1).at(0).set(words[0].cast::<u16>()),
-                size => {
-                    let texel = PointerValue::<u32>::from_address(address).view(size / 4);
-                    (0u32..).zip(words).for_each(|(i, word)| texel.at(i).set(word));
-                }
-            }
-        }
+        Self::encode_at(format, address, 0u32.constant(), color);
     }
 
     /// A colour with the precision it has after it was written, without the way
@@ -626,7 +615,8 @@ impl Texels {
         let linear = (level <= 0.0).select::<u32>(sampler[1], sampler[0]) == 1;
         let between = sampler[2] == 1;
         let level = level.clamp(0.0, last);
-        let first = between.select::<f32>(level.floor(), (level + 0.5).floor()).min(last);
+        // (In the middle of two levels it is the one with the lower number, as Vulkan recommends.)
+        let first = between.select::<f32>(level.floor(), (level - 0.5).ceil().max(0.0)).min(last);
         let part = level - first;
         let mut color = Texels::filter(descriptor, sampler, volume, cube, at, layer, first as u32, linear);
         if between && part > 0.0 {

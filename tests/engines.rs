@@ -221,3 +221,21 @@ fn kernels_that_processors_cannot_run_are_errors() {
         assert!(RustWriter::write(&kernel, 8, "kernel", "").is_err());
     }
 }
+
+/// The best device is one that can run something.
+#[test]
+fn engines_choose_the_device() {
+    let asked = std::env::var("MIBRI_BACKEND").ok().filter(|name| !name.is_empty());
+    let asked = asked.and_then(|name| BackendKind::from_name(&name));
+    let engines = Engines::only(Engine::Interpreter);
+    match Device::with_options(DeviceOptions { engines, ..DeviceOptions::default() }) {
+        Ok(device) => {
+            assert_eq!(device.info().backend, BackendKind::CPU);
+            assert_eq!(Processors::run(&device).unwrap(), Processor::interpreted_lanes());
+        }
+        Err(error) => {
+            assert!(asked.is_some_and(|backend| backend != BackendKind::CPU), "{error}");
+            assert!(matches!(error, Error::Unavailable(_)), "{error}");
+        }
+    }
+}

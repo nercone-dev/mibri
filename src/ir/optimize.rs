@@ -167,7 +167,7 @@ impl Optimizer {
         let mut lowest = 0;
         op.operands(&mut |v| lowest = lowest.max(self.levels[v.0 as usize]));
         let current = self.scopes.len() - 1;
-        let free = matches!(op, Op::Constant(_) | Op::Builtin(_) | Op::Argument(_) | Op::AddressOf(_));
+        let free = matches!(op, Op::Constant(_) | Op::Builtin(_) | Op::Argument(_));
         // The outermost block whose inner neighbour is a loop. Leaving only an
         // `if` gains nothing and would compute what may not be needed; if there
         // is a loop around it, too, once is better than in many rounds.
@@ -182,10 +182,14 @@ impl Optimizer {
     /// them.
     fn remove_overwritten(block: &mut Block) {
         let mut unread: HashMap<LocalID, usize> = HashMap::new();
-        let mut removed = Vec::new();
+        let mut kept = vec![true; block.len()];
         for (index, statement) in block.iter_mut().enumerate() {
             match statement {
-                Statement::StoreLocal { id, index: None, .. } => removed.extend(unread.insert(*id, index)),
+                Statement::StoreLocal { id, index: None, .. } => {
+                    if let Some(before) = unread.insert(*id, index) {
+                        kept[before] = false;
+                    }
+                }
                 Statement::Let(_, Op::LoadLocal { id, .. }) => {
                     unread.remove(id);
                 }
@@ -202,19 +206,16 @@ impl Optimizer {
                 Statement::Break | Statement::Continue | Statement::Return => unread.clear(),
                 _ => {}
             }
-            if statement.blocks().into_iter().flatten().next().is_some() {
-                for block in statement.blocks().into_iter().flatten() {
-                    Self::forget_read(block, &mut unread);
-                }
-            }
+            statement.blocks().into_iter().flatten().for_each(|b| Self::forget_read(b, &mut unread));
         }
-        removed.sort_unstable();
-        let mut removed = removed.into_iter().peekable();
-        let mut index = 0;
-        block.retain(|_| {
-            index += 1;
-            removed.next_if_eq(&(index - 1)).is_none()
-        });
+        Self::keep(block, kept);
+    }
+
+    /// Leaves the statements in the block that are marked, all at once: taking the others out
+    /// one by one would move the rest each time.
+    fn keep(block: &mut Block, kept: Vec<bool>) {
+        let mut kept = kept.into_iter();
+        block.retain(|_| kept.next().unwrap_or(true));
     }
 
     /// Takes out the variables that a block, or one inside of it, may read. If
@@ -269,9 +270,7 @@ impl Optimizer {
             }
             *kept = keep;
         }
-        // All at once: taking them out one by one would move the rest each time.
-        let mut kept = kept.into_iter();
-        block.retain(|_| kept.next().unwrap_or(true));
+        Self::keep(block, kept);
     }
 
     /// Gives the values and variables that are left the lowest numbers: tables of what comes

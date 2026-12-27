@@ -53,8 +53,6 @@ pub(super) struct VulkanSurface {
     /// Whether others would suit the window better. They are made when the
     /// program asks for any, not by themselves: some systems always say so.
     stale: bool,
-    /// Whether the window has another size than was asked for.
-    misfits: bool,
 }
 
 impl VulkanSurface {
@@ -135,9 +133,8 @@ impl VulkanSurface {
             current: None,
             made: None,
             stale: false,
-            misfits: false,
         };
-        let (_, family) = context.queue(QueueKind::General);
+        let family = context.family_index(QueueKind::General);
         // SAFETY: surface and device are valid.
         unsafe {
             let shows = this.functions.get_physical_device_surface_support(context.physical, family, surface);
@@ -288,8 +285,11 @@ impl SurfaceObject for VulkanSurface {
             width: width.clamp(least.width, most.width.max(least.width)),
             height: height.clamp(least.height, most.height.max(least.height)),
         };
-        self.misfits = extent != (vk::Extent2D { width, height });
-        if self.misfits || (self.made == Some((width, height, vsync)) && !self.stale) {
+        if extent != (vk::Extent2D { width, height }) {
+            self.made = None;
+            return Ok(());
+        }
+        if self.made == Some((width, height, vsync)) && !self.stale {
             return Ok(());
         }
         let old = self.retire();
@@ -359,7 +359,7 @@ impl SurfaceObject for VulkanSurface {
     }
 
     fn acquire(&mut self) -> Result<Option<Arc<dyn TextureObject>>> {
-        if self.misfits || self.made.is_none() {
+        if self.made.is_none() {
             return Ok(None);
         }
         if let Some((_, texture)) = &self.current {
@@ -417,14 +417,15 @@ impl SurfaceObject for VulkanSurface {
             self.settle(index as usize);
         }
         // Other queues may still draw to the image or read it, whose layout changes now.
-        let used = std::mem::take(&mut *Lock::get(&texture.uses));
+        // (`release` moved here what the texture knew of them.)
+        let used = std::mem::take(&mut self.images[index as usize].uses);
         let handed = queue.run(&[], &used, texture.begun(), &drawn, &[&texture], |encoder| {
             encoder.hand_over(&texture);
             Ok(())
         });
         // (If that failed, the image is given up, which waits for all of them.)
-        Lock::get(&texture.uses).extend(used);
         let image = &mut self.images[index as usize];
+        image.uses = used;
         image.note(&texture);
         if let Err(error) = handed {
             self.give_up();

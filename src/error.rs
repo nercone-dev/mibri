@@ -30,6 +30,8 @@ pub enum Error {
     },
     /// A function was used in a way it does not support.
     Invalid(String),
+    /// A file or directory that the program named could not be read or written.
+    File(String),
     /// The driver reported a failure.
     Driver {
         /// The backend.
@@ -39,7 +41,8 @@ pub enum Error {
     },
     /// The device stopped working, for example because a kernel took too long
     /// or it was removed. Nothing works with this [`Device`] any more; what is
-    /// needed has to be made anew with another one.
+    /// needed has to be made anew with another one. With CUDA, HIP and Metal that takes
+    /// another process: they refuse everything in this one.
     ///
     /// [`Device`]: crate::Device
     DeviceLost {
@@ -63,6 +66,7 @@ impl fmt::Display for Error {
             }
             Self::OutOfMemory { bytes } => write!(f, "out of device memory while allocating {bytes} bytes"),
             Self::Invalid(message) => write!(f, "invalid use: {message}"),
+            Self::File(message) => f.write_str(message),
             Self::Driver { backend, message } => write!(f, "{backend} failed: {message}"),
             Self::DeviceLost { backend, message } => write!(f, "the {backend} device was lost: {message}"),
             Self::Timeout => f.write_str("timed out"),

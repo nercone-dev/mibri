@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// What makes two kernels the same program: their body, where they are written
 /// and the constants they were built with.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ProgramKey {
+pub(crate) struct ProgramKey {
     pub(crate) body: TypeId,
     pub(crate) location: &'static str,
     pub(crate) constants: String,
@@ -311,6 +311,8 @@ impl Invocation {
                 if self.stage == Stage::Compute {
                     Self::guard(b, body);
                 } else {
+                    // What a shader gives is read at its end.
+                    let body = b.contain_exits(body);
                     body.into_iter().for_each(|s| b.push(s));
                 }
             });

@@ -24,7 +24,7 @@ pub use operation::{
 pub use scalar::{Constant, Scalar};
 pub use statement::{Statement, TileUse};
 
-pub use builder::{Builder, Target, TextureModel, TileShape};
+pub use builder::{Builder, HalfCast, Target, TextureModel, TileShape};
 pub use optimize::Optimizer;
 use std::hash::Hash;
 pub use validate::Validator;

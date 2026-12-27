@@ -3,7 +3,7 @@ use crate::compile::processor::{Processor, ProcessorProgram};
 use crate::compile::ptx::PTXWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind};
 use crate::error::{Error, Result};
-use crate::ir::{Scalar, Target, TextureModel, TileShape};
+use crate::ir::{HalfCast, Scalar, Target, TextureModel, TileShape};
 
 /// Everything about a device that decides what kernels become on it.
 ///
@@ -84,6 +84,9 @@ impl Profile {
             exact_fma: true,
             reductions: Target::UP_TO_WORDS,
             float_atomics: true,
+            shared_float_atomics: false,
+            shared_words: &[],
+            halves: HalfCast::Stepwise,
             long_loops: false,
             tiles: Self::metal_tiles(matrix_units),
             tile_alignment: 1,
@@ -143,6 +146,9 @@ impl Profile {
             exact_fma: true,
             reductions: &[],
             float_atomics: true,
+            shared_float_atomics: true,
+            shared_words: &[],
+            halves: HalfCast::Stepwise,
             long_loops: false,
             tiles: PTXWriter::tiles(architecture),
             // Neighbours are read a word at a time.
@@ -185,6 +191,9 @@ impl Profile {
             exact_fma: true,
             reductions: &[],
             float_atomics: true,
+            shared_float_atomics: true,
+            shared_words: &[],
+            halves: HalfCast::Direct,
             long_loops: false,
             tiles,
             tile_alignment: 1,

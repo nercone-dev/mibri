@@ -1,5 +1,5 @@
 use crate::backend::SurfaceObject;
-use crate::device::{BackendKind, Device, DeviceKind, DeviceOptions};
+use crate::device::{BackendKind, Device, DeviceInfo, DeviceOptions};
 use crate::error::{Error, Result};
 use crate::ir::TextureModel;
 use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureMemory, TextureStorage};
@@ -50,13 +50,13 @@ impl Surface {
         let gone = |_| Error::Invalid("the window has no handle now".to_owned());
         let display_handle = window.display_handle().map_err(gone)?.as_raw();
         let window_handle = window.window_handle().map_err(gone)?.as_raw();
-        let presenter = if device.backend().target().textures == TextureModel::Hardware {
-            device.clone()
-        } else {
-            Self::presenter()?
-        };
         // SAFETY: the window is kept until after the surface is dropped.
-        let object = unsafe { presenter.backend().surface(display_handle, window_handle) }?;
+        let connect = |presenter: &Device| unsafe { presenter.backend().surface(display_handle, window_handle) };
+        let (presenter, object) = if device.backend().target().textures == TextureModel::Hardware {
+            (device.clone(), connect(device)?)
+        } else {
+            Self::presenter(connect)?
+        };
         let mut surface = Self {
             object,
             presenter,
@@ -71,11 +71,21 @@ impl Surface {
         Ok(surface)
     }
 
-    fn presenter() -> Result<Device> {
-        let can_present = |b: BackendKind| matches!(b, BackendKind::Metal | BackendKind::Vulkan);
-        let info = Device::list().into_iter().find(|i| can_present(i.backend) && i.kind != DeviceKind::CPU);
-        let info = info.ok_or_else(|| Error::Unavailable("no device can draw to windows".to_owned()))?;
-        Device::open(&info, DeviceOptions::default())
+    /// The best device that can be connected to the window. (Not every GPU of a machine
+    /// can.)
+    fn presenter(
+        connect: impl Fn(&Device) -> Result<Box<dyn SurfaceObject>>,
+    ) -> Result<(Device, Box<dyn SurfaceObject>)> {
+        let mut refused = None;
+        let can_present = |info: &DeviceInfo| matches!(info.backend, BackendKind::Metal | BackendKind::Vulkan);
+        for info in Device::list().iter().filter(|info| can_present(info)) {
+            let device = Device::open(info, DeviceOptions::default());
+            match device.and_then(|device| connect(&device).map(|object| (device, object))) {
+                Ok(connected) => return Ok(connected),
+                Err(error) => _ = refused.get_or_insert(error),
+            }
+        }
+        Err(refused.unwrap_or_else(|| Error::Unavailable("no device can draw to windows".to_owned())))
     }
 
     /// The format of the frames, which pipelines are made for by themselves.
@@ -148,9 +158,10 @@ impl Surface {
     /// Shows a frame after everything submitted to the device's own queue. Only
     /// the last frame since the last [`resize`](Self::resize) can be shown.
     pub fn present(&mut self, frame: Frame) -> Result<()> {
-        if !self.current.take().is_some_and(|current| current.is(&frame.shown.memory)) {
+        if !self.current.as_ref().is_some_and(|current| current.is(&frame.shown.memory)) {
             return Err(Error::Invalid("the frame is not the last one the surface gave".to_owned()));
         }
+        self.current = None;
         if !self.presenter.is(&self.device) {
             let texels = frame.texture.read(0)?;
             frame.shown.write(0, &texels)?;

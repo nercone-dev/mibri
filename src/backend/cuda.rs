@@ -3,15 +3,14 @@
 use super::Backend;
 use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
 use crate::compile::ptx::PTXWriter;
-use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock};
+use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
 use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
 use crate::precompile::{Format, Profile};
-use std::collections::HashMap;
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 struct CUDACompiler {
     supply: Supply,
@@ -109,14 +108,9 @@ impl CUDABackend {
         (0..driver.device_count()).filter_map(|index| Self::describe(driver, index).ok()).collect()
     }
 
-    /// The context of a device, which is kept for the whole process.
+    /// The primary context of a device. The driver has one for the process and gives the same
+    /// each time. It is never released, so it stays until the process ends.
     fn context(driver: &StreamDriver, index: usize) -> Result<*mut c_void> {
-        static CONTEXTS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-        let mut contexts = Lock::get(&CONTEXTS);
-        let contexts = contexts.get_or_insert_default();
-        if let Some(context) = contexts.get(&index) {
-            return Ok(*context as *mut c_void);
-        }
         let (mut context, device) = (null_mut(), driver.device(index)?);
         // SAFETY: the declaration follows `cuda.h`, and one pointer is written.
         unsafe {
@@ -124,7 +118,6 @@ impl CUDABackend {
                 driver.library.get(c"cuDevicePrimaryCtxRetain").map_err(Error::Unavailable)?;
             driver.check(function(&mut context, device))?;
         }
-        contexts.insert(index, context as usize);
         Ok(context)
     }
 

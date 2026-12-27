@@ -44,13 +44,14 @@ cfg_select! {
 pub mod precompiled;
 pub mod scalar;
 mod tile;
+mod uses;
 
 pub use precompiled::ProcessorCode;
 
 use crate::device::BackendKind;
 use crate::engine::Engine;
 use crate::error::{Error, Result};
-use crate::ir::{Block, Kernel, Statement, Target, TextureModel};
+use crate::ir::{Block, HalfCast, Kernel, Statement, Target, TextureModel};
 use interpreter::Interpreter;
 use jit::JITCode;
 use tile::ProcessorTile;
@@ -172,6 +173,9 @@ impl Processor {
             exact_fma: self.fma,
             reductions: Target::WORDS,
             float_atomics: false,
+            shared_float_atomics: true,
+            shared_words: &[],
+            halves: HalfCast::Stepwise,
             long_loops: true,
             // (Compiled kernels are as fast as tiles without wide vectors.)
             tiles: if self.tiles { ProcessorTile::shapes(self.apple) } else { Vec::new() },
@@ -268,25 +272,29 @@ impl ProcessorProgram {
             return Err("textures are memory for processors, and shaders are parts of kernels".to_owned());
         }
         // Offsets have 32 bits, and memory that is given for one of these has to be there.
-        // (An element takes eight bytes at most.)
+        // (An element takes eight bytes at most, and the interpreter has the most lanes for
+        // every size of subgroups.)
         let elements = kernel.locals.iter().filter_map(|local| local.length);
-        let private = elements.fold(0u64, |sum, length| sum.saturating_add(length as u64 * 8 * lanes as u64));
+        let row = 8 * Self::LANES[Self::LANES.len() - 1] as u64;
+        let private = elements.fold(0u64, |sum, length| sum.saturating_add(length as u64 * row));
         if private.max(kernel.shared_size()) > 1 << 30 {
             return Err("its arrays need more than 1 GiB".to_owned());
         }
         Ok(())
     }
 
-    /// Bytes of stack that a kernel may take that was compiled with the program, but
-    /// without optimization: then each value has a place, and so has each that lies between
-    /// the functions which it is made of. That was some 400 bytes with eight lanes.
-    fn stack_of(kernel: &Kernel, lanes: u32) -> usize {
-        const COPIES: usize = 16;
+    /// Bytes of stack that a kernel may take that was compiled with the program. Without
+    /// optimization each value has a place, and so has each that lies between
+    /// the functions which it is made of. That was some 400 bytes with eight lanes for
+    /// arithmetic, and 1600 for reading memory at another place in each lane. With it, values
+    /// are there that find no register.
+    fn stack_of(kernel: &Kernel, lanes: u32, is_optimized: bool) -> usize {
+        let copies = if is_optimized { 4 } else { 64 };
         fn count(block: &Block) -> usize {
             let of = |s: &Statement| 1 + s.blocks().into_iter().flatten().map(count).sum::<usize>();
             block.iter().map(of).sum()
         }
-        count(&kernel.body) * lanes as usize * 4 * COPIES
+        count(&kernel.body) * lanes as usize * 4 * copies
     }
 
     fn prepared(
@@ -302,7 +310,7 @@ impl ProcessorProgram {
 
     fn new(kernel: &Kernel, lanes: u32, code: Code, context_size: u32) -> Self {
         let stack = match code {
-            Code::Precompiled(_) => Self::stack_of(kernel, lanes),
+            Code::Precompiled(code) => Self::stack_of(kernel, lanes, code.is_optimized()),
             Code::JIT(_) | Code::Interpreted(_) => Self::USUAL_STACK,
         };
         Self {

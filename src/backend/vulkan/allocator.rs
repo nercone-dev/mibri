@@ -278,7 +278,7 @@ impl Allocator {
         let most = if kind.is_mapped() { self.sizes.most_of_host } else { self.sizes.most };
         let is_linear = self.mixes || matches!(resident, Resident::Buffer(_));
         let made = kind.blocks.iter().filter(|block| block.is_linear == is_linear).count();
-        let next = (self.sizes.first << made.min(7)).min(most);
+        let next = (self.sizes.first << made.min(7)).min(most).min(kind.heap_size);
         let properties = kind.properties;
         if is_own || size > next {
             let resident = is_own.then_some(resident);

@@ -445,12 +445,12 @@ fn waiting_has_a_limit() {
     Devices::each(|device| {
         let numbers = device.buffer_from(&[27u32; 64]).unwrap();
         // The first run compiles the kernel.
-        device.run(collatz(&numbers), 64).unwrap().wait_for(Duration::MAX).unwrap();
+        device.run(collatz(&numbers), 64).unwrap().wait_timeout(Duration::MAX).unwrap();
         let in_time = (0..100).any(|round| {
             // (111 steps, and 7 for processors that take long, as emulated ones.)
             numbers.write(&[if round < 50 { 27u32 } else { 3 }; 64]).unwrap();
             let fence = device.run(collatz(&numbers), 64).unwrap();
-            let result = fence.wait_for(Duration::from_micros(900));
+            let result = fence.wait_timeout(Duration::from_micros(900));
             fence.wait().unwrap();
             result.is_ok()
         });
@@ -510,7 +510,7 @@ fn waits_can_be_very_long() {
         for seconds in [3600, 1 << 40, u64::MAX] {
             let mut commands = device.commands();
             commands.fill(&values, 7).unwrap().fill(&values, seconds as u32 | 1).unwrap();
-            commands.submit().unwrap().wait_for(std::time::Duration::from_secs(seconds)).unwrap();
+            commands.submit().unwrap().wait_timeout(std::time::Duration::from_secs(seconds)).unwrap();
         }
     });
 }
@@ -649,5 +649,79 @@ fn copies_begin_and_end_at_any_byte() {
                 );
             }
         }
+    });
+}
+
+#[kernel(workgroup = 8)]
+fn only_constants(out: &mut [u32]) {
+    // SAFETY: the buffer has two elements.
+    unsafe { Language::unchecked(|| out[0] = 7) };
+    Group::barrier();
+}
+
+#[kernel(workgroup = 8)]
+fn unreachable_barrier(out: &mut [u32]) {
+    let i = Global::id().x;
+    out[i] = i + 5;
+    return;
+    #[allow(unreachable_code)]
+    Group::barrier();
+}
+
+/// What is done before a barrier is done, also if nothing of it is needed afterwards.
+#[test]
+fn barriers_need_nothing_to_wait_with() {
+    Devices::each(|device| {
+        let out = device.buffer_from(&[1u32, 2]).unwrap();
+        device.run(only_constants(&out), 8).unwrap();
+        assert_eq!(out.read().unwrap(), [7, 2]);
+        let out = device.buffer::<u32>(8).unwrap();
+        device.run(unreachable_barrier(&out), 8).unwrap();
+        assert_eq!(out.read().unwrap(), [5, 6, 7, 8, 9, 10, 11, 12]);
+    });
+}
+
+/// Values and variables that are computed, changed and read on different sides of barriers, in
+/// loops and around them.
+#[kernel(workgroup = 8)]
+fn across_barriers(out: &mut [u32]) {
+    let shared = Group::shared::<u32>(8);
+    let (i, local) = (Global::id().x, Local::index());
+    let early = i * 3;
+    let dead = i * 100 + 1;
+    let mut sum = dead ^ (i * 100 + 1);
+    let mut late = 0u32;
+    let mut carried = i;
+    for round in 0..3 {
+        let before = i + round;
+        shared[local] = carried;
+        Group::barrier();
+        // `carried` comes from the round before, `before` from this one.
+        sum += shared[(local + 1) % 8] + before;
+        carried += early;
+        Group::barrier();
+        if round == 1 {
+            late = sum;
+        }
+    }
+    Group::barrier();
+    out[i] = sum + late * 1000 + early;
+}
+
+#[test]
+fn values_outlive_barriers() {
+    Devices::each(|device| {
+        let out = device.buffer::<u32>(16).unwrap();
+        device.run(across_barriers(&out), 16).unwrap();
+        let expected = |i: u32| {
+            let next = i / 8 * 8 + (i % 8 + 1) % 8;
+            let (mut sum, mut late) = (0, 0);
+            for round in 0..3 {
+                sum += next + next * 3 * round + i + round;
+                late = if round == 1 { sum } else { late };
+            }
+            sum + late * 1000 + i * 3
+        };
+        assert_eq!(out.read().unwrap(), (0..16).map(expected).collect::<Vec<_>>());
     });
 }

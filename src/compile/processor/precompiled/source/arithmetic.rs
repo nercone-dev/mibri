@@ -20,10 +20,9 @@ impl<'a> RustWriter<'a> {
                 let value = format!("Memory::read::<{}>(arguments + {offset})", Self::element(scalar));
                 return Data::Uniform(Self::seen(scalar, false, value));
             }
-            Op::AddressOf(index) => return Data::Uniform(format!("p{index}")),
             Op::Subgroup(op @ (SubgroupOp::ExclusiveAdd | SubgroupOp::InclusiveAdd), a) => {
                 let row = self.contributions(*op, scalar, &self.row(*a));
-                let (nothing, is_inclusive) = (Self::identity(*op, scalar), *op == SubgroupOp::InclusiveAdd);
+                let (nothing, is_inclusive) = (Self::constant(op.identity(scalar)), *op == SubgroupOp::InclusiveAdd);
                 let add = Self::combination(*op, scalar);
                 return Data::Varying(format!("{row}.scan({nothing}, {is_inclusive}, {add})"));
             }
@@ -166,7 +165,6 @@ impl<'a> RustWriter<'a> {
                     BinaryOp::Xor => "Integer>::xor",
                     BinaryOp::Shl => "Integer>::shl",
                     BinaryOp::Shr => "Integer>::shr",
-                    BinaryOp::Pow => return self.call(is_row, "Word::pow", &[*a, *b]),
                     BinaryOp::Atan2 => return self.call(is_row, "Word::atan2", &[*a, *b]),
                     BinaryOp::MulHigh if scalar.is_signed() => {
                         return self.call(is_row, "Word::mul_high_signed", &[*a, *b]);
@@ -239,10 +237,10 @@ impl<'a> RustWriter<'a> {
         match from {
             Scalar::Bool if is_row => value = format!("{value}.map(|mask| mask & 1)"),
             Scalar::Bool => value = format!("({value} as u32)"),
-            Scalar::F16 if !self.is_rounded(a) => value = Self::apply(is_row, "Half::round", &[value]),
+            Scalar::F16 if !self.uses.is_rounded(a) => value = Self::apply(is_row, "Half::round", &[value]),
             // Numbers with a sign become floats at once on every processor,
             // those without in many steps on x86.
-            Scalar::U32 if to.is_float() && self.is_below_sign(a, 4) => {
+            Scalar::U32 if to.is_float() && self.uses.is_below_sign(a, 4) => {
                 value = Self::apply(is_row, "<u32 as Convert<i32>>::convert", &[value]);
                 held = "i32";
             }
@@ -259,34 +257,5 @@ impl<'a> RustWriter<'a> {
             return value;
         }
         Self::apply(is_row, &format!("<{held} as Convert<{}>>::convert", Self::lane_type(to)), &[value])
-    }
-
-    /// Whether a half is known to have no more digits than its type.
-    fn is_rounded(&self, id: ValueID) -> bool {
-        let definition = self.definitions[id.0 as usize];
-        let is_exact = |op: &Op| {
-            // (Private variables and arrays hold what was computed.)
-            matches!(op, Op::Constant(_) | Op::Argument(_) | Op::Load(_) | Op::LoadShared { .. })
-                || matches!(op, Op::Cast(_) | Op::Bitcast(_))
-        };
-        definition.as_ref().is_some_and(is_exact)
-    }
-
-    /// Whether a `U32` is known to be the same number as an `I32`.
-    fn is_below_sign(&self, id: ValueID, depth: u32) -> bool {
-        match self.definitions[id.0 as usize] {
-            Some(Op::Constant(constant)) => constant.bits as u32 <= i32::MAX as u32,
-            Some(Op::Cast(a)) => matches!(self.kernel.scalar(a), Scalar::Bool | Scalar::U8 | Scalar::U16),
-            Some(Op::Binary(BinaryOp::And, a, b)) if depth > 0 => {
-                self.is_below_sign(a, depth - 1) || self.is_below_sign(b, depth - 1)
-            }
-            Some(Op::Binary(BinaryOp::Or, a, b)) if depth > 0 => {
-                self.is_below_sign(a, depth - 1) && self.is_below_sign(b, depth - 1)
-            }
-            Some(Op::Binary(BinaryOp::Shr, _, by)) => {
-                matches!(self.definitions[by.0 as usize], Some(Op::Constant(by)) if !(by.bits as u32).is_multiple_of(32))
-            }
-            _ => false,
-        }
     }
 }

@@ -32,7 +32,7 @@ fn main() -> mibri::Result<()> {
 - **Nothing to install for building.** No SDK and no shader compiler. Drivers are
   looked for at run time, and a program without any still runs on the CPU.
 - **Compiled ahead if you like.** With [a few lines of a build
-  script](docs/precompiling.md) kernels become machine code, SPIR-V, PTX or Metal
+  script](https://github.com/nercone-dev/mibri/blob/main/docs/precompiling.md) kernels become machine code, SPIR-V, PTX or Metal
   libraries inside of your program. This is the way to go, above all for CPUs. What is
   missing is compiled while the program runs, and interpreted where a system does not
   allow that.
@@ -54,7 +54,7 @@ fn main() -> mibri::Result<()> {
 | CUDA | Linux, Windows (64 bits) | NVIDIA's driver |
 | HIP | Linux, Windows (64 bits) | ROCm's HIP runtime with HIPRTC |
 
-[docs/platforms.md](docs/platforms.md) says what was tested on which hardware, and
+[docs/platforms.md](https://github.com/nercone-dev/mibri/blob/main/docs/platforms.md) says what was tested on which hardware, and
 where backends differ.
 
 ## Using it
@@ -68,10 +68,10 @@ showing pictures in windows (`surface`) and compiling kernels for CPUs while the
 runs (`jit`, which brings Cranelift and its crates). All are on by default. Rust 1.98 or newer
 is required.
 
-- [docs/](docs/README.md): how to use Mibri.
-- [examples/](examples/): a window with a triangle, and a benchmark of your devices
+- [docs/](https://github.com/nercone-dev/mibri/blob/main/docs/README.md): how to use Mibri.
+- [examples/](https://github.com/nercone-dev/mibri/tree/main/examples): a window with a triangle, and a benchmark of your devices
   with kernels that are compiled ahead.
-- [.docs/](.docs/architecture.md): how Mibri works inside, and why it is that way.
+- [.docs/](https://github.com/nercone-dev/mibri/blob/main/.docs/architecture.md): how Mibri works inside, and why it is that way.
 
 ## License
 

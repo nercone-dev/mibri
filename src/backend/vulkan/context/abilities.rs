@@ -4,7 +4,7 @@ use super::Context;
 use super::instance::Instance;
 use crate::compile::spirv::{SPIRVOptions, SPIRVWriter};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind};
-use crate::ir::{Scalar, Target, TextureModel, TileShape};
+use crate::ir::{HalfCast, Scalar, Target, TextureModel, TileShape};
 use crate::texture::TextureFormat;
 use ash::vk;
 use std::collections::HashSet;
@@ -93,8 +93,6 @@ pub struct Abilities {
     pub(super) full_indices: bool,
     /// Indirect draws that one command does.
     pub draws_at_once: u32,
-    /// Whether descriptors can change while work runs that does not use them.
-    pub(super) updates_unused: bool,
     /// Whether Vulkan 1.3 is there, and not only the parts of it that Mibri
     /// needs, as extensions of 1.2.
     pub(super) is_1_3: bool,
@@ -256,6 +254,7 @@ impl Abilities {
                 v12.shader_sampled_image_array_non_uniform_indexing,
                 v12.shader_storage_image_array_non_uniform_indexing,
                 v12.descriptor_binding_partially_bound,
+                v12.descriptor_binding_update_unused_while_pending,
                 v12.descriptor_binding_sampled_image_update_after_bind,
                 v12.descriptor_binding_storage_image_update_after_bind,
                 v12.shader_subgroup_extended_types,
@@ -381,6 +380,9 @@ impl Abilities {
                 exact_fma: options.fma[1] && (options.fma[2] || !info.float64),
                 reductions: Self::reductions(float16, has(core.shader_float64)),
                 float_atomics: float_atomics == [true; 2],
+                shared_float_atomics: float_atomics == [true; 2],
+                shared_words: if float16 { &[Scalar::Bool] } else { &[Scalar::Bool, Scalar::F16] },
+                halves: HalfCast::Limited,
                 long_loops: false,
                 tiles,
                 tile_alignment: SPIRVWriter::TILE_ALIGNMENT,
@@ -404,7 +406,6 @@ impl Abilities {
                 float_atomics,
                 full_indices: has(core.full_draw_index_uint32),
                 draws_at_once: if has(core.multi_draw_indirect) { limits.max_draw_indirect_count.max(1) } else { 1 },
-                updates_unused: has(v12.descriptor_binding_update_unused_while_pending),
                 is_1_3,
                 has_maintenance: has(later.maintenance.maintenance4),
                 unifies_layouts: has(unified.layouts),

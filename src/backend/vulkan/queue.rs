@@ -250,7 +250,6 @@ impl VulkanQueue {
 
     /// Lets go of what finished work used.
     fn reclaim(&self, state: &mut QueueState) -> Result<()> {
-        state.leaving.retain(|(submission, _)| !self.is_over(*submission).unwrap_or(true));
         while let Some((submission, _)) = state.running.front()
             && self.is_over(*submission)?
         {
@@ -311,41 +310,35 @@ impl VulkanQueue {
         if self.context.is_lost() {
             return Err(self.context.lose());
         }
+        self.release_left();
         let mut wait_infos = Vec::new();
         let mut timelines = Vec::new();
+        let mut follow = |timeline: &Arc<Timeline>, submission: u64| {
+            let info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(timeline.semaphore)
+                .value(submission)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            wait_infos.push(info);
+            timelines.push(timeline.clone());
+        };
         for fence in waits {
             match fence.queue.as_any().downcast_ref::<Self>() {
                 Some(queue) if Arc::ptr_eq(&queue.context, &self.context) => {
-                    let info = vk::SemaphoreSubmitInfo::default()
-                        .semaphore(queue.timeline.semaphore)
-                        .value(fence.submission)
-                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-                    wait_infos.push(info);
-                    timelines.push(queue.timeline.clone());
+                    follow(&queue.timeline, fence.submission);
                 }
                 // (If it failed, those who read what it wrote get to know.)
                 _ => drop(fence.wait()),
             }
         }
         for usage in before.iter().filter(|usage| !usage.is_over() && !Arc::ptr_eq(&usage.timeline, &self.timeline)) {
-            let info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(usage.timeline.semaphore)
-                .value(usage.submission)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-            wait_infos.push(info);
-            timelines.push(usage.timeline.clone());
+            follow(&usage.timeline, usage.submission);
         }
         // Not for the last texture that was made: that may have to wait for
         // work this has nothing to do with.
         if let Some(beginner) = &self.beginner
             && !beginner.is_over(begun)?
         {
-            let info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(beginner.timeline.semaphore)
-                .value(begun)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-            wait_infos.push(info);
-            timelines.push(beginner.timeline.clone());
+            follow(&beginner.timeline, begun);
         }
         // The images of windows stay while commands with them are submitted.
         let _images = self.context.images.read().unwrap_or_else(PoisonError::into_inner);

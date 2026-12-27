@@ -1,7 +1,9 @@
+use super::expr::seal;
 use super::{Bits, Expr, Place, PlaceBase, Variable};
 use crate::ir::{Builder, Constant, Scalar, ValueID};
 use crate::program::Invocation;
 use half::f16;
+use std::fmt;
 
 /// One scalar of a type, and where it is in the type's memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +22,8 @@ pub struct Leaf {
 /// `leaves` must list scalars that lie inside of the type's memory, at multiples
 /// of their size and without overlapping, and always the same ones. The size of
 /// the type is a multiple of [`ALIGN`](Self::ALIGN). `from_leaves`, `to_leaves`
-/// and `place` must follow that order.
+/// and `place` must follow that order. A type that has a texture or sampler in it must
+/// not be [`PLAIN`](Self::PLAIN).
 pub unsafe trait KernelType: Copy + Send + Sync + 'static {
     /// Whether any bits make a value of the type that is safe to use. Those of
     /// textures and samplers are not: they have to come from an argument.
@@ -113,8 +116,10 @@ pub trait Staged: Copy {
     fn stage(self) -> <Self::Type as KernelType>::Value;
 }
 
-/// A type that is one scalar.
-pub trait Primitive: KernelType<Value = Expr<Self>, Place = Place<Self>> + Default + PartialEq {
+/// A type that is one scalar. Only Mibri implements it.
+pub trait Primitive:
+    seal::Primitive + KernelType<Value = Expr<Self>, Place = Place<Self>> + Default + PartialEq + fmt::Debug
+{
     /// The scalar that the type is.
     const SCALAR: Scalar;
 
@@ -167,6 +172,8 @@ macro_rules! primitive {
                 Expr::new(Builder::with(|b| b.constant(self.to_constant())))
             }
         }
+
+        impl seal::Primitive for $type {}
 
         impl Primitive for $type {
             const SCALAR: Scalar = Scalar::$scalar;

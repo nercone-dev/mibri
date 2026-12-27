@@ -2,7 +2,7 @@
 //! NVIDIA's compiler.
 
 use crate::ir::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Writes one kernel.
@@ -20,6 +20,10 @@ pub struct PTXWriter<'a> {
     labels: u32,
     /// Where `break` and `continue` go in the loops around.
     loops: Vec<(u32, u32)>,
+    /// Values that are the number of the lane.
+    lanes: HashSet<ValueID>,
+    /// Values that are the number of another lane in the same square of four.
+    neighbours: HashSet<ValueID>,
 }
 
 /// Where the elements in a register are in a tile.
@@ -47,6 +51,8 @@ impl<'a> PTXWriter<'a> {
             registers: HashMap::new(),
             labels: 0,
             loops: Vec::new(),
+            lanes: HashSet::new(),
+            neighbours: HashSet::new(),
         };
         writer.declarations();
         writer.block(&kernel.body);
@@ -623,12 +629,13 @@ impl<'a> PTXWriter<'a> {
         match op {
             Op::Constant(_) => {}
             Op::Atomic { .. } | Op::CompareExchange { .. } => self.atomic(id, op),
-            Op::Builtin(builtin) => self.builtin(&to, *builtin),
-            Op::Argument(offset) => self.load("param", &format!("args+{offset}"), &to, scalar, ""),
-            Op::AddressOf(index) => {
-                let root = self.parameter(*index);
-                self.line(format!("mov.u64 {to}, {root};"));
+            Op::Builtin(builtin) => {
+                if *builtin == Builtin::Lane {
+                    self.lanes.insert(id);
+                }
+                self.builtin(&to, *builtin);
             }
+            Op::Argument(offset) => self.load("param", &format!("args+{offset}"), &to, scalar, ""),
             Op::Load(address) => {
                 let (place, guard) = self.place(address);
                 self.load("global", &place, &to, scalar, &guard);
@@ -646,7 +653,13 @@ impl<'a> PTXWriter<'a> {
                 let a = self.value(*a);
                 self.unary(&to, scalar, *op, &a);
             }
-            Op::Binary(op, a, b) => self.binary(&to, scalar, *op, *a, *b),
+            Op::Binary(op, a, b) => {
+                let is_side = |value: &ValueID| self.constants[value.0 as usize].is_some_and(|c| c.bits < 4);
+                if *op == BinaryOp::Xor && self.lanes.contains(a) && is_side(b) {
+                    self.neighbours.insert(id);
+                }
+                self.binary(&to, scalar, *op, *a, *b);
+            }
             Op::Compare(op, a, b) => {
                 let of = self.kernel.scalar(*a);
                 let name = match op {
@@ -693,7 +706,11 @@ impl<'a> PTXWriter<'a> {
                 self.line(format!("dp4a.{ty}.{ty} {to}, {a}, {b}, 0;"));
             }
             Op::Shuffle(a, lane) => {
-                let (a, lane, mask) = (self.value(*a), self.operand(*lane), self.members());
+                let is_square = self.neighbours.contains(lane);
+                let (a, lane, mut mask) = (self.value(*a), self.operand(*lane), self.members());
+                if is_square {
+                    mask = self.square(&mask);
+                }
                 self.line(format!("shfl.sync.idx.b32 {to}, {a}, {lane}, {}, {mask};", Self::LANES - 1));
             }
             Op::Any(a) | Op::All(a) => {
@@ -716,6 +733,17 @@ impl<'a> PTXWriter<'a> {
         let (index, last, mask) = (self.index(), self.register("p"), self.register("r"));
         self.line(format!("setp.ge.u32 {last}, {index}, {whole};"));
         self.line(format!("selp.b32 {mask}, {}, -1, {last};", (1u32 << (invocations - whole)) - 1));
+        mask
+    }
+
+    /// Those of the members in the same square of four lanes. Every lane that a `shfl.sync`
+    /// names has to get to it. Derivatives only need their square, and others may go
+    /// another way: a shader may ask for them under a condition.
+    fn square(&mut self, members: &str) -> String {
+        let (index, first, mask) = (self.index(), self.register("r"), self.register("r"));
+        self.line(format!("and.b32 {first}, {index}, 28;"));
+        self.line(format!("shl.b32 {mask}, 15, {first};"));
+        self.line(format!("and.b32 {mask}, {mask}, {members};"));
         mask
     }
 
@@ -851,7 +879,7 @@ impl<'a> PTXWriter<'a> {
             BinaryOp::Shl => format!("shl.{bits}"),
             BinaryOp::Shr => format!("shr.{ty}"),
             BinaryOp::MulHigh => format!("mul.hi.{ty}"),
-            BinaryOp::Rem | BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
+            BinaryOp::Rem | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
         };
         self.line(format!("{instruction} {to}, {a}, {b};"));
         // The others stay in the range of their operands. (The minimum divided

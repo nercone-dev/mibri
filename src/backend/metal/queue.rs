@@ -5,7 +5,7 @@ use super::Object;
 use super::context::{Context, MetalProgram};
 use super::memory::{MetalAllocation, MetalTexture};
 use crate::commands::Fence;
-use crate::device::Lock;
+use crate::device::{BackendKind, Lock};
 use crate::error::{Error, Result};
 use crate::ir::Access;
 use crate::render::{Cull, DrawArguments, IndexedDrawArguments, Load, RenderPass, Topology, Vertices};
@@ -74,10 +74,16 @@ impl MetalQueue {
 
     /// The result of a command buffer that is done.
     fn outcome(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
-        match buffer.error() {
-            None => Ok(()),
-            Some(error) => Err(Context::failed(Context::message(&error))),
-        }
+        let Some(error) = buffer.error() else { return Ok(()) };
+        let message = Context::message(&error);
+        Err(match MTLCommandBufferError(error.code() as usize) {
+            MTLCommandBufferError::OutOfMemory => Error::OutOfMemory { bytes: 0 },
+            // The system lets the process use the device no more, or the device is gone.
+            MTLCommandBufferError::AccessRevoked | MTLCommandBufferError::DeviceRemoved => {
+                Error::DeviceLost { backend: BackendKind::Metal, message }
+            }
+            _ => Context::failed(message),
+        })
     }
 
     fn is_finished(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {

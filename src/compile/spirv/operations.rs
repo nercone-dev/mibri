@@ -47,10 +47,6 @@ impl<'a> SPIRVWriter<'a> {
             Op::Constant(constant) => self.constant(*constant),
             Op::Builtin(builtin) => self.builtin(*builtin),
             Op::Argument(offset) => self.argument(*offset, scalar),
-            Op::AddressOf(index) => match self.parameters[*index as usize] {
-                Some(root) => root,
-                None => unreachable!("the parameter is a buffer"),
-            },
             Op::Unary(op, a) => {
                 let a = self.value(*a);
                 self.unary(scalar, *op, a)
@@ -318,7 +314,7 @@ impl<'a> SPIRVWriter<'a> {
                 let product = self.result(code, pair, &[a, b]);
                 return self.result(Code::CompositeExtract, ty, &[product, 1]);
             }
-            BinaryOp::Rem | BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
+            BinaryOp::Rem | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
         };
         let result = self.result(code, ty, &[a, b]);
         if float {

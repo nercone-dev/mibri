@@ -98,10 +98,31 @@ pub enum BinaryOp {
     /// Shift amounts are smaller than the width: the builder masks them.
     Shl,
     Shr,
-    Pow,
     Atan2,
     /// The high half of the full product of two 32-bit integers.
     MulHigh,
+}
+
+impl SubgroupOp {
+    /// What a lane that takes no part adds to the result: nothing.
+    pub fn identity(self, scalar: Scalar) -> Constant {
+        match (self, scalar) {
+            (Self::Mul, s) if s.is_float() => Constant::float(s, 1.0),
+            (Self::Mul, s) => Constant::integer(s, 1),
+            // A NaN loses against every number, but not against another. (An infinity would win
+            // where there is nothing else but NaN.)
+            (Self::Min | Self::Max, s) if s.is_float() => Constant::float(s, f64::NAN),
+            (Self::Min, s) if s.is_signed() => Constant::integer(s, i128::MAX >> (128 - s.bits())),
+            (Self::Min, s) => Constant::integer(s, (1i128 << s.bits()) - 1),
+            (Self::Max, s) if s.is_signed() => Constant::integer(s, -(1i128 << (s.bits() - 1))),
+            (Self::And, s) => Constant::integer(s, -1),
+            // (Not 0.0, which would take the sign of a sum of -0.0. But that is what the first
+            // lane sees before it.)
+            (Self::ExclusiveAdd, s) if s.is_float() => Constant::float(s, 0.0),
+            (_, s) if s.is_float() => Constant::float(s, -0.0),
+            (_, s) => Constant::integer(s, 0),
+        }
+    }
 }
 
 impl BinaryOp {
@@ -113,7 +134,7 @@ impl BinaryOp {
             }
             Self::And | Self::Or | Self::Xor => !scalar.is_float(),
             Self::Shl | Self::Shr => scalar.is_integer(),
-            Self::Pow | Self::Atan2 => matches!(scalar, Scalar::F32),
+            Self::Atan2 => matches!(scalar, Scalar::F32),
             Self::MulHigh => matches!(scalar, Scalar::I32 | Scalar::U32),
         }
     }
@@ -245,8 +266,6 @@ pub enum Op {
         id: SharedID,
         index: ValueID,
     },
-    /// The device address of a buffer parameter.
-    AddressOf(u32),
     Subgroup(SubgroupOp, ValueID),
     /// The value of another lane, which must be active.
     Shuffle(ValueID, ValueID),
@@ -295,7 +314,7 @@ impl Op {
     /// Calls `f` on every operand, which it may replace.
     pub fn operands(&mut self, f: &mut dyn FnMut(&mut ValueID)) {
         match self {
-            Self::Constant(_) | Self::Builtin(_) | Self::Argument(_) | Self::AddressOf(_) => {}
+            Self::Constant(_) | Self::Builtin(_) | Self::Argument(_) => {}
             Self::Unary(_, a)
             | Self::Cast(a)
             | Self::Bitcast(a)

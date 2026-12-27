@@ -13,6 +13,8 @@ enum Name {
     Variable,
     /// An array, whose name stands for the one array wherever it goes.
     Array,
+    /// A parameter `&[T]`, whose elements cannot be written.
+    ReadOnly,
 }
 
 /// What `return` means where it stands.
@@ -20,7 +22,9 @@ enum Name {
 pub enum Return {
     /// In a compute kernel it ends the invocation.
     Kernel,
-    /// In a function it leaves the function, with a value or without.
+    /// In a function without a result it leaves the function.
+    Procedure,
+    /// In a function with a result it gives that.
     Function,
     /// Shaders give their result as the last expression.
     Shader,
@@ -104,6 +108,10 @@ impl Translator {
 
     pub fn declare_variable(&mut self, name: &syn::Ident) {
         self.declare(name.to_string(), Name::Variable);
+    }
+
+    pub fn declare_read_only(&mut self, name: &syn::Ident) {
+        self.declare(name.to_string(), Name::ReadOnly);
     }
 
     fn declare(&mut self, name: String, kind: Name) {
@@ -357,6 +365,29 @@ impl Translator {
         }
     }
 
+    /// An integer literal without a type, as one of the type `ty`, whose largest number is
+    /// `most`.
+    fn typed_literal(expr: &Expr, ty: &str, most: u64) -> Result<Option<TokenStream>> {
+        match expr {
+            Expr::Lit(syn::ExprLit { lit: Lit::Int(int), .. }) if int.suffix().is_empty() => {
+                // (Rust's own lint says nothing about code that a macro wrote.)
+                if !int.base10_parse::<u64>().is_ok_and(|number| number <= most) {
+                    return Err(Error::new(int.span(), format!("literal out of range for `{ty}`")));
+                }
+                let span = Span::mixed_site().located_at(int.span());
+                let typed = syn::LitInt::new(&format!("{int}{ty}"), span);
+                Ok(Some(quote!(#typed)))
+            }
+            Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) && ty.starts_with('i') => {
+                // (There is one more negative number.)
+                Ok(Self::typed_literal(&unary.expr, ty, most + 1)?.map(|literal| quote!((-#literal))))
+            }
+            Expr::Paren(paren) => Self::typed_literal(&paren.expr, ty, most),
+            Expr::Group(group) => Self::typed_literal(&group.expr, ty, most),
+            _ => Ok(None),
+        }
+    }
+
     /// The place an expression names, if it names one.
     fn place(&mut self, expr: &Expr) -> Result<Option<TokenStream>> {
         Ok(match expr {
@@ -366,7 +397,10 @@ impl Translator {
                     Some(place) => place,
                     None => self.borrowed(&index.expr)?,
                 };
-                let at = self.value(&index.index)?;
+                let at = match Self::typed_literal(&index.index, "u32", u32::MAX.into())? {
+                    Some(literal) => literal,
+                    None => self.value(&index.index)?,
+                };
                 Some(quote_spanned!(expr.span()=> (#base).at(#at)))
             }
             Expr::Field(field) => {
@@ -480,7 +514,25 @@ impl Translator {
                 quote_spanned!(span=> { let #value = #right; ::mibri::kernel::Variable::set(&#place, #value) })
             }
             Expr::Cast(cast) => {
-                let (inner, ty) = (self.value(&cast.expr)?, &cast.ty);
+                let ty = &cast.ty;
+                // The literal has the type that it is cast to, as in Rust.
+                let integers = [
+                    ("i8", i8::MAX as u64),
+                    ("u8", u8::MAX.into()),
+                    ("i16", i16::MAX as u64),
+                    ("u16", u16::MAX.into()),
+                    ("i32", i32::MAX as u64),
+                    ("u32", u32::MAX.into()),
+                    ("i64", i64::MAX as u64),
+                    ("u64", u64::MAX),
+                ];
+                let is_type = |(name, _): &(&str, u64)| matches!(&**ty, Type::Path(p) if p.path.is_ident(name));
+                if let Some((ty, most)) = integers.into_iter().find(is_type)
+                    && let Some(literal) = Self::typed_literal(&cast.expr, ty, most)?
+                {
+                    return Ok(literal);
+                }
+                let inner = self.value(&cast.expr)?;
                 quote_spanned!(span=> ::mibri::kernel::Language::cast::<#ty, _>(#inner))
             }
             Expr::Field(field) => {
@@ -600,7 +652,23 @@ impl Translator {
         Ok(())
     }
 
+    /// The name that a place is a part of.
+    fn owner(expr: &Expr) -> Option<&Ident> {
+        match expr {
+            Expr::Path(path) => path.path.get_ident(),
+            Expr::Index(index) => Self::owner(&index.expr),
+            Expr::Field(field) => Self::owner(&field.base),
+            Expr::Paren(paren) => Self::owner(&paren.expr),
+            Expr::Group(group) => Self::owner(&group.expr),
+            _ => None,
+        }
+    }
+
     fn assigned(&mut self, expr: &Expr) -> Result<TokenStream> {
+        if let Some(name) = Self::owner(expr).filter(|name| self.kind(name) == Some(Name::ReadOnly)) {
+            let message = format!("`{name}` is a `&[T]`, which can only be read; take it as `&mut [T]`");
+            return Err(Error::new(expr.span(), message));
+        }
         self.place(expr)?.ok_or_else(|| {
             Error::new(expr.span(), "only `let mut` variables, elements and their fields can be assigned to")
         })
@@ -653,10 +721,8 @@ impl Translator {
     fn conditional(&mut self, conditional: &syn::ExprIf) -> Result<TokenStream> {
         let span = conditional.span();
         if Self::has_let(&conditional.cond) {
-            // A pattern can only match something of the host.
-            let cond = &conditional.cond;
             self.scopes.push(HashMap::new());
-            self.declare_lets(cond);
+            let cond = self.lets(&conditional.cond);
             let then = self.block(&conditional.then_branch)?;
             self.scopes.pop();
             let otherwise = conditional.else_branch.as_ref().map(|(_, e)| self.value(e)).transpose()?;
@@ -683,16 +749,46 @@ impl Translator {
         }
     }
 
-    /// Declares what the `let`s of a condition bind.
-    fn declare_lets(&mut self, expr: &Expr) {
+    /// A condition with `let`s, whose patterns can only match something of the host.
+    fn lets(&mut self, expr: &Expr) -> TokenStream {
         match expr {
-            Expr::Let(matched) => self.declare_pattern(&matched.pat),
-            Expr::Binary(binary) => {
-                self.declare_lets(&binary.left);
-                self.declare_lets(&binary.right);
+            Expr::Let(matched) => {
+                let (pattern, value) = (&matched.pat, Self::of_host(matched.expr.to_token_stream()));
+                self.declare_pattern(pattern);
+                quote!(let #pattern = #value)
             }
-            _ => {}
+            Expr::Binary(binary) if Self::has_let(expr) => {
+                let (left, op, right) = (self.lets(&binary.left), &binary.op, self.lets(&binary.right));
+                quote!(#left #op #right)
+            }
+            _ => Self::of_host(expr.to_token_stream()),
         }
+    }
+
+    /// An expression that only has to do with the host stays as it is, but for `host!`, which
+    /// may mark it as such.
+    fn of_host(tokens: TokenStream) -> TokenStream {
+        let mut out = TokenStream::new();
+        let mut rest = tokens.into_iter().peekable();
+        while let Some(token) = rest.next() {
+            let is_mark = matches!(&token, TokenTree::Ident(word) if word == "host");
+            if is_mark && rest.next_if(|next| matches!(next, TokenTree::Punct(p) if p.as_char() == '!')).is_some() {
+                if let Some(TokenTree::Group(inner)) = rest.next() {
+                    let inner = Self::of_host(inner.stream());
+                    out.extend(quote!((#inner)));
+                }
+                continue;
+            }
+            out.extend([match token {
+                TokenTree::Group(group) => {
+                    let mut inner = proc_macro2::Group::new(group.delimiter(), Self::of_host(group.stream()));
+                    inner.set_span(group.span());
+                    TokenTree::Group(inner)
+                }
+                token => token,
+            }]);
+        }
+        out
     }
 
     /// A `match` on integer literals becomes a chain of `if`s; any other one
@@ -761,7 +857,10 @@ impl Translator {
     fn for_loop(&mut self, for_loop: &syn::ExprForLoop) -> Result<TokenStream> {
         let span = for_loop.span();
         Self::no_label(&for_loop.label)?;
-        let unroll = for_loop.attrs.iter().any(|a| a.path().is_ident("unroll"));
+        let unroll = for_loop.attrs.iter().find(|a| a.path().is_ident("unroll"));
+        // (All rounds are written out: there is no factor.)
+        unroll.map(|attribute| attribute.meta.require_path_only()).transpose()?;
+        let unroll = unroll.is_some();
         let source = if unroll { self.value(&for_loop.expr)? } else { self.range(&for_loop.expr)? };
         self.scopes.push(HashMap::new());
         self.declare_pattern(&for_loop.pat);
@@ -819,7 +918,9 @@ impl Translator {
             (Return::Shader, _) => {
                 Err(Error::new(span, "a shader gives its result as the last expression, not with `return`"))
             }
-            (_, None) => Ok(leave),
+            (Return::Function, None) => Err(Error::new(span, "this function has a result, which `return` gives")),
+            (Return::Procedure, Some(_)) => Err(Error::new(span, "this function has no result")),
+            (Return::Kernel | Return::Procedure, None) => Ok(leave),
             (Return::Kernel, Some(_)) => Err(Error::new(span, "a kernel has no result")),
             (Return::Function, Some(value)) => {
                 let value = self.value(value)?;
@@ -829,17 +930,12 @@ impl Translator {
         }
     }
 
-    /// `Type { field: value }` makes the kernel's counterpart of the type,
-    /// which `#[derive(KernelType)]` named `TypeValue`.
+    /// `Type { field: value }` makes the kernel's counterpart of the type.
     fn structure(&mut self, structure: &syn::ExprStruct) -> Result<TokenStream> {
         let span = structure.span();
         let path = &structure.path;
-        let mut value_path = path.clone();
         if path.is_ident("Self") {
             return Err(Error::new(span, "a kernel needs the name of the structure here, not `Self`"));
-        }
-        if let Some(last) = value_path.segments.last_mut() {
-            last.ident = quote::format_ident!("{}Value", last.ident);
         }
         let mut fields = TokenStream::new();
         for field in &structure.fields {
@@ -854,7 +950,13 @@ impl Translator {
             fields.extend(quote_spanned!(field.span()=> #name: #path::#convert(#value),));
         }
         let rest = structure.rest.as_ref().map(|rest| self.value(rest)).transpose()?.map(|rest| quote!(..#rest));
-        Ok(quote_spanned!(span=> #value_path { #fields #rest }))
+        // (An expression cannot name the counterpart by the type alone. Names of types are not
+        // kept apart from the user's, so this is one that nobody has.)
+        let counterpart = Ident::new("__MibriCounterpart", Span::mixed_site());
+        Ok(quote_spanned!(span=> {
+            type #counterpart = <#path as ::mibri::kernel::KernelType>::Value;
+            #counterpart { #fields #rest }
+        }))
     }
 }
 
@@ -908,7 +1010,7 @@ impl Types {
                 .path
                 .segments
                 .last()
-                .is_some_and(|s| ["usize", "isize", "String", "Vec"].iter().any(|n| s.ident == n)),
+                .is_some_and(|s| ["usize", "isize", "String", "Vec", "Option"].iter().any(|n| s.ident == n)),
             _ => false,
         }
     }

@@ -164,6 +164,8 @@ impl Precompiler {
         let written = self.written.get_or_insert_default();
         let seen = Lock::get(&self.seen);
         written.extend(Self::compile_all(&seen, written, &code)?);
+        // (Cargo tells build scripts how the program is compiled.)
+        let is_optimized = std::env::var("OPT_LEVEL").is_ok_and(|level| level != "0");
         let mut processors: Vec<(Instructions, u32)> = Vec::new();
         let (mut functions, mut entries) = (String::new(), String::new());
         for (index, (fingerprint, (format, kernel))) in seen.iter().enumerate() {
@@ -181,7 +183,7 @@ impl Precompiler {
                     kernel.name.escape_debug(),
                     source.text
                 );
-                format!("Processor(ProcessorCode::new({name}::run, {}))", source.context_size)
+                format!("Processor(ProcessorCode::new({name}::run, {}, {is_optimized}))", source.context_size)
             } else if written.get(fingerprint) == Some(&false) {
                 continue;
             } else {
@@ -235,7 +237,7 @@ impl Precompiler {
     }
 
     fn failed(path: &Path, error: std::io::Error) -> Error {
-        Error::Invalid(format!("{}: {error}", path.display()))
+        Error::File(format!("{}: {error}", path.display()))
     }
 
     /// Writes a file for each kernel of a GPU. Some compilers take a good part of a
@@ -311,19 +313,21 @@ impl Precompiler {
         let system = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "macos".to_owned());
         let kind = std::env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
         let has_tensors = CWriter::has_tensors(kernel);
-        // The oldest systems that Mibri runs on, so that the library does not ask
-        // for the newest.
-        let (sdk, target) = match (system.as_str(), kind.as_str()) {
-            ("ios", "macabi") => ("macosx", "ios18.0-macabi"),
-            ("ios", "sim") => ("iphonesimulator", "ios18.0-simulator"),
-            ("ios", _) => ("iphoneos", "ios18.0"),
-            ("tvos", "sim") => ("appletvsimulator", "tvos18.0-simulator"),
-            ("tvos", _) => ("appletvos", "tvos18.0"),
-            ("visionos", "sim") => ("xrsimulator", "xros2.0-simulator"),
-            ("visionos", _) => ("xros", "xros2.0"),
-            _ if has_tensors => ("macosx", "macos26.0"),
-            _ => ("macosx", "macos15.0"),
+        let (sdk, name, oldest, suffix) = match (system.as_str(), kind.as_str()) {
+            ("ios", "macabi") => ("macosx", "ios", "18.0", "-macabi"),
+            ("ios", "sim") => ("iphonesimulator", "ios", "18.0", "-simulator"),
+            ("ios", _) => ("iphoneos", "ios", "18.0", ""),
+            ("tvos", "sim") => ("appletvsimulator", "tvos", "18.0", "-simulator"),
+            ("tvos", _) => ("appletvos", "tvos", "18.0", ""),
+            ("visionos", "sim") => ("xrsimulator", "xros", "2.0", "-simulator"),
+            ("visionos", _) => ("xros", "xros", "2.0", ""),
+            _ => ("macosx", "macos", "15.0", ""),
         };
+        // The oldest system that Mibri runs on, so that the library does not ask for the
+        // newest, or that has the tensors (`MetalBackend::has_tensors`). For older ones
+        // Apple's headers take another way, whose products are wrong, without a warning.
+        let version = if has_tensors { "26.2" } else { oldest };
+        let target = format!("{name}{version}{suffix}");
         let [from, to] = ["metal", "metallib"].map(|extension| path.with_extension(extension));
         std::fs::write(&from, source).map_err(|error| error.to_string())?;
         let version = if has_tensors { "metal4.0" } else { "metal3.2" };

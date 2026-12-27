@@ -1146,6 +1146,108 @@ fn pixels_keep_the_depth_that_is_not_replaced() {
 }
 
 #[fragment]
+fn nothing() {}
+
+#[fragment]
+fn half_nothing() {
+    if FragmentInput::position().x < 4.0 {
+        Shader::discard();
+    }
+    Shader::set_depth(0.25f32.constant());
+}
+
+/// A pass for shadows has no colours, and neither have its shaders.
+#[test]
+fn passes_can_have_only_a_depth() {
+    Devices::each(|device| {
+        let whole = device.buffer_from(&corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0)).unwrap();
+        for (shader, left, right) in [(nothing as fn() -> Invocation, 0.5, 0.5), (half_nothing, 1.0, 0.25)] {
+            let depth = TextureDescriptor::new(TextureFormat::Depth32Float, 8, 8).target();
+            let depth = device.texture(depth).unwrap();
+            let mut commands = device.commands();
+            commands
+                .render(&Targets::default().depth(&depth, Load::Clear(1.0)), |pass| {
+                    pass.draw(plain(&whole), shader(), DrawState::default().depth(), 0..3, 0..1)
+                })
+                .unwrap();
+            commands.submit().unwrap();
+            let found: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
+            for (i, found) in found.into_iter().enumerate() {
+                assert_eq!(found, if i % 8 < 4 { left } else { right }, "pixel {i}");
+            }
+        }
+    });
+}
+
+#[vertex]
+fn by_triangle(corners: &[Float4]) -> (Float4, u32) {
+    (corners[Vertex::index()], Vertex::index() / 3)
+}
+
+#[fragment]
+fn only_the_first(#[input] triangle: u32) -> Float4 {
+    if triangle > 0 {
+        Flow::return_kernel();
+    }
+    float4(1.0, 1.0, 1.0, 1.0)
+}
+
+/// What a shader gives has nothing to do with the triangle before.
+#[test]
+fn shaders_that_are_left_give_zeros() {
+    Devices::each(|device| {
+        let whole = corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0);
+        let whole = device.buffer_from(&[whole.clone(), whole].concat()).unwrap();
+        for (blend, expected) in [(None, 0.0), (Some(Blend::Add), 1.5)] {
+            let target = Picture::target(device, 8, 8);
+            let mut commands = device.commands();
+            let state = DrawState { blend: blend.unwrap_or_default(), ..DrawState::default() };
+            commands
+                .render(&Targets::new(&target, Load::Clear([0.5; 4])), |pass| {
+                    pass.draw(by_triangle(&whole), only_the_first(), state, 0..6, 0..1)
+                })
+                .unwrap();
+            commands.submit().unwrap();
+            let colors: Vec<f32> = Picture::numbers(&target.read(0).unwrap());
+            assert!(colors.iter().all(|color| *color == expected), "{blend:?}: {:?}", &colors[..4]);
+        }
+    });
+}
+
+#[fragment]
+fn leaves_early() -> Float4 {
+    if FragmentInput::position().x < 4.0 {
+        Shader::set_depth(0.25f32.constant());
+        Flow::return_kernel();
+    }
+    Shader::set_depth(0.75f32.constant());
+    float4(1.0, 1.0, 1.0, 1.0)
+}
+
+/// A shader that is left early gives zeros, on every device.
+#[test]
+fn shaders_can_be_left() {
+    Devices::each(|device| {
+        let target = Picture::target(device, 8, 8);
+        let depth = device.texture(TextureDescriptor::new(TextureFormat::Depth32Float, 8, 8).target()).unwrap();
+        let whole = device.buffer_from(&corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0)).unwrap();
+        let mut commands = device.commands();
+        commands
+            .render(&Targets::new(&target, BLACK).depth(&depth, Load::Clear(1.0)), |pass| {
+                pass.draw(plain(&whole), leaves_early(), DrawState::default().depth(), 0..3, 0..1)
+            })
+            .unwrap();
+        commands.submit().unwrap();
+        let found: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
+        let colors: Vec<f32> = Picture::numbers(&target.read(0).unwrap());
+        for (i, (found, color)) in found.into_iter().zip(colors.chunks(4)).enumerate() {
+            let (deep, bright) = if i % 8 < 4 { (0.25, [0.0; 4]) } else { (0.75, [1.0; 4]) };
+            assert_eq!((found, color), (deep, &bright[..]), "pixel {i}");
+        }
+    });
+}
+
+#[fragment]
 fn wrong_stage() -> Float4 {
     float4(Global::id().x as f32, 0.0, 0.0, 1.0)
 }
@@ -1599,7 +1701,7 @@ fn shaders_see_no_values_far_from_the_triangle() {
                 })
                 .unwrap();
             let work = commands.submit().unwrap();
-            assert_eq!(work.wait_for(std::time::Duration::from_secs(60)), Ok(()), "w = {w}");
+            assert_eq!(work.wait_timeout(std::time::Duration::from_secs(60)), Ok(()), "w = {w}");
         }
     });
 }

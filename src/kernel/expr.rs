@@ -6,6 +6,14 @@ use half::f16;
 use std::marker::PhantomData;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Rem, Shl, Shr, Sub};
 
+/// Traits that nobody else can implement: with what they promise, others could reach memory
+/// that they should not, and Mibri could not add anything to them.
+pub(super) mod seal {
+    pub trait Primitive {}
+    pub trait Merge {}
+    pub trait Condition {}
+}
+
 /// A scalar computed by the kernel.
 pub struct Expr<T> {
     id: ValueID,
@@ -455,7 +463,7 @@ macro_rules! cast_halves {
 
                 #[allow(clippy::unnecessary_cast)]
                 fn cast_to(self) -> f16 {
-                    f16::from_f64(self as f64)
+                    Constant::nearest_half(self as f64)
                 }
             }
 
@@ -489,7 +497,8 @@ all_numbers! {
 
 /// What `if` and `while` test. A `bool` known while the kernel is built
 /// chooses what goes into the kernel, an `Expr<bool>` is tested by it.
-pub trait Condition: Copy {
+/// Only Mibri implements it.
+pub trait Condition: seal::Condition + Copy {
     /// The type of `self && other`.
     type And<B: Condition>: Condition;
 
@@ -504,6 +513,9 @@ pub trait Condition: Copy {
     /// The condition as a value of the kernel.
     fn into_expr(self) -> Expr<bool>;
 }
+
+impl seal::Condition for bool {}
+impl seal::Condition for Expr<bool> {}
 
 impl Condition for bool {
     type And<B: Condition> = B;
@@ -593,14 +605,15 @@ impl Condition for Expr<bool> {
     }
 }
 
-/// What the branches of an `if` can give: nothing, values or tuples of them.
-pub trait Merge: Sized {
+/// What the branches of an `if` can give: nothing, values or tuples of them. Only Mibri
+/// implements it.
+pub trait Merge: seal::Merge + Sized {
     /// Variables both branches write their result to.
     type Slot;
 
     /// Whether what the variables hold at first is a value that is safe to use,
     /// see [`KernelType::PLAIN`].
-    const PLAIN: bool = true;
+    const PLAIN: bool;
 
     /// Makes the variables.
     fn reserve() -> Self::Slot;
@@ -612,8 +625,13 @@ pub trait Merge: Sized {
     unsafe fn load(slot: &Self::Slot) -> Self;
 }
 
+impl seal::Merge for () {}
+impl<V: Staged + IntoValue<<V as Staged>::Type>> seal::Merge for V where V::Type: KernelType<Value = V> {}
+
 impl Merge for () {
     type Slot = ();
+
+    const PLAIN: bool = true;
 
     fn reserve() {}
     fn store(self, (): &()) {}
@@ -648,6 +666,8 @@ where
 macro_rules! merge_tuples {
     ($($($name:ident $index:tt),*;)*) => {
         $(
+            impl<$($name: Merge),*> seal::Merge for ($($name,)*) {}
+
             impl<$($name: Merge),*> Merge for ($($name,)*) {
                 type Slot = ($($name::Slot,)*);
 

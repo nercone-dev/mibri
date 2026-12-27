@@ -11,7 +11,7 @@ use crate::backend::{Allocation, Backend, Backends, Program, QueueObject};
 use crate::buffer::{Buffer, MemoryLocation};
 use crate::commands::{Activity, Commands, Fence, Queue};
 use crate::error::{Error, Result};
-use crate::ir::{AtomicOp, Kernel, Op, Parameter, Scalar, Stage, Statement};
+use crate::ir::{AtomicOp, Kernel, Op, Parameter, Scalar, Stage, Statement, TextureModel};
 use crate::kernel::Element;
 use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
@@ -29,16 +29,13 @@ struct Inner {
     activity: Arc<Activity>,
     queue: Arc<Queue>,
     programs: Known<ProgramKey, Compiled>,
-    pipelines: Known<PipelineKey, Pair<Arc<dyn Program>>>,
+    pairs: Known<PipelineKey, Pair>,
     /// Memory of the host that uploads go through.
     staging: Pool,
     /// Memory of the host that results go through.
     results: Pool,
     /// Memory of the device between the kernels of an algorithm or a draw.
     scratch: Pool,
-    /// How many numbers the vertex shader of a pair passes on; only for
-    /// devices without rendering hardware.
-    varyings: Known<PipelineKey, Pair<u32>>,
     raster_memory: u64,
     last_upload: Mutex<Option<Fence>>,
 }
@@ -54,19 +51,15 @@ pub(crate) struct Compiled {
     pub parameters: Arc<[Parameter]>,
 }
 
-/// A compiled pair of shaders.
+/// A pair of shaders that suit each other.
 #[derive(Clone)]
-struct Pair<T> {
-    compiled: T,
+pub(crate) struct Pair {
+    /// Compiled together, if the device has hardware that draws.
+    pub pipeline: Option<Arc<dyn Program>>,
+    /// How many numbers the vertex shader passes on.
+    pub varyings: u32,
     vertex: Arc<[Parameter]>,
     fragment: Arc<[Parameter]>,
-}
-
-impl<T> Pair<T> {
-    fn check(&self, vertex: &Invocation, fragment: &Invocation) -> Result<()> {
-        vertex.check_parameters(&self.vertex)?;
-        fragment.check_parameters(&self.fragment)
-    }
 }
 
 /// A processor or GPU that runs kernels. Clones are the same device; it can be
@@ -121,28 +114,39 @@ impl Device {
     }
 
     /// Opens the best device, or the best one of the backend named by the
-    /// environment variable `MIBRI_BACKEND`, if that is not empty.
+    /// environment variable `MIBRI_BACKEND`, if that is not empty. One that does not open
+    /// is passed over: [`info`](Self::info) tells which one it became.
     pub fn new() -> Result<Self> {
         Self::with_options(DeviceOptions::default())
     }
 
-    /// The same with options.
+    /// The same with options. GPUs that could run no kernel with these
+    /// [`engines`](DeviceOptions::engines) are passed over, too. If no device opens, the
+    /// error is that of the best one.
     pub fn with_options(options: DeviceOptions) -> Result<Self> {
         let mut devices = Self::list();
-        let mut result = Err(Error::Unavailable("no device was found".to_owned()));
+        let mut missing = Error::Unavailable("no device was found".to_owned());
         if let Some(name) = std::env::var_os("MIBRI_BACKEND").filter(|name| !name.is_empty()) {
             let backend = name.to_str().and_then(BackendKind::from_name);
             let backend = backend.ok_or_else(|| Error::Invalid(format!("MIBRI_BACKEND names no backend: {name:?}")))?;
             devices.retain(|info| info.backend == backend);
-            result = Err(Error::Unavailable(format!("no {backend} device was found, which MIBRI_BACKEND asks for")));
+            missing = Error::Unavailable(format!("no {backend} device was found, which MIBRI_BACKEND asks for"));
         }
-        for info in devices {
-            result = Self::open(&info, options.clone());
-            if result.is_ok() {
-                break;
+        // (Of processors, their backend knows more: it opens where it can run something.)
+        let runs_something = |info: &DeviceInfo| info.backend == BackendKind::CPU || options.gives_code();
+        if !devices.is_empty() && !devices.iter().any(runs_something) {
+            let engines = options.engines;
+            missing =
+                Error::Unavailable(format!("no device that was found runs kernels with these engines: {engines}"));
+        }
+        let mut refused = None;
+        for info in devices.iter().filter(|info| runs_something(info)) {
+            match Self::open(info, options.clone()) {
+                Ok(device) => return Ok(device),
+                Err(error) => _ = refused.get_or_insert(error),
             }
         }
-        result
+        Err(refused.unwrap_or(missing))
     }
 
     /// Opens the first device of a backend.
@@ -163,7 +167,7 @@ impl Device {
     ///
     /// # Safety
     ///
-    /// Every kernel run on the device must stay inside of the buffers and
+    /// Every kernel and shader run on the device must stay inside of the buffers and
     /// arrays it is given.
     pub unsafe fn open_unchecked(info: &DeviceInfo, options: DeviceOptions) -> Result<Self> {
         // SAFETY: Mibri's own backends do what they should.
@@ -185,11 +189,10 @@ impl Device {
             activity,
             queue,
             programs: Known::new(options.kept_programs),
-            pipelines: Known::new(options.kept_programs),
+            pairs: Known::new(options.kept_programs),
             staging: Pool::new(MemoryLocation::DeviceWrite, 1 << 14, Buffer::<u8>::PIECE * 4),
             results: Pool::new(MemoryLocation::HostRead, 1 << 16, Buffer::<u8>::PIECE * 2),
             scratch: Pool::new(MemoryLocation::Device, 1 << 12, options.kept_memory),
-            varyings: Known::new(options.kept_programs),
             raster_memory: options.raster_memory,
             last_upload: Mutex::default(),
         })))
@@ -260,8 +263,8 @@ impl Device {
     ///
     /// # Safety
     ///
-    /// The memory must stay valid until the buffer, its clones and the work
-    /// using them are gone, and the host must not touch what the device
+    /// The memory must stay valid until the buffer and its clones are gone and the work
+    /// using them was waited for ([`Fence::wait`], [`wait`](Self::wait)). The host must not touch what the device
     /// writes, or write what it reads, while such work runs. A kernel must not
     /// write to memory that is read-only for the host. Memory that is imported
     /// twice is two buffers to Mibri: work on one does not wait for work on the
@@ -324,6 +327,9 @@ impl Device {
     }
 
     /// Waits for everything submitted to the device's own queue.
+    ///
+    /// Gives the first failure of such work since the last call, also if a fence or a
+    /// buffer has told it before.
     pub fn wait(&self) -> Result<()> {
         let result = self.0.queue.wait_all();
         self.0.backend.settle();
@@ -364,12 +370,8 @@ impl Device {
     fn check_kernel(&self, kernel: &Kernel) -> Result<()> {
         let info = self.info();
         let fail = |message: String| Err(Error::Kernel(format!("{}: {message}", kernel.name)));
-        // Vulkan's kernels hold a `bool` as a whole word, and so a half that the device cannot
-        // compute with.
-        let is_word = |scalar: Scalar| {
-            info.backend == BackendKind::Vulkan && (scalar == Scalar::Bool || (scalar == Scalar::F16 && !info.float16))
-        };
-        let size = kernel.shared_size_with(&|scalar| if is_word(scalar) { 4 } else { scalar.size() });
+        let words = self.0.backend.target().shared_words;
+        let size = kernel.shared_size_with(&|scalar| if words.contains(&scalar) { 4 } else { scalar.size() });
         if size > info.max_shared_memory as u64 {
             let most = info.max_shared_memory;
             return fail(format!("{size} bytes of shared memory; {} allows {most}", info.name));
@@ -403,48 +405,30 @@ impl Device {
         Ok(())
     }
 
-    pub(crate) fn pipeline(
-        &self,
-        vertex: &Invocation,
-        fragment: &Invocation,
-        state: &PipelineState,
-    ) -> Result<Arc<dyn Program>> {
-        self.pair(&self.0.pipelines, vertex, fragment, state, |vertex, fragment| {
-            self.with_room(|| self.0.backend.pipeline(vertex, fragment, state))
-        })
-    }
-
     /// Builds and checks two shaders, then compiles them, unless that is done
     /// already.
-    fn pair<T: Clone>(
-        &self,
-        known: &Known<PipelineKey, Pair<T>>,
-        vertex: &Invocation,
-        fragment: &Invocation,
-        state: &PipelineState,
-        compile: impl FnOnce(&Kernel, &Kernel) -> Result<T>,
-    ) -> Result<T> {
+    pub(crate) fn pair(&self, vertex: &Invocation, fragment: &Invocation, state: &PipelineState) -> Result<Pair> {
         let key = (vertex.key.clone(), fragment.key.clone(), state.clone());
-        let pair = known.get_or_make(&key, || {
+        let pair = self.0.pairs.get_or_make(&key, || {
             let target = self.0.backend.target();
             let (vertex, fragment) = (vertex.build(target)?, fragment.build(target)?);
             self.check_kernel(&vertex)?;
             self.check_kernel(&fragment)?;
             state.check(&vertex, &fragment)?;
-            let compiled = compile(&vertex, &fragment)?;
-            Ok(Pair { compiled, vertex: vertex.parameters.into(), fragment: fragment.parameters.into() })
+            // (Without such hardware, `Rasterizer` makes the shaders a part of its kernels.)
+            let pipeline = (target.textures == TextureModel::Hardware)
+                .then(|| self.with_room(|| self.0.backend.pipeline(&vertex, &fragment, state)))
+                .transpose()?;
+            Ok(Pair {
+                pipeline,
+                varyings: vertex.interface.varyings.len() as u32,
+                vertex: vertex.parameters.into(),
+                fragment: fragment.parameters.into(),
+            })
         })?;
-        pair.check(vertex, fragment)?;
-        Ok(pair.compiled)
-    }
-
-    /// Checks a pair of shaders that is drawn with by [`Rasterizer`], and
-    /// gives how many numbers the vertex shader passes on.
-    ///
-    /// [`Rasterizer`]: crate::raster::Rasterizer
-    pub(crate) fn varyings(&self, vertex: &Invocation, fragment: &Invocation, state: &PipelineState) -> Result<u32> {
-        let count = |vertex: &Kernel, _: &Kernel| Ok(vertex.interface.varyings.len() as u32);
-        self.pair(&self.0.varyings, vertex, fragment, state, count)
+        vertex.check_parameters(&pair.vertex)?;
+        fragment.check_parameters(&pair.fragment)?;
+        Ok(pair)
     }
 
     pub(crate) fn raster_memory(&self) -> u64 {
@@ -507,7 +491,8 @@ impl DeviceQueue {
         Commands::new(&self.device, self.queue.clone())
     }
 
-    /// Waits for everything submitted to this queue.
+    /// Waits for everything submitted to this queue, and reports its failures as
+    /// [`Device::wait`] does those of the device's own queue.
     pub fn wait(&self) -> Result<()> {
         let result = self.queue.wait_all();
         self.device.0.backend.settle();

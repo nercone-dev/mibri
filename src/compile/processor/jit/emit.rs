@@ -6,20 +6,19 @@ mod host;
 mod masks;
 mod memory;
 mod subgroup;
-mod uses;
 mod values;
 
 use super::super::Frame;
 use super::super::analysis::{Analysis, Shape};
 use super::super::tile::ProcessorTile;
+use super::super::uses::{Span, Uses};
 use super::JITCode;
 use crate::ir::*;
 use cranelift_codegen::ir::{Block as Label, Endianness, InstBuilder, MemFlagsData, StackSlot, Type, Value, types};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem::offset_of;
-use uses::{Span, Uses};
 
 /// How a value is held. Integers of up to 32 bits are extended to 32 bits as
 /// their type says, `F16` is held as `F32`, and a `Bool` is a byte if uniform
@@ -57,8 +56,6 @@ pub(super) struct Emitter<'a, 'b> {
     lanes: u32,
     b: FunctionBuilder<'b>,
     call: CallConv,
-    definitions: Vec<Option<Op>>,
-    used: HashSet<ValueID>,
     values: Vec<Option<Data>>,
     locals: Vec<LocalSlot>,
     shared: Vec<u32>,
@@ -77,7 +74,7 @@ pub(super) struct Emitter<'a, 'b> {
     /// each variable, so that new ones each time took gigabytes.
     spare: HashMap<Type, Vec<Variable>>,
     types: HashMap<u32, Type>,
-    uses: Uses,
+    uses: Uses<'a>,
     /// When variables are needed. Always if they are not here.
     spans: HashMap<u32, Span>,
     offsets: HashMap<u32, u32>,
@@ -149,8 +146,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
             lanes,
             b,
             call: config.default_call_conv,
-            definitions: vec![None; kernel.values.len()],
-            used: HashSet::new(),
             values: vec![None; kernel.values.len()],
             locals: Vec::new(),
             shared,
@@ -176,7 +171,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
             parameters,
             lookup: None,
         };
-        emitter.collect(&kernel.body);
         let start = emitter.b.create_block();
         let dispatch = emitter.b.create_block();
         emitter.b.ins().jump(dispatch, &[]);
@@ -198,23 +192,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
         emitter.b.seal_all_blocks();
         emitter.b.finalize(config);
         emitter.context_size
-    }
-
-    /// Notes what is computed how, and what is used.
-    fn collect(&mut self, block: &Block) {
-        for statement in block {
-            let mut operands = Vec::new();
-            statement.collect_operands(&mut operands);
-            self.used.extend(operands);
-            match statement {
-                Statement::Let(id, op) => self.definitions[id.0 as usize] = Some(*op),
-                Statement::While { condition, .. } => {
-                    self.used.insert(*condition);
-                }
-                _ => {}
-            }
-            statement.blocks().into_iter().flatten().for_each(|b| self.collect(b));
-        }
     }
 
     fn scalar_type(scalar: Scalar) -> Type {

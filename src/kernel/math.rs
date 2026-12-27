@@ -435,8 +435,9 @@ impl<T: Real> Expr<T> {
 }
 
 impl<T: Float> Expr<T> {
-    /// `self * (1 - t) + other * t`, which is exactly one of them where `t` is 0 or 1. In
-    /// between it is rounded, also if both are the same.
+    /// `self * (1 - t) + other * t`. For finite numbers that is exactly one of them where `t`
+    /// is 0 or 1; an infinity gives NaN there. In between it is rounded, also if both are the
+    /// same.
     pub fn mix(self, other: impl IntoValue<T>, t: impl IntoValue<T>) -> Self {
         let t = t.into_value();
         self * (T::from_f64(1.0).constant() - t) + other.into_value() * t

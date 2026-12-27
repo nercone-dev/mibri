@@ -48,12 +48,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let place = self.b.ins().iadd_imm_s(self.arguments, *offset as i64);
                 return Data::Uniform(self.load_scalar(scalar, place));
             }
-            Op::AddressOf(index) => {
-                return match self.parameters[*index as usize] {
-                    Some(pointer) => Data::Uniform(pointer),
-                    None => unreachable!("the parameter is a buffer"),
-                };
-            }
             Op::Subgroup(op @ (SubgroupOp::ExclusiveAdd | SubgroupOp::InclusiveAdd), a) => {
                 let parts = self.varying(*a);
                 return Data::Varying(self.scan(*op, scalar, &parts));
@@ -185,12 +179,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Op::Cast(a) => {
                 let from = self.kernel.scalar(*a);
                 let mut operand = self.operand(width, *a);
-                if from == Scalar::F16 && !self.is_rounded(*a) {
+                if from == Scalar::F16 && !self.uses.is_rounded(*a) {
                     operand = operand.iter().map(|value| self.round_half(width, *value)).collect();
                 }
                 // Numbers with a sign become floats at once on every processor,
                 // those without in eight steps on x86.
-                let from = if from == Scalar::U32 && self.is_below_sign(*a, 4) { Scalar::I32 } else { from };
+                let from = if from == Scalar::U32 && self.uses.is_below_sign(*a, 4) { Scalar::I32 } else { from };
                 self.cast(width, from, scalar, &operand)
             }
             Op::Bitcast(a) => {
@@ -343,7 +337,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let host = match (op, scalar) {
             (BinaryOp::Rem, Scalar::F64) => Some(Host::rem64 as *const ()),
             (BinaryOp::Rem, s) if s.is_float() => Some(Host::rem32 as *const ()),
-            (BinaryOp::Pow, _) => Some(Host::pow as *const ()),
             (BinaryOp::Atan2, _) => Some(Host::atan2 as *const ()),
             _ => None,
         };
@@ -353,7 +346,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let one_by_one = match op {
             BinaryOp::Div | BinaryOp::Rem => scalar.is_integer(),
             BinaryOp::Shl | BinaryOp::Shr => true,
-            BinaryOp::Min | BinaryOp::Max => scalar.is_integer() && Self::is_wide(scalar),
             _ => false,
         };
         if one_by_one && width == Width::Vector {
@@ -423,7 +415,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let high = self.shuffle_bytes(halves[0][0], halves[0][1], &bytes);
                 self.retype(high, types::I32X4)
             }
-            BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("these are functions of the host"),
+            BinaryOp::Atan2 => unreachable!("a function of the host"),
         };
         self.wrap(scalar, result)
     }
@@ -494,27 +486,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
         narrowed.collect()
     }
 
-    /// Whether a `U32` is known to be the same number as an `I32`.
-    fn is_below_sign(&self, id: ValueID, depth: u32) -> bool {
-        match self.definitions[id.0 as usize] {
-            Some(Op::Constant(constant)) => constant.bits as u32 <= i32::MAX as u32,
-            Some(Op::Cast(a)) => matches!(self.kernel.scalar(a), Scalar::Bool | Scalar::U8 | Scalar::U16),
-            Some(Op::Binary(BinaryOp::And, a, b)) if depth > 0 => {
-                self.is_below_sign(a, depth - 1) || self.is_below_sign(b, depth - 1)
-            }
-            Some(Op::Binary(BinaryOp::Or, a, b)) if depth > 0 => {
-                self.is_below_sign(a, depth - 1) && self.is_below_sign(b, depth - 1)
-            }
-            Some(Op::Binary(BinaryOp::Shr, _, by)) => {
-                matches!(self.definitions[by.0 as usize], Some(Op::Constant(by)) if !(by.bits as u32).is_multiple_of(32))
-            }
-            _ => false,
-        }
-    }
-
     /// Whether all bytes of a `U32` are known to be below 128.
     fn has_small_bytes(&self, id: ValueID, depth: u32) -> bool {
-        match self.definitions[id.0 as usize] {
+        match self.uses.definition(id).copied() {
             Some(Op::Constant(constant)) => constant.bits as u32 & 0x8080_8080 == 0,
             Some(Op::Binary(BinaryOp::And, a, b)) if depth > 0 => {
                 self.has_small_bytes(a, depth - 1) || self.has_small_bytes(b, depth - 1)

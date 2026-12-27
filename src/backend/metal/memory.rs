@@ -2,7 +2,7 @@
 
 use super::super::{Allocation, SamplerObject, Slots, TextureObject};
 use super::Object;
-use super::context::{Context, Pooled};
+use super::context::Context;
 use crate::buffer::MemoryLocation;
 use crate::device::Lock;
 use crate::error::{Error, Result};
@@ -33,7 +33,7 @@ impl Allocation for MetalAllocation {
     }
 
     fn mapped(&self) -> Option<NonNull<u8>> {
-        (self.buffer.storageMode() == MTLStorageMode::Shared).then(|| self.buffer.contents().cast())
+        Some(self.buffer.contents().cast())
     }
 
     fn location(&self) -> MemoryLocation {
@@ -118,7 +118,7 @@ impl TextureObject for MetalTexture {
 }
 
 pub(super) struct MetalSampler {
-    pub(super) _sampler: Pooled<Object<dyn MTLSamplerState>>,
+    pub(super) _sampler: Object<dyn MTLSamplerState>,
     pub(super) place: TablePlace,
 }
 

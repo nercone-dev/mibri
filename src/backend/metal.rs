@@ -17,7 +17,7 @@ use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
 use crate::render::{BlendFactor, DepthCompare, PipelineState};
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
-use context::{Context, MetalProgram, Pooled};
+use context::{Context, MetalProgram};
 use memory::{MetalAllocation, MetalSampler, MetalTexture, Table, TablePlace};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -73,15 +73,15 @@ impl MetalBackend {
     }
 
     fn describe(index: usize, device: &ProtocolObject<dyn MTLDevice>) -> DeviceInfo {
-        let unified = device.hasUnifiedMemory();
         let size = device.maxThreadsPerThreadgroup();
         DeviceInfo {
             backend: BackendKind::Metal,
             index,
             name: device.name().to_string(),
-            kind: if unified { DeviceKind::Integrated } else { DeviceKind::Discrete },
+            // (All GPUs of the families that are supported share the memory of the host.)
+            kind: DeviceKind::Integrated,
             memory: device.recommendedMaxWorkingSetSize(),
-            unified_memory: unified,
+            unified_memory: true,
             subgroup_size: Self::LANES,
             max_workgroup_invocations: size.width.min(1024) as u32,
             max_shared_memory: device.maxThreadgroupMemoryLength() as u32,
@@ -116,7 +116,7 @@ impl MetalBackend {
                 tools: OnceLock::new(),
                 listener: MTLSharedEventListener::new(),
                 supply: Supply::new(format, options),
-                device: Pooled::new(device),
+                device,
             };
             Ok(Arc::new(Self { context: Arc::new(context), info, target }))
         })
@@ -218,14 +218,9 @@ impl Backend for MetalBackend {
             if size > self.info.max_allocation {
                 return Err(Error::OutOfMemory { bytes: size });
             }
-            let options = if self.info.unified_memory || location != MemoryLocation::Device {
-                MTLResourceOptions::StorageModeShared
-            } else {
-                MTLResourceOptions::StorageModePrivate
-            };
             // Kernels read small elements as part of whole words.
             let bytes = (size as usize).next_multiple_of(16);
-            let buffer = self.context.device.newBufferWithLength_options(bytes, options);
+            let buffer = self.context.device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared);
             let buffer = buffer.ok_or(Error::OutOfMemory { bytes: size })?;
             Ok(Arc::new(MetalAllocation { buffer, location, size }) as Arc<dyn Allocation>)
         })
@@ -255,11 +250,11 @@ impl Backend for MetalBackend {
     fn memory(&self) -> Result<MemoryStatus> {
         let device = &self.context.device;
         let total = device.recommendedMaxWorkingSetSize();
-        // Metal tells what this program holds. What others hold is seen where
-        // they share the memory with the device.
+        // Metal tells what this program holds. What others hold is seen in the memory of the
+        // host, which is the same.
         let own = total.saturating_sub(device.currentAllocatedSize() as u64);
-        let host = MemoryStatus::of_host().filter(|_| self.info.unified_memory);
-        Ok(MemoryStatus { total, available: host.map_or(own, |host| host.available.min(own)) })
+        let host = MemoryStatus::of_host().map_or(own, |host| host.available);
+        Ok(MemoryStatus { total, available: host.min(own) })
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
@@ -283,7 +278,7 @@ impl Backend for MetalBackend {
             if needs_lanes && pipeline.threadExecutionWidth() != Self::LANES as usize {
                 return refuse(format!("its subgroups have {} lanes", pipeline.threadExecutionWidth()));
             }
-            Ok(Arc::new(MetalProgram::Compute(Pooled::new(pipeline))) as Arc<dyn Program>)
+            Ok(Arc::new(MetalProgram::Compute(pipeline)) as Arc<dyn Program>)
         })
     }
 
@@ -375,7 +370,7 @@ impl Backend for MetalBackend {
             let object = self.context.device.newSamplerStateWithDescriptor(&descriptor);
             let object = object.ok_or_else(|| Context::failed("no sampler could be made"))?;
             let place = TablePlace::new(&self.context, |context| &context.samplers, object.gpuResourceID())?;
-            Ok(Arc::new(MetalSampler { _sampler: Pooled::new(object), place }) as Arc<dyn SamplerObject>)
+            Ok(Arc::new(MetalSampler { _sampler: object, place }) as Arc<dyn SamplerObject>)
         })
     }
 
@@ -406,7 +401,7 @@ impl Backend for MetalBackend {
                 self.context.device.newRenderPipelineStateWithDescriptor_error(&descriptor).map_err(|error| {
                     Error::Compile { backend: BackendKind::Metal, kernel: name, message: Context::message(&error) }
                 })?;
-            let (pipeline, depth) = (Pooled::new(pipeline), Pooled::new(self.depth_state(state)?));
+            let depth = self.depth_state(state)?;
             Ok(Arc::new(MetalProgram::Render { pipeline, depth, state: state.clone() }) as Arc<dyn Program>)
         })
     }

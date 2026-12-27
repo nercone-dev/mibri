@@ -344,7 +344,8 @@ impl<'a> SPIRVWriter<'a> {
             Stage::Fragment => self.fragment_interface(),
         }
         if self.block(&kernel.body) {
-            self.leave();
+            self.give_outputs();
+            self.act(Code::Return, &[]);
         }
         self.act(Code::FunctionEnd, &[]);
         // The start of the function goes before what was written so far.

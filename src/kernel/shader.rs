@@ -249,7 +249,8 @@ impl<V: Staged> VertexOutput for (Vector<Expr<f32>, 4>, V) {
     }
 }
 
-/// What a fragment shader can give: a colour, or a tuple of one per target.
+/// What a fragment shader can give: a colour, a tuple of one per target, or nothing where a
+/// pass only has a depth.
 pub trait Colors {
     /// Records the value as the result of the shader.
     fn finish(self);
@@ -260,6 +261,10 @@ impl Colors for Vector<Expr<f32>, 4> {
         let color = Shader::output(self);
         Builder::with(|b| b.interface().colors.push(color));
     }
+}
+
+impl Colors for () {
+    fn finish(self) {}
 }
 
 macro_rules! color_tuples {

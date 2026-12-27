@@ -65,7 +65,7 @@ impl<'a> SPIRVWriter<'a> {
                 }
             }
             Statement::Return => {
-                self.leave();
+                self.act(Code::Return, &[]);
                 return false;
             }
             Statement::Discard => self.demote(),

@@ -752,3 +752,123 @@ fn constants_of_doubles_need_no_doubles() {
         assert_eq!(values.read().unwrap(), [2.0]);
     });
 }
+
+mod shapes {
+    use mibri::prelude::*;
+
+    /// Only this name leaves the module with it.
+    #[derive(Clone, Copy, Debug, PartialEq, KernelType)]
+    #[repr(C)]
+    pub struct Span {
+        pub start: u32,
+        pub length: u32,
+    }
+}
+
+use shapes::Span as Piece;
+
+#[kernel]
+fn spans(out: &mut [Piece]) {
+    let i = Global::id().x;
+    let first = Piece { start: i, length: 1 };
+    out[i] = Piece { length: first.start + 2, ..first };
+}
+
+#[test]
+fn structures_need_no_other_name() {
+    Devices::each(|device| {
+        let out = device.buffer::<Piece>(2).unwrap();
+        device.run(spans(&out), 2).unwrap();
+        assert_eq!(out.read().unwrap(), [Piece { start: 0, length: 2 }, Piece { start: 1, length: 3 }]);
+    });
+}
+
+#[kernel]
+fn large_literals(out: &mut [u64], halves: &mut [f16], #[constant] number: f64, #[constant] step: Option<u32>) {
+    out[0] = 3_000_000_000 as u64;
+    out[1] = 0xFFFF_FFFF_FFFF as u64;
+    // No such element.
+    out[3_000_000_000] = 1;
+    if let Some(step) = host!(step) {
+        out[2] = step as u64;
+    }
+    halves[0] = number as f16;
+}
+
+/// Literals have the type they are cast to, and conversions to halves round once.
+#[test]
+fn constants_are_what_they_are_in_rust() {
+    // A little more than the middle of two halves: by way of an `f32` it is the middle.
+    let number = 1.0 + 2f64.powi(-11) + 2f64.powi(-40);
+    Devices::each(|device| {
+        let (out, halves) = (device.buffer_from(&[0u64; 3]).unwrap(), device.buffer::<f16>(1).unwrap());
+        device.run(large_literals(&out, &halves, number, Some(7)), 1).unwrap();
+        assert_eq!(out.read().unwrap(), [3_000_000_000, 0xFFFF_FFFF_FFFF, 7]);
+        assert_eq!(halves.read().unwrap()[0].to_bits(), 0x3C01);
+    });
+}
+
+#[kernel(workgroup = 8)]
+fn known_limits(bytes: &[u8], out: &mut [u32]) {
+    let counts = Group::shared::<u32>(256);
+    counts[Local::index()].atomic_store(0);
+    Group::barrier();
+    counts[bytes[Local::index()] as u32].atomic_add(1);
+    let mut table = [0u32; 16];
+    for k in (0..16).rev() {
+        table[k] = k;
+    }
+    for k in (0..16).step_by(3) {
+        table[k] = 0;
+    }
+    Group::barrier();
+    let i = Local::index();
+    out[Global::id().x] = table[i] + counts[i] * 100;
+}
+
+#[test]
+fn indices_come_from_loops_and_small_integers() {
+    Devices::each(|device| {
+        let (bytes, out) = (device.buffer_from(&[3u8; 8]).unwrap(), device.buffer::<u32>(8).unwrap());
+        device.run(known_limits(&bytes, &out), 8).unwrap();
+        let expected: Vec<u32> =
+            (0..8).map(|i| if i % 3 == 0 { 0 } else { i } + if i == 3 { 800 } else { 0 }).collect();
+        assert_eq!(out.read().unwrap(), expected);
+    });
+}
+
+struct Settings {
+    x: Option<u32>,
+    list: [Option<u32>; 2],
+}
+
+/// Named as code that the macros write could be.
+#[derive(Clone, Copy, Debug, PartialEq, KernelType)]
+#[repr(C)]
+struct Counterpart {
+    value: i64,
+}
+
+#[kernel]
+fn of_the_host(out: &mut [Counterpart], #[constant] first: Option<u32>, #[constant] second: Option<u32>) {
+    let settings = host!(Settings { x: first, list: [None, second] });
+    if let Some(x) = settings.x {
+        out[0] = Counterpart { value: x as i64 };
+    }
+    if let Some(x) = settings.list[1]
+        && host!(settings.x) == Some(4)
+    {
+        out[1] = Counterpart { value: x as i64 };
+    }
+    out[2] = Counterpart { value: -9_223_372_036_854_775_808 as i64 };
+}
+
+#[test]
+fn conditions_on_the_host_are_plain_rust() {
+    Devices::each(|device| {
+        let out = device.buffer_from(&[Counterpart { value: 0 }; 3]).unwrap();
+        device.run(of_the_host(&out, Some(4), Some(5)), 1).unwrap();
+        let found: Vec<i64> = out.read().unwrap().iter().map(|element| element.value).collect();
+        assert_eq!(found, [4, 5, i64::MIN]);
+    });
+}

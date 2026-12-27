@@ -21,9 +21,10 @@ mod values;
 use super::super::ProcessorProgram;
 use super::super::analysis::Analysis;
 use super::super::tile::ProcessorTile;
+use super::super::uses::{Span, Uses};
 use crate::ir::*;
 use indices::Indices;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// A function that runs a kernel.
@@ -113,8 +114,7 @@ pub struct RustWriter<'a> {
     kernel: &'a Kernel,
     analysis: Analysis<'a>,
     lanes: u32,
-    definitions: Vec<Option<Op>>,
-    used: HashSet<ValueID>,
+    uses: Uses<'a>,
     indices: HashSet<ValueID>,
     values: Vec<Option<Data>>,
     locals: Vec<LocalSlot>,
@@ -135,6 +135,9 @@ pub struct RustWriter<'a> {
     /// What the machine has to keep at a barrier, of what the current statement
     /// can see.
     scope: Vec<Variable>,
+    /// Where those of the scope that are values or variables of the kernel are needed. (All
+    /// others are, everywhere.)
+    spans: HashMap<String, Span>,
     /// Offsets in the context of what was kept.
     kept: Vec<(String, u32)>,
     context_size: u32,
@@ -170,8 +173,7 @@ impl<'a> RustWriter<'a> {
         let mut writer = Self {
             kernel,
             lanes,
-            definitions: vec![None; kernel.values.len()],
-            used: HashSet::new(),
+            uses: Uses::of(kernel),
             indices: Indices::of(kernel),
             values: vec![None; kernel.values.len()],
             locals: Vec::new(),
@@ -183,6 +185,7 @@ impl<'a> RustWriter<'a> {
             active: None,
             is_machine: has_barriers,
             scope: Vec::new(),
+            spans: HashMap::new(),
             kept: Vec::new(),
             context_size: Self::SINK,
             declarations: String::new(),
@@ -194,7 +197,6 @@ impl<'a> RustWriter<'a> {
             depth: 1,
             analysis,
         };
-        writer.collect(&kernel.body);
         writer.declare();
         if writer.block(&kernel.body) {
             writer.line("return 0;");
@@ -218,8 +220,8 @@ impl<'a> RustWriter<'a> {
                 let _ = writeln!(text, "    let p{index} = Memory::read::<u64>(arguments + {offset});");
             }
         }
-        // (Also if no barrier can be reached: then there is one part.)
-        if self.declarations.is_empty() {
+        // (If no barrier can be reached, there is one part, which may be written as a machine.)
+        if self.declarations.is_empty() && self.parts.len() == 1 {
             text += &self.code;
         } else {
             self.parts[self.part] = std::mem::take(&mut self.code);
@@ -234,23 +236,6 @@ impl<'a> RustWriter<'a> {
         text
     }
 
-    /// Notes what is computed how, and what is used.
-    fn collect(&mut self, block: &Block) {
-        for statement in block {
-            let mut operands = Vec::new();
-            statement.collect_operands(&mut operands);
-            self.used.extend(operands);
-            match statement {
-                Statement::Let(id, op) => self.definitions[id.0 as usize] = Some(*op),
-                Statement::While { condition, .. } => {
-                    self.used.insert(*condition);
-                }
-                _ => {}
-            }
-            statement.blocks().into_iter().flatten().for_each(|b| self.collect(b));
-        }
-    }
-
     fn declare(&mut self) {
         for (index, local) in (0..).zip(&self.kernel.locals) {
             let slot = match local.length {
@@ -262,7 +247,9 @@ impl<'a> RustWriter<'a> {
                 None => {
                     let held = Held { scalar: local.scalar, is_row: self.analysis.is_local_varying(LocalID(index)) };
                     let zero = format!("<{}>::default()", self.type_name(held));
-                    LocalSlot::Variable(self.variable(held, &zero))
+                    let variable = self.variable(held, &zero);
+                    self.spans.insert(variable.name.clone(), self.uses.locals[index as usize]);
+                    LocalSlot::Variable(variable)
                 }
             };
             self.locals.push(slot);

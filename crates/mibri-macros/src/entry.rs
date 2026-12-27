@@ -27,7 +27,9 @@ impl Parse for KernelAttributes {
                 return Err(Error::new(name.span(), "expected `workgroup = size`"));
             }
             input.parse::<syn::Token![=]>()?;
-            attributes.workgroup = Some(input.parse()?);
+            if attributes.workgroup.replace(input.parse()?).is_some() {
+                return Err(Error::new(name.span(), "`workgroup` is given twice"));
+            }
             if !input.is_empty() {
                 input.parse::<syn::Token![,]>()?;
             }
@@ -55,10 +57,11 @@ impl Marker {
     /// `#[constant]` would be silent otherwise.
     fn check(attributes: &[Attribute]) -> Result<()> {
         let known = |a: &&Attribute| ["constant", "input", "allow", "expect"].iter().any(|n| a.path().is_ident(n));
-        match attributes.iter().find(|a| !known(a)) {
-            Some(unknown) => Err(Error::new(unknown.span(), "this attribute has no meaning on a parameter")),
-            None => Ok(()),
+        if let Some(unknown) = attributes.iter().find(|a| !known(a)) {
+            return Err(Error::new(unknown.span(), "this attribute has no meaning on a parameter"));
         }
+        let marks = attributes.iter().filter(|a| a.path().is_ident("constant") || a.path().is_ident("input"));
+        marks.into_iter().try_for_each(|mark| mark.meta.require_path_only().map(|_| ()))
     }
 }
 
@@ -78,8 +81,8 @@ impl Entry {
                 "a kernel gives its results through `&mut [T]` parameters",
             ));
         }
-        if stage != Stage::Compute && matches!(signature.output, ReturnType::Default) {
-            return Err(Error::new(signature.span(), "a shader gives a result"));
+        if stage == Stage::Vertex && matches!(signature.output, ReturnType::Default) {
+            return Err(Error::new(signature.span(), "a vertex shader gives a position"));
         }
         Ok(Self { stage, attributes, function })
     }
@@ -135,6 +138,9 @@ impl Entry {
                 let access = if reference.mutability.is_some() { quote!(ReadWrite) } else { quote!(Read) };
                 parameters.extend(quote_spanned!(span=> #ident: &::mibri::Buffer<#element>,));
                 bindings.extend(quote!(#invocation.buffer(#ident, ::mibri::ir::Access::#access);));
+                if reference.mutability.is_none() {
+                    translator.declare_read_only(ident);
+                }
                 declarations.extend(
                     quote!(let #ident = ::mibri::kernel::View::<#element>::parameter(::mibri::ir::Access::#access);),
                 );
@@ -202,7 +208,8 @@ pub fn expand_function(function: syn::ImplItemFn) -> Result<TokenStream> {
     }
     let safety = &sig.safety;
     let result = Translator::result();
-    let mut translator = Translator::new(Return::Function);
+    let has_result = matches!(sig.output, ReturnType::Type(..));
+    let mut translator = Translator::new(if has_result { Return::Function } else { Return::Procedure });
     let mut parameters = TokenStream::new();
     let mut declarations = TokenStream::new();
     for input in &sig.inputs {
@@ -225,9 +232,12 @@ pub fn expand_function(function: syn::ImplItemFn) -> Result<TokenStream> {
         }
         match ty {
             Type::Reference(reference) => match (&*reference.elem, reference.mutability.is_some()) {
-                (Type::Slice(slice), _) => {
+                (Type::Slice(slice), is_mutable) => {
                     let element = &slice.elem;
                     parameters.extend(quote!(#ident: ::mibri::kernel::View<#element>,));
+                    if !is_mutable {
+                        translator.declare_read_only(ident);
+                    }
                 }
                 (ty, true) => {
                     parameters.extend(quote!(#ident: <#ty as ::mibri::kernel::KernelType>::Place,));

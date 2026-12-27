@@ -65,11 +65,12 @@ Every test ran on all of these, on the first five lines also with kernels that w
   build was checked by hand. (Windows also runs the CPU's tests before each release.)
 - The simulators of Apple's systems offer no GPU that Mibri can use: they run on the CPU.
 - Mibri has not run on NVIDIA's own hardware and driver yet: the CUDA backend was tested
-  through [ZLUDA](https://github.com/vosen/ZLUDA), and its programs were given to
-  NVIDIA's own assembler. ZLUDA itself ends the program if a thread waits for a device while
-  its thread-local variables are dropped.
+  through [ZLUDA](https://github.com/vosen/ZLUDA) (v7-preview.28), and its programs were given to
+  NVIDIA's own assembler. Take that version of ZLUDA or a newer one: before v7-preview.27 it ended the program if a
+  thread waited for a device while its thread-local variables were dropped.
 - HIP has not run on Windows. The names of its libraries there are those of AMD's build scripts.
-- Metal libraries that are compiled ahead (`Profile::metal` with Xcode's Metal Toolchain) were not tested yet.
+- Metal libraries that are compiled ahead (`Profile::metal` with Xcode's Metal Toolchain) ran on the Mac, with and without matrix
+  units.
 
 ## Differences
 
@@ -91,14 +92,19 @@ These remain although the source is the same:
 | Rendering | In hardware on Metal and Vulkan, by kernels on CPU, CUDA and HIP. Pixels at the very edge of a triangle can differ |
 | Draws that a buffer describes | On Metal, and on Vulkan devices with `drawIndirectFirstInstance` (`DeviceInfo::indirect_draws`) |
 | Order of invocations | Undefined, and really different |
-| Work after a failure | A fault on a CUDA device makes the driver refuse all later work of the process |
+| Work after a lost device | CUDA, HIP and Metal refuse all later work of the process. With Vulkan the device can be opened again |
 
 Numbers in textures and buffers have the byte order of the host.
 
-Two limits of single backends:
+Limits of single backends:
 
 - Vulkan: do not copy from a render target on one queue while another queue samples it, unless the device has
   `VK_KHR_unified_image_layouts`.
+- Vulkan: devices without `fullDrawIndexUint32`, which are rare, only draw vertices whose indices are below 2^24.
+- HIP: do not run many programs at once on one GPU. One of AMD's GPUs has 4 queues for kernels and 16 for copies, and each process
+  takes up to 6 of them. Beyond that the GPU's own scheduler takes turns, and on the RX 9000 series it may
+  leave a process [without its turn for ever](https://github.com/ROCm/rocm-systems/issues/17484). ROCm's variable
+  `GPU_MAX_HW_QUEUES=1` makes a process take fewer.
 - HIP: atomic operations on host memory (`HostWrite`, `HostRead`) need a computer whose
   PCIe slots pass them on, and those know no sums of `f32`, differences, minimum or maximum. GPUs before the RX 9000
   leave out what is not possible without an error. Let kernels count in memory of the device, and copy the result.

@@ -323,7 +323,6 @@ impl<'a> Writer<'a> {
                 Some(self.number(Operations::held_size(scalar), Operations::held_bits(*constant)))
             }
             Op::Builtin(builtin) => self.builtin(*builtin),
-            Op::AddressOf(index) => Some(self.parameter(*index)),
             Op::LoadLocal { id: local, index: None } if self.lifetimes.keeps(*local, id, self.position) => {
                 Some(self.locals[local.0 as usize])
             }
@@ -433,7 +432,7 @@ impl<'a> Writer<'a> {
                 self.steps.push(Step::Atomic { run, to, mask, place, with });
                 return Ok(());
             }
-            Op::Constant(_) | Op::AddressOf(_) => unreachable!("these are there already"),
+            Op::Constant(_) => unreachable!("it is there already"),
         };
         let from: Vec<_> = from.iter().map(|value| self.value(*value)).collect();
         self.compute(run, to, &from);

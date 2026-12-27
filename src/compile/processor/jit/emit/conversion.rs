@@ -105,17 +105,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.half_value(width, bits)
     }
 
-    /// Whether a half is known to have no more digits than its type.
-    pub(super) fn is_rounded(&self, id: ValueID) -> bool {
-        let definition = self.definitions[id.0 as usize];
-        let is_exact = |op: &Op| {
-            // (Private variables and arrays hold what was computed.)
-            matches!(op, Op::Constant(_) | Op::Argument(_) | Op::Load(_) | Op::LoadShared { .. })
-                || matches!(op, Op::Cast(_) | Op::Bitcast(_))
-        };
-        definition.as_ref().is_some_and(is_exact)
-    }
-
     pub(super) fn reinterpret(&mut self, width: Width, from: Scalar, to: Scalar, value: Value) -> Value {
         match (from, to) {
             (Scalar::F16, _) => {

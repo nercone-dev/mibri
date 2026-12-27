@@ -18,15 +18,23 @@ use std::fmt;
 pub struct ProcessorCode {
     run: unsafe fn(&Frame, u32) -> u32,
     context_size: u32,
+    is_optimized: bool,
 }
 
 impl ProcessorCode {
+    /// `is_optimized` says whether the compiler optimizes the function: otherwise it needs much
+    /// more stack.
+    ///
     /// # Safety
     ///
     /// The function is what [`RustWriter`] wrote for the kernel that it is used
     /// for, and `context_size` what it told.
-    pub const unsafe fn new(run: unsafe fn(&Frame, u32) -> u32, context_size: u32) -> Self {
-        Self { run, context_size }
+    pub const unsafe fn new(run: unsafe fn(&Frame, u32) -> u32, context_size: u32, is_optimized: bool) -> Self {
+        Self { run, context_size, is_optimized }
+    }
+
+    pub(super) const fn is_optimized(&self) -> bool {
+        self.is_optimized
     }
 
     pub(super) const fn context_size(&self) -> u32 {

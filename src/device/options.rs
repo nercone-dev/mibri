@@ -60,6 +60,11 @@ pub struct DeviceOptions {
 }
 
 impl DeviceOptions {
+    /// Whether the driver of a GPU can get the code of any kernel.
+    pub(crate) fn gives_code(&self) -> bool {
+        self.engines.jit || (self.engines.precompiled && !self.precompiled.is_empty())
+    }
+
     /// The threads that the CPU backend uses if nobody says: one for each core,
     /// or, where Mibri cannot tell what a core is (Windows, FreeBSD), as many as
     /// the machine runs at once. The two threads of a core share its vector units,

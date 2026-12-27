@@ -11,7 +11,7 @@ pub enum Shape {
     Varying,
 }
 
-/// Finds out what differs between lanes, and what has to outlive a barrier.
+/// Finds out what differs between lanes.
 pub struct Analysis<'a> {
     kernel: &'a Kernel,
     lanes: u32,
@@ -22,8 +22,6 @@ pub struct Analysis<'a> {
     divergent_loops: HashSet<usize>,
     /// Whether lanes return at different times.
     divergent_return: bool,
-    /// Values used after a barrier that they were computed before.
-    kept: Vec<bool>,
     /// Writes to variables that may change them for all lanes: the others
     /// write them before they read them.
     whole_stores: HashSet<usize>,
@@ -46,7 +44,6 @@ impl<'a> Analysis<'a> {
             varying_locals: kernel.locals.iter().map(|local| local.length.is_some()).collect(),
             divergent_loops: HashSet::new(),
             divergent_return: false,
-            kept: vec![false; kernel.values.len()],
             whole_stores: HashSet::new(),
         };
         // Everything is uniform until shown otherwise; what is shown for one
@@ -62,9 +59,6 @@ impl<'a> Analysis<'a> {
         let mut accesses = HashMap::new();
         Self::count_accesses(&kernel.body, &mut accesses);
         analysis.find_whole_stores(&kernel.body, &accesses);
-        if kernel.contains(&|s| matches!(s, Statement::Barrier)) {
-            Spans::find(kernel, &mut analysis.kept);
-        }
         analysis
     }
 
@@ -164,13 +158,6 @@ impl<'a> Analysis<'a> {
 
     pub fn returns_diverge(&self) -> bool {
         self.divergent_return
-    }
-
-    /// Whether the value must survive a barrier. (The interpreter keeps all of
-    /// them.)
-    #[allow(dead_code)]
-    pub fn is_kept(&self, value: ValueID) -> bool {
-        self.kept[value.0 as usize]
     }
 
     pub fn constant(&self, value: ValueID) -> Option<Constant> {
@@ -331,90 +318,5 @@ impl<'a> Analysis<'a> {
         let mut uniform = true;
         op.operands(&mut |v| uniform &= self.is_uniform(*v));
         if uniform { Shape::Uniform } else { Shape::Varying }
-    }
-}
-
-/// Finds the values that are used after a barrier they were computed before.
-struct Spans {
-    position: u32,
-    /// Where each value was computed.
-    defined: HashMap<ValueID, u32>,
-    barriers: Vec<u32>,
-    /// First and last position of the loops around the current statement; the
-    /// last is not known yet.
-    loops: Vec<u32>,
-    /// Uses of values from outside of the loop that starts there.
-    outer: Vec<(u32, ValueID)>,
-}
-
-impl Spans {
-    fn find(kernel: &Kernel, kept: &mut [bool]) {
-        let mut spans =
-            Self { position: 0, defined: HashMap::new(), barriers: Vec::new(), loops: Vec::new(), outer: Vec::new() };
-        spans.block(&kernel.body, kept);
-    }
-
-    fn used(&mut self, value: ValueID, kept: &mut [bool]) {
-        let Some(defined) = self.defined.get(&value).copied() else { return };
-        if self.barriers.last().is_some_and(|barrier| *barrier > defined) {
-            kept[value.0 as usize] = true;
-        }
-        // In the next round the use comes after every barrier of the loop.
-        for start in self.loops.iter().filter(|start| **start > defined) {
-            self.outer.push((*start, value));
-        }
-    }
-
-    fn block(&mut self, block: &Block, kept: &mut [bool]) {
-        for statement in block {
-            self.position += 1;
-            let mut operands = Vec::new();
-            statement.collect_operands(&mut operands);
-            operands.into_iter().for_each(|v| self.used(v, kept));
-            match statement {
-                Statement::Let(id, _) => {
-                    self.defined.insert(*id, self.position);
-                }
-                Statement::Barrier => self.barriers.push(self.position),
-                Statement::If { then, otherwise, .. } => {
-                    self.block(then, kept);
-                    self.block(otherwise, kept);
-                }
-                Statement::For { index, end, body, .. } => {
-                    self.repeated(kept, |this, kept| {
-                        // The end is compared, and the index raised, in every
-                        // round.
-                        this.used(*end, kept);
-                        this.defined.insert(*index, this.position);
-                        this.position += 1;
-                        this.block(body, kept);
-                        this.used(*index, kept);
-                    });
-                }
-                Statement::While { head, condition, body } => {
-                    self.repeated(kept, |this, kept| {
-                        this.block(head, kept);
-                        this.used(*condition, kept);
-                        this.block(body, kept);
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn repeated(&mut self, kept: &mut [bool], body: impl FnOnce(&mut Self, &mut [bool])) {
-        self.position += 1;
-        let start = self.position;
-        self.loops.push(start);
-        body(self, kept);
-        self.loops.pop();
-        let has_barrier = self.barriers.last().is_some_and(|barrier| *barrier > start);
-        self.outer.retain(|(of, value)| {
-            if *of == start && has_barrier {
-                kept[value.0 as usize] = true;
-            }
-            *of != start
-        });
     }
 }

@@ -1,7 +1,7 @@
 mod target;
 mod values;
 
-pub use target::{Target, TextureModel, TileShape};
+pub use target::{HalfCast, Target, TextureModel, TileShape};
 
 use super::*;
 use crate::atomic::AtomicU64;

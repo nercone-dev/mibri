@@ -39,7 +39,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let flags = Self::flags().with_aligned(true);
         let values = self.varying(value);
         // Lanes that only add to one place do it together.
-        if let (Some((rmw, reduction)), false) = (rmw, op == AtomicOp::Exchange || self.used.contains(&id))
+        if let (Some((rmw, reduction)), false) = (rmw, op == AtomicOp::Exchange || self.uses.is_used(id))
             && let MemoryPlace::Buffer(address) = place
             && let Reach::Same(place, inside) = self.reach(address, scalar.size())
         {
@@ -74,7 +74,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     /// What an atomic operation gives for a lane: zero if it went to the sink.
     fn found(&mut self, id: ValueID, place: Value, old: Value) -> Value {
-        if !self.used.contains(&id) {
+        if !self.uses.is_used(id) {
             return old;
         }
         let missed = self.b.ins().icmp(IntCC::Equal, place, self.context);

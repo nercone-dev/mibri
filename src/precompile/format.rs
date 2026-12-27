@@ -61,7 +61,7 @@ impl Format {
     pub fn write(&self, kernel: &Kernel) -> Result<Vec<u8>, String> {
         // The builder puts others in their place (`Target::own_math`, `Target::reductions`).
         let is_missing = |op: &Op| match (self, op) {
-            (Self::PTX { .. } | Self::SPIRV(_), Op::Binary(BinaryOp::Pow | BinaryOp::Atan2, ..)) => true,
+            (Self::PTX { .. } | Self::SPIRV(_), Op::Binary(BinaryOp::Atan2, ..)) => true,
             (Self::PTX { .. } | Self::SPIRV(_), Op::Binary(BinaryOp::Rem, a, _)) => kernel.scalar(*a).is_float(),
             (Self::PTX { .. } | Self::SPIRV(_), Op::Unary(op, _)) => op.is_transcendental(),
             (Self::HIP { .. }, Op::Subgroup(..)) => true,

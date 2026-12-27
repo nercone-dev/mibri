@@ -509,7 +509,6 @@ impl<'a> CWriter<'a> {
             Op::Constant(constant) => self.literal(*constant),
             Op::Builtin(builtin) => self.builtin(*builtin).to_owned(),
             Op::Argument(offset) => self.argument(*offset, scalar),
-            Op::AddressOf(index) => format!("({})p{index}", self.type_name(Scalar::U64)),
             Op::Unary(op, a) => self.unary(scalar, *op, &self.value(*a)),
             Op::Binary(op, a, b) => self.binary(scalar, *op, &self.value(*a), &self.value(*b)),
             Op::Compare(op, a, b) => {
@@ -717,7 +716,6 @@ impl<'a> CWriter<'a> {
             BinaryOp::Xor => plain("^"),
             BinaryOp::Shl => wrapping("<<"),
             BinaryOp::Shr => plain(">>"),
-            BinaryOp::Pow => call("pow"),
             BinaryOp::Atan2 => call("atan2"),
             BinaryOp::MulHigh if self.metal() => format!("mulhi({a}, {b})"),
             BinaryOp::MulHigh if scalar.is_signed() => format!("(int)(((mibri_long){a} * (mibri_long){b}) >> 32)"),

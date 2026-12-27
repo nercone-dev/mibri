@@ -7,7 +7,7 @@ use mibri::algorithm::{MatMul, Operation, Scan, Sort};
 use mibri::backend::{Allocation, Backend, Backends, Command, Program, QueueObject, TextureObject};
 use mibri::ir::{Kernel, Target};
 use mibri::prelude::*;
-use mibri::{DeviceInfo, DeviceOptions, Error, Fence, MemoryLocation, QueueKind, Result};
+use mibri::{DeviceInfo, DeviceOptions, Error, Fence, MemoryLocation, MemoryStatus, QueueKind, Result};
 use std::any::Any;
 use std::collections::HashSet;
 use std::ptr::NonNull;
@@ -161,6 +161,10 @@ impl Backend for Small {
 
     fn target(&self) -> &Target {
         &self.target
+    }
+
+    fn memory(&self) -> Result<MemoryStatus> {
+        Ok(MemoryStatus { total: self.info.memory, available: self.left.load(Ordering::SeqCst) as u64 })
     }
 
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
@@ -555,5 +559,50 @@ fn failures_stay_with_their_device() {
         assert!(second.wait().is_ok());
         assert!(lost.read().is_err());
         assert!(first.wait().is_err());
+    });
+}
+
+/// Who waited for work has its memory back, without doing anything else.
+#[test]
+fn fences_let_go_of_what_their_work_used() {
+    Devices::each(|device| {
+        let device = Small::device(device, 4 << 20);
+        let left = || device.memory().unwrap().available;
+        let before = left();
+        for _ in 0..100 {
+            let out = device.buffer::<u32>(1).unwrap();
+            let fence = device.run(ones(&out), 1).unwrap();
+            drop(out);
+            // Whoever of them frees it, all of them find it freed.
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        fence.wait().unwrap();
+                        assert_eq!(left(), before);
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// A part of a texture that is copied to a buffer fills the buffer, whatever was lost there.
+#[test]
+fn failures_end_with_a_part_of_a_texture() {
+    Devices::each(|device| {
+        let (device, fail) = Faulty::device(device);
+        let texture = device.texture(TextureDescriptor::new(TextureFormat::R8Unorm, 8, 8)).unwrap();
+        texture.write(0, &[5; 64]).unwrap();
+        let [buffer, copy] = [(); 2].map(|()| device.buffer::<u8>(16).unwrap());
+        fail();
+        let mut commands = device.commands();
+        commands.fill(&buffer, 1).unwrap();
+        commands.submit().unwrap();
+        let mut commands = device.commands();
+        commands.copy_region_to_buffer(&texture, TextureRegion::new(1, 1, 4, 4), &buffer).unwrap();
+        commands.copy(&buffer, &copy).unwrap();
+        commands.submit().unwrap();
+        assert_eq!(copy.read().unwrap(), [5; 16]);
+        assert_eq!(buffer.read().unwrap(), [5; 16]);
     });
 }

@@ -15,4 +15,5 @@ This directory is for people who use Mibri. How Mibri is built, and why, is in
 | [platforms.md](platforms.md) | What each backend needs, what was tested, and where backends differ |
 | [stability.md](stability.md) | What stays the same between versions, and what may change |
 
-Every example of these pages is compiled and run by `cargo test`.
+Every example of these pages is compiled by `cargo test`, and run where the machine that tests can. Only
+those that need a window or a build script are not.

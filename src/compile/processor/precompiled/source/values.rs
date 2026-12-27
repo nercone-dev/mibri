@@ -71,7 +71,8 @@ impl<'a> RustWriter<'a> {
         let name = format!("v{}", id.0);
         if self.is_machine {
             self.declare_variable(&name, held, value);
-            if self.analysis.is_kept(id) {
+            if self.uses.is_kept(id) {
+                self.spans.insert(name.clone(), self.uses.values[id.0 as usize]);
                 self.scope.push(Variable { name: name.clone(), held });
             }
         } else {

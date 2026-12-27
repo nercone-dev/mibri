@@ -57,7 +57,7 @@ impl<'a> RustWriter<'a> {
             }
             Statement::Break | Statement::Continue => return self.leave_loop(matches!(statement, Statement::Break)),
             Statement::Return => return self.leave_function(),
-            Statement::Barrier => self.barrier(),
+            Statement::Barrier => self.barrier(self.uses.barrier(statement)),
             Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard => {
                 unreachable!("kernels with these are refused")
             }
@@ -318,10 +318,15 @@ impl<'a> RustWriter<'a> {
         self.loops.pop();
     }
 
-    /// Leaves the function and lets it be entered again here.
-    fn barrier(&mut self) {
+    /// Leaves the function and lets it be entered again here, at a position of the kernel.
+    /// Only what is read after it goes through the context.
+    fn barrier(&mut self, position: u32) {
         let mut recalled = Vec::new();
         for Variable { name, held } in self.scope.clone() {
+            // (What nobody wrote yet is zero, as is every variable when the function is entered.)
+            if self.spans.get(&name).is_some_and(|span| span.last < position || span.first > position) {
+                continue;
+            }
             let known = self.kept.iter().find(|(kept, _)| *kept == name).map(|(_, offset)| *offset);
             let offset = known.unwrap_or_else(|| {
                 let size = if held.is_row { Self::lane_size(held.scalar) * self.lanes } else { 8 };

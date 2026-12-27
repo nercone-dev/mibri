@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::Builder;
-use crate::device::BackendKind;
 
 impl Builder {
     pub fn constant(&mut self, constant: Constant) -> ValueID {
@@ -317,11 +316,9 @@ impl Builder {
         if let Some(result) = self.constant_of(a).and_then(|a| a.cast(to)) {
             return self.constant(result);
         }
-        match (self.scalar(a), to, self.target.backend) {
-            // These have an instruction that goes all the way.
-            (Scalar::F64, Scalar::F16, BackendKind::HIP) => self.emit(to, Op::Cast(a)),
-            (Scalar::F64, Scalar::F16, BackendKind::Vulkan) => {
-                // Mesa makes NaN of numbers that are too large for `f32`.
+        match (self.scalar(a), to, self.target.halves) {
+            (Scalar::F64, Scalar::F16, HalfCast::Direct) => self.emit(to, Op::Cast(a)),
+            (Scalar::F64, Scalar::F16, HalfCast::Limited) => {
                 // Beyond 65520 all are infinite.
                 let (low, high) = (Constant::float(Scalar::F64, -1.0e5), Constant::float(Scalar::F64, 1.0e5));
                 let (low, high) = (self.constant(low), self.constant(high));
@@ -390,6 +387,12 @@ impl Builder {
                 _ => u32::MAX,
             },
             Some(Op::Select(_, a, b)) => of(a).max(of(b)),
+            Some(Op::Cast(a)) => match self.scalar(a) {
+                Scalar::Bool => 1,
+                Scalar::U8 => u8::MAX.into(),
+                Scalar::U16 => u16::MAX.into(),
+                _ => u32::MAX,
+            },
             _ => u32::MAX,
         }
     }
@@ -425,5 +428,39 @@ impl Builder {
         let last = self.binary(BinaryOp::Div, before, width);
         let whole = self.binary(BinaryOp::Add, last, one);
         self.select(indirect, count, whole)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{Expr, Flow, Global, Variable, View};
+    use crate::precompile::Profile;
+
+    /// What is known of indices, so that they need not be compared: `limits` are those of values.
+    fn check(describe: impl Fn(&dyn Fn(ValueID, u32))) {
+        let target = Profile::metal(false).target;
+        let expect = |value: ValueID, limit: u32| {
+            assert_eq!(Builder::with(|b| b.maximum(value)), limit);
+        };
+        Builder::build("limits", Stage::Compute, [1; 3], &target, || describe(&expect)).unwrap();
+    }
+
+    #[test]
+    fn small_integers_and_loops_have_limits() {
+        check(|expect| {
+            let bytes = View::<u8>::parameter(Access::Read);
+            expect(bytes.at(Global::id().x()).get().cast::<u32>().id(), 255);
+            let ranges = [
+                Flow::range::<u32>(0, 16),
+                Flow::range::<u32>(3, 16).rev(),
+                Flow::range::<u32>(0, 16).step_by(3),
+                Flow::range::<u32>(0, 16).step_by(3).rev(),
+            ];
+            for range in ranges {
+                Flow::for_each(range, |i: Expr<u32>| expect(i.id(), 15));
+            }
+            Flow::for_each(Flow::range::<u32>(0, Global::id().x()).rev(), |i| expect(i.id(), u32::MAX));
+        });
     }
 }

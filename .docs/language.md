@@ -21,6 +21,15 @@ these where they can be overloaded. What cannot be overloaded, the macros rewrit
 | `1`, `1.5` | `Language::integer`, `Language::float`, whose type follows from the use |
 | `s.field`, `v.x` on a variable | A part of the `Place`, so that it can be assigned to |
 
+A structure literal takes the type of its counterpart from `KernelType::Value`. Pasting `Value` behind the name was simpler, but
+the name `PairValue` had to be imported then, and nobody could know.
+
+An integer literal that is cast, or is an index, gets that type as its suffix (`Translator::typed_literal`). Rust lets it follow from the use, but
+through `Language::cast` it became an `i32`, for which 3,000,000,000 is too large. The macro checks the range itself, as Rust's lint does not look at what macros
+write: `out[4_294_967_296]` was element 0 for a moment.
+
+The condition of an `if let` is copied as it is, with all it does to values of the host.
+
 A `Condition` is a `bool` or an `Expr<bool>`. With a `bool`, an `if` runs one closure and
 the kernel contains only that branch.
 
@@ -53,6 +62,7 @@ Every operation has one meaning, which translators have to reach on their target
 | `f16` | Rounded when it goes to memory, is converted or reinterpreted. In between, also in variables, a target without `f16` keeps the precision of `f32` |
 | Order of `bool` | `false` is less. The builder makes it of `Not`, `And` and `Or`, because no target compares them |
 | Subgroup operations | All lanes that exist take part |
+| `Return` | Ends the invocation of a compute kernel. Shaders have none: what they give is read at their end, so `Invocation::build` turns `Flow::return_kernel` into a way there (`Builder::contain_exits`) |
 | `Discard` | The pixel is not written, but the invocation goes on, so that derivatives of its neighbours stay right |
 
 Blocks can lie 200 deep (`Target::deepest`). Every step goes through them recursively, and a thread's stack is small,
@@ -60,7 +70,9 @@ above all in a program built without optimization.
 
 The PTX translator forms subgroup operations over the lanes that exist and not over
 `activemask`, which may change when the hardware splits a warp. This is why all lanes
-have to reach them.
+have to reach them. A shuffle to a lane of the same square (`lane ^ 1`, `lane ^ 2`: derivatives) only names the four lanes of
+the square (`PTXWriter::square`): a fragment shader may ask for a derivative, or sample a texture, under a condition that is the same for the
+square but not for the warp. With all lanes in the mask it waited for lanes that never came.
 
 Where a target's `sin`, `exp` or `pow` is missing or differs too much, `Math` has
 polynomials written in the kernel language (`Target::own_math`). The remainder of
@@ -69,7 +81,8 @@ floats is such a function, too. The operation of the representation that they re
 ### Builder
 
 The builder folds constants, simplifies (`x * 1`, `x + 0`), forms `Fma`, and tracks
-upper limits of indices to leave out bounds checks.
+upper limits of indices to leave out bounds checks. Loops give them, also backwards and with steps, and so do conversions from
+small integers.
 
 ### Optimizer
 

@@ -98,10 +98,14 @@ impl Instance {
     #[cfg(feature = "surface")]
     pub(super) fn window_extensions(&self) -> &'static [&'static CStr] {
         const WANTED: [&CStr; 2] = [ash::khr::swapchain::NAME, ash::ext::swapchain_maintenance1::NAME];
-        // (The second one needs these of the instance.)
-        let needed =
-            [ash::khr::surface::NAME, ash::khr::get_surface_capabilities2::NAME, ash::ext::surface_maintenance1::NAME];
-        if needed.iter().all(|name| self.has(name)) { &WANTED } else { &WANTED[..1] }
+        // (Each needs these of the instance.)
+        let has_both =
+            self.has(ash::khr::get_surface_capabilities2::NAME) && self.has(ash::ext::surface_maintenance1::NAME);
+        match (self.has(ash::khr::surface::NAME), has_both) {
+            (false, _) => &[],
+            (true, false) => &WANTED[..1],
+            (true, true) => &WANTED,
+        }
     }
 
     #[cfg(not(feature = "surface"))]

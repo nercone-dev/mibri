@@ -1,7 +1,7 @@
 //! Values as scalars, and as vectors of all lanes.
 
 use super::super::super::analysis::Shape;
-use super::{Data, Emitter, Span, Width};
+use super::{Data, Emitter, Width};
 use crate::ir::*;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 
@@ -92,7 +92,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     pub(super) fn define(&mut self, id: ValueID, data: Data) {
-        let data = if self.analysis.is_kept(id) {
+        let data = if self.uses.is_kept(id) {
             match data {
                 Data::Uniform(value) => Data::Kept(Shape::Uniform, self.variables(&[value])),
                 Data::Linear(value, step) => Data::Kept(Shape::Linear(step), self.variables(&[value])),
@@ -103,8 +103,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             data
         };
         if let Data::Kept(_, variables) = &data {
-            // It is there from now on.
-            let span = Span { first: 0, ..self.uses.values[id.0 as usize] };
+            let span = self.uses.values[id.0 as usize];
             self.spans.extend(variables.iter().map(|variable| (variable.as_u32(), span)));
         }
         self.values[id.0 as usize] = Some(data);
