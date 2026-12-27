@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::ir::{Kernel, Parameter, Stage};
 use crate::kernel::Element;
 use crate::memory::MemoryStatus;
+use crate::precompile::{Precompiled, Profile};
 use crate::program::{Invocation, ProgramKey};
 use crate::render::PipelineState;
 use crate::texture::{Sampler, SamplerDescriptor, Texture, TextureDescriptor};
@@ -73,6 +74,9 @@ pub struct DeviceInfo {
     /// Whether the host and the device use the same memory, so that
     /// [`Buffer::mapped`] works everywhere and copies gain nothing.
     pub unified_memory: bool,
+    /// Lanes of a subgroup. On the CPU backend [`DeviceOptions`] decide:
+    /// [`Device::info`] says how many there are, and [`Device::list`] how many
+    /// there would be without compiled kernels.
     pub subgroup_size: u32,
     /// Most invocations in a workgroup.
     pub max_workgroup_invocations: u32,
@@ -105,12 +109,19 @@ pub struct DeviceOptions {
     /// Threads the CPU backend uses; [`DeviceOptions::usual_threads`] if `None`.
     pub threads: Option<usize>,
     /// Lanes in a subgroup on the CPU backend, a power of two from 4 to 32. If
-    /// `None`, as many as are fastest: 8 for machine code, 32 without it.
+    /// `None`, as many as are fastest: 8 if kernels were compiled with the
+    /// program, 32 if not.
     pub cpu_subgroup_size: Option<u32>,
-    /// Keeps the CPU backend from making machine code: it takes kernels step by
-    /// step instead, which is several times as slow. It does so by itself
-    /// where the processor or the system allows nothing else.
-    pub interpret: bool,
+    /// Kernels that were compiled with the program ([`precompiled!`]). The device
+    /// uses those it finds here. On the CPU backend all others are interpreted
+    /// step by step, which takes many times as long, and the drivers of GPUs
+    /// compile them when they are first used.
+    ///
+    /// [`precompiled!`]: crate::precompiled
+    pub precompiled: Vec<&'static Precompiled>,
+    /// Refuses kernels that are not among [`precompiled`](Self::precompiled), to
+    /// find out about those that the build script does not know.
+    pub require_precompiled: bool,
     /// Turns on the validation layer of Vulkan, where it is installed; other
     /// backends have none. Slow; for finding mistakes in Mibri itself.
     pub validation: bool,
@@ -190,7 +201,8 @@ impl Default for DeviceOptions {
         Self {
             threads: None,
             cpu_subgroup_size: None,
-            interpret: false,
+            precompiled: Vec::new(),
+            require_precompiled: false,
             validation: false,
             raster_memory: 32 << 20,
             kept_memory: 64 << 20,
@@ -474,6 +486,11 @@ impl Device {
     /// Opens the best device, or the best one of the backend named by the
     /// environment variable `MIBRI_BACKEND`.
     pub fn new() -> Result<Self> {
+        Self::with_options(DeviceOptions::default())
+    }
+
+    /// The same with options.
+    pub fn with_options(options: DeviceOptions) -> Result<Self> {
         let mut devices = Self::list();
         if let Ok(name) = std::env::var("MIBRI_BACKEND") {
             let backend = BackendKind::from_name(&name)
@@ -482,7 +499,7 @@ impl Device {
         }
         let mut result = Err(Error::Unavailable("no device was found".to_owned()));
         for info in devices {
-            result = Self::open(&info, DeviceOptions::default());
+            result = Self::open(&info, options.clone());
             if result.is_ok() {
                 break;
             }
@@ -553,6 +570,13 @@ impl Device {
     /// of it to the host, where the device reads it many times slower.
     pub fn memory(&self) -> Result<MemoryStatus> {
         self.0.backend.memory()
+    }
+
+    /// What kernels have to be built for to be compiled ahead for this device
+    /// ([`Precompiler::record`](crate::Precompiler::record)). `None` for a backend
+    /// that knows no such thing.
+    pub fn profile(&self) -> Option<Profile> {
+        self.0.backend.profile()
     }
 
     pub fn backend(&self) -> &Arc<dyn Backend> {

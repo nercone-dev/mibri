@@ -22,7 +22,9 @@ kernel::*           records          an ir::Kernel when the kernel is first used
 ir::Validator       checks           types, visibility, placement
 ir::Optimizer       cleans up        what every target gains from
       |
-compile::*          translates       to Cranelift, steps, MSL, HIP C++, PTX or SPIR-V
+compile::*          translates       to Rust, steps, MSL, HIP C++, PTX or SPIR-V
+      |
+precompile::*       looks up         whether that was done when the program was built
       |
 backend::*          compiles, runs   through the driver of the device
 ```
@@ -36,7 +38,9 @@ them. A backend never decides that by itself.
 | `kernel` | The kernel language: `Expr`, `Place`, `View`, control flow, textures |
 | `ir` | The kernel as data, its builder, validator, optimizer and constant evaluation |
 | `compile` | One translator for each target language. `c.rs` writes both MSL and HIP C++, and `processor` has two ways for the CPU |
-| `backend` | The traits `Backend`, `QueueObject`, `Allocation`, `Program`, ... and their implementations. `stream.rs` is what CUDA and HIP share |
+| `precompile` | Kernels that are compiled with a program: `Precompiler` for build scripts, `Precompiled` in the program, `Profile` and `Format` of devices, `Fingerprint` of kernels |
+| `library` | Loads drivers |
+| `backend` | The traits `Backend`, `QueueObject`, `Allocation`, `Program`, ... and their implementations. `stream.rs` is what CUDA and HIP share, `idle.rs` a device that does nothing, and `recorder.rs` shows kernels to someone else |
 | `device`, `buffer`, `texture`, `commands`, `program`, `render`, `surface` | The API |
 | `raster`, `texels` | Rendering and textures for devices that have neither |
 | `algorithm` | Kernels everyone needs |
@@ -47,7 +51,7 @@ backend from outside of the crate.
 
 ## Decisions
 
-### Kernels are compiled at run time, from an embedded language
+### Kernels are described at run time, from an embedded language
 
 The macros do not compile anything. They turn a kernel into Rust code that builds the
 kernel, which runs when the kernel is first used.
@@ -65,10 +69,54 @@ Considered and not chosen:
 - **A shading language with a translator** (WGSL, Slang, HLSL): kernels would not share
   types and constants with the program, and WGSL lacks pointers, 8-, 16- and 64-bit
   types and matrix units.
-- **Compiling at build time**: needs every vendor's SDK on the building machine and
-  gives up specialization.
 - **Building on wgpu**: its common denominator lacks buffer addresses, host memory
   imports, asynchronous copy queues and CUDA and HIP.
+
+### What a program needs is compiled with it
+
+Up to 0.6 Cranelift compiled kernels for processors at run time. Some systems (iOS, tvOS, watchOS, visionOS,
+hardened programs) let nobody do that, so there was an interpreter as well, and users of just these systems got a tenth of
+the speed. Cranelift also brought more than half of all crates, vectors of 128 bits only, and no way to other architectures.
+But the compiler of the program is a far better one, and it is there anyway.
+
+A build script therefore runs the program's own work on `IdleBackend`, with the `Profile` of the device it is for.
+Nothing has to be listed or annotated: kernels inside of algorithms and of the rasterizer, with all of
+their constants, are seen like those of the user.
+
+At run time nothing changes but the last step. A kernel is recorded, checked and optimized as always, and `Supply`
+looks up its `Fingerprint`, the SHA-256 of the representation, of the `Format` and of Mibri's version. This costs microseconds.
+The alternative was the key that `Known` uses (type, place in the source, constants), without recording. But a `TypeId` differs
+between the build script and the program, the key does not say for which device a kernel adapted itself, and
+code of an old source would be used without a word. FNV, as in `FileCache`, was not chosen since there the whole source
+is compared, and here only the hash is kept.
+
+Hashes are equal between the machine that builds and the one that runs: numbers are written in one byte order, and as many
+bits (`Digest`). Where the constant folding of the host differs from that of the target, as in the last bit of `sin`,
+the kernel is not found, which costs speed but never gives wrong results.
+
+Considered and not chosen:
+
+- **The macro writes Rust for processors directly.** It knows no types and no other functions, only syntax. It would also
+  need a second implementation of the whole language, for barriers and subgroups above all.
+- **The build script starts `rustc` itself**, so that kernels are optimized in every profile. It would have to find the right
+  options, linker and library for each target. A crate of its own with `opt-level = 3` does the same.
+- **Shipping compiled algorithms with Mibri.** Their kernels depend on types, sizes and shaders of the user, and
+  would make every program larger.
+- **Registering kernels by themselves** (sections of the linker, constructors): black magic that not every platform has.
+  A `static` in `DeviceOptions` does it.
+
+### Few dependencies
+
+What a crate does for Mibri has to be worth its weight. Gone are, beside Cranelift: `libloading` (`library.rs`: three functions of
+the system), `gpu-allocator` with `log`, `presser` and `thiserror` (`vulkan/allocator.rs`), and `spirv`
+(`spirv/grammar.rs`: the numbers that are used). The crates of `objc2` come without their default features. Kept are:
+
+| | Why |
+|---|---|
+| `half`, `bytemuck`, `raw-window-handle` | Types in the interface, which programs share with other crates. Rust's own `f16` is not stable |
+| `ash` | The declarations of Vulkan. Not its loader |
+| `objc2` and its crates, `block2`, `dispatch2` | Memory management and types of Objective-C, where mistakes by hand are hard to find |
+| `syn`, `quote`, `proc-macro2` | For the macros. They are not in the program |
 
 ### Buffers are addresses
 

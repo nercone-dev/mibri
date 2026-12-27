@@ -75,8 +75,7 @@ upper limits of indices to leave out bounds checks.
 It does what the targets' own compilers do not do or do late: equal computations are
 done once, computations leave loops they do not depend on, variables whose value is
 known are not read, writes nobody reads are dropped. It never moves a computation out
-of an `if` alone. The CPU gains most, since Cranelift is a fast compiler with few loop
-optimizations: unrolled polynomials became three times as fast when variables
+of an `if` alone. The CPU gains most: unrolled polynomials became three times as fast when variables
 stopped going through a blend with the mask of active lanes.
 
 A computation inside of an `if` inside of a loop may leave both. It may then run once although

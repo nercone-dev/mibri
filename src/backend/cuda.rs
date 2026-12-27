@@ -5,31 +5,29 @@ use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
 use crate::compile::ptx::PTXWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock};
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Target, TextureModel};
-use libloading::Symbol;
+use crate::ir::{Kernel, Target};
+use crate::precompile::{Format, Profile, Supply};
 use std::collections::HashMap;
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
 
 struct CUDACompiler {
-    architecture: u32,
+    supply: Supply,
 }
 
 impl StreamCompiler for CUDACompiler {
     fn compile(&self, kernel: &Kernel, _fresh: bool) -> Result<ModuleCode> {
-        if kernel.argument_size > PTXWriter::MOST_ARGUMENTS {
-            let (name, size, most) = (&kernel.name, kernel.argument_size, PTXWriter::MOST_ARGUMENTS);
-            return Err(Error::Kernel(format!("{name}: arguments of {size} bytes; CUDA allows {most}")));
-        }
-        let mut bytes = PTXWriter::write(kernel, self.architecture).into_bytes();
-        // The driver tells text from binaries by itself and reads up to here.
-        bytes.push(0);
+        let bytes = self.supply.bytes(kernel, BackendKind::CUDA)?;
         Ok(ModuleCode { bytes, kept: false })
     }
 
     fn entry(&self) -> &'static str {
         PTXWriter::ENTRY
+    }
+
+    fn format(&self) -> &Format {
+        self.supply.format()
     }
 }
 
@@ -37,9 +35,9 @@ pub struct CUDABackend;
 
 impl CUDABackend {
     #[cfg(not(windows))]
-    const DRIVERS: [&'static str; 2] = ["libcuda.so.1", "libcuda.so"];
+    const DRIVERS: [&'static CStr; 2] = [c"libcuda.so.1", c"libcuda.so"];
     #[cfg(windows)]
-    const DRIVERS: [&'static str; 1] = ["nvcuda.dll"];
+    const DRIVERS: [&'static CStr; 1] = [c"nvcuda.dll"];
 
     const MAX_INVOCATIONS: c_int = 1;
     const MAX_WORKGROUP: [c_int; 3] = [2, 3, 4];
@@ -50,11 +48,6 @@ impl CUDABackend {
     const CAPABILITY_MAJOR: c_int = 75;
     const CAPABILITY_MINOR: c_int = 76;
 
-    /// Architectures that version 7.0 of PTX knows. Code for one of them runs
-    /// on all later ones. On older ones lanes can only move values between
-    /// them while the whole warp is in step, which no kernel can be sure of.
-    const ARCHITECTURES: [u32; 4] = [70, 72, 75, 80];
-
     fn driver() -> Result<&'static StreamDriver> {
         static DRIVER: OnceLock<Result<StreamDriver>> = OnceLock::new();
         DRIVER.get_or_init(|| StreamDriver::load(BackendKind::CUDA, &Self::DRIVERS)).as_ref().map_err(Clone::clone)
@@ -64,8 +57,8 @@ impl CUDABackend {
         let mut value = 0;
         // SAFETY: the declaration follows `cuda.h`, and one number is written.
         unsafe {
-            let function: Symbol<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int> =
-                driver.library.get(b"cuDeviceGetAttribute").map_err(|e| Error::Unavailable(e.to_string()))?;
+            let function: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int =
+                driver.library.get(c"cuDeviceGetAttribute").map_err(Error::Unavailable)?;
             driver.check(function(&mut value, attribute, index as c_int))?;
         }
         Ok(value.max(0) as u32)
@@ -76,19 +69,15 @@ impl CUDABackend {
         Ok([x?, y?, z?])
     }
 
-    /// The best architecture code can be made for.
-    fn architecture(driver: &StreamDriver, index: usize) -> Result<u32> {
+    /// What kernels are made for.
+    fn profile(driver: &StreamDriver, index: usize) -> Result<Profile> {
         let major = Self::attribute(driver, index, Self::CAPABILITY_MAJOR)?;
         let minor = Self::attribute(driver, index, Self::CAPABILITY_MINOR)?;
-        let capability = major * 10 + minor;
-        Self::ARCHITECTURES
-            .into_iter()
-            .rfind(|architecture| *architecture <= capability)
-            .ok_or_else(|| Error::Unavailable(format!("GPUs of compute capability {major}.{minor} are too old")))
+        Profile::cuda(major * 10 + minor)
     }
 
     fn describe(driver: &StreamDriver, index: usize) -> Result<DeviceInfo> {
-        Self::architecture(driver, index)?;
+        Self::profile(driver, index)?;
         let lanes = Self::attribute(driver, index, Self::WARP_SIZE)?;
         if lanes != PTXWriter::LANES {
             return Err(Error::Unavailable(format!("warps of {lanes} lanes are not supported")));
@@ -130,38 +119,23 @@ impl CUDABackend {
         let mut context = null_mut();
         // SAFETY: the declaration follows `cuda.h`, and one pointer is written.
         unsafe {
-            let function: Symbol<unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int> =
-                driver.library.get(b"cuDevicePrimaryCtxRetain").map_err(|e| Error::Unavailable(e.to_string()))?;
+            let function: unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int =
+                driver.library.get(c"cuDevicePrimaryCtxRetain").map_err(Error::Unavailable)?;
             driver.check(function(&mut context, index as c_int))?;
         }
         contexts.insert(index, context as usize);
         Ok(context)
     }
 
-    pub fn open(index: usize, _options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
+    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
         let driver = Self::driver()?;
         if index >= driver.device_count() {
             return Err(Error::Unavailable(format!("no CUDA device {index}")));
         }
         let info = Self::describe(driver, index)?;
-        let compiler = CUDACompiler { architecture: Self::architecture(driver, index)? };
-        let target = Target {
-            backend: BackendKind::CUDA,
-            checked,
-            subgroup_size: info.subgroup_size,
-            textures: TextureModel::Memory,
-            own_math: true,
-            fma: true,
-            exact_fma: true,
-            reductions: &[],
-            float_atomics: true,
-            long_loops: false,
-            tiles: PTXWriter::tiles(compiler.architecture),
-            // Neighbours are read a word at a time.
-            tile_alignment: 4,
-            max_groups: Self::attributes(driver, index, Self::MAX_GROUPS)?,
-            max_invocations: None,
-        };
+        let Profile { target, format, .. } = Self::profile(driver, index)?;
+        let target = Target { checked, max_groups: Self::attributes(driver, index, Self::MAX_GROUPS)?, ..target };
+        let compiler = CUDACompiler { supply: Supply::new(format, options) };
         let max_workgroup = Self::attributes(driver, index, Self::MAX_WORKGROUP)?;
         let context = Self::context(driver, index)?;
         Ok(Arc::new(StreamBackend::new(driver, context, Box::new(compiler), info, target, max_workgroup)))

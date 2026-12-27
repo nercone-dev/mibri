@@ -1,37 +1,29 @@
 //! Programs for the processor.
 //!
-//! Where a program may make machine code, Cranelift does ([`Way::Native`]).
-//! Elsewhere the kernel is interpreted, by code that is a part of this library:
-//! Cranelift does not know every processor, and some systems let no program
-//! make code while it runs. Both run one subgroup at a time, and come back at
-//! each barrier until every subgroup of the workgroup has come so far.
+//! A kernel is best compiled together with the program: [`source`] writes it as
+//! Rust, which the compiler of the program turns into machine code
+//! ([`Precompiler`](crate::precompile::Precompiler)). What was not known then is
+//! interpreted, by code that is a part of this library. So no program has to
+//! make code while it runs, which some systems let nobody do. Both ways run one
+//! subgroup at a time, and come back at each barrier until every subgroup of
+//! the workgroup has come so far.
 
 mod analysis;
 mod interpret;
-cfg_select! {
-    all(
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        any(windows, all(unix, not(target_vendor = "apple")), target_os = "macos")
-    ) => {
-        mod native;
-    }
-    _ => {
-        #[path = "processor/absent.rs"]
-        mod native;
-    }
-}
+pub mod lanes;
+pub mod scalar;
+pub mod source;
 mod tile;
+pub mod vectors;
 
 use crate::device::BackendKind;
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Scalar, Target, TileShape};
+use crate::ir::{Kernel, Target, TextureModel};
 use interpret::Interpreter;
-use native::Native;
-use std::sync::OnceLock;
+use std::fmt;
 use tile::ProcessorTile;
 
 /// What a run of the code gets: a subgroup of a workgroup.
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
     /// The argument block.
@@ -46,57 +38,157 @@ pub struct Frame {
     pub subgroup: u32,
 }
 
-/// How a processor runs kernels.
+/// Instructions that a kernel uses beyond those the program is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Way {
-    /// As machine code that is made for each kernel.
-    Native,
-    /// Step by step, with code of the library. It needs nothing from the
-    /// processor or the system, and takes several times as long.
-    Interpreted,
+pub enum Instructions {
+    /// None.
+    Usual,
+    /// Vectors of 256 bits on x86-64, with fused products and halves: every such
+    /// processor since 2013 to 2017 has them.
+    AVX2,
 }
 
-impl Way {
-    /// The fastest way that the processor and the system allow.
-    pub fn best() -> Self {
-        static BEST: OnceLock<Way> = OnceLock::new();
-        *BEST.get_or_init(|| if Native::is_supported() { Self::Native } else { Self::Interpreted })
-    }
-
-    /// Lanes that a subgroup has if nobody says. The interpreter needs many, to
-    /// have something to do between one step and the next.
-    pub const fn usual_lanes(self) -> u32 {
+impl Instructions {
+    /// Their names in `#[target_feature(enable = ...)]`.
+    pub const fn names(self) -> &'static str {
         match self {
-            Self::Native => 8,
-            Self::Interpreted => Interpreter::LANES as u32,
+            Self::Usual => "",
+            Self::AVX2 => "avx2,fma,f16c",
+        }
+    }
+}
+
+/// What kernels have to know about the processor they are built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Processor {
+    pub instructions: Instructions,
+    /// Whether it multiplies and adds in one instruction.
+    pub fma: bool,
+    /// Whether it has vectors that matrix tiles are worth using for.
+    pub tiles: bool,
+    /// Whether the system has Apple's library for matrices.
+    pub apple: bool,
+    /// Whether it has atomic operations of 64 bits.
+    pub atomic64: bool,
+}
+
+impl Processor {
+    /// Lanes that a subgroup of a compiled kernel has if nobody says: as many as
+    /// fill one or two registers.
+    pub const LANES: u32 = 8;
+
+    /// Architectures that always multiply and add in one instruction.
+    const FUSING: [&'static str; 6] = ["aarch64", "arm64ec", "loongarch64", "powerpc", "powerpc64", "s390x"];
+
+    /// Whether the program itself was built for processors that do.
+    pub const FUSES_USUALLY: bool = Interpreter::HAS_FMA;
+
+    /// The processor of this machine.
+    pub fn of_host() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if ProcessorTile::has_vectors() {
+            return Self::with_avx2(cfg!(target_vendor = "apple"));
+        }
+        Self {
+            instructions: Instructions::Usual,
+            fma: Self::FUSES_USUALLY,
+            tiles: cfg!(target_arch = "aarch64"),
+            apple: cfg!(target_vendor = "apple"),
+            atomic64: cfg!(target_has_atomic = "64"),
         }
     }
 
-    /// Whether the processor multiplies and adds in one instruction.
-    pub fn has_fma(self) -> bool {
-        match self {
-            Self::Native => Native::has_fma(),
-            Self::Interpreted => Interpreter::HAS_FMA,
+    /// An x86-64 processor with [`Instructions::AVX2`].
+    pub const fn with_avx2(apple: bool) -> Self {
+        Self { instructions: Instructions::AVX2, fma: true, tiles: true, apple, atomic64: true }
+    }
+
+    /// The processors that programs for a target of Rust may run on, by what
+    /// Cargo tells build scripts about it: `CARGO_CFG_TARGET_ARCH`,
+    /// `CARGO_CFG_TARGET_VENDOR`, `CARGO_CFG_TARGET_FEATURE` and
+    /// `CARGO_CFG_TARGET_HAS_ATOMIC`.
+    pub fn of_target(arch: &str, vendor: &str, features: &str, atomics: &str) -> Vec<Self> {
+        let has = |list: &str, name: &str| list.split(',').any(|item| item == name);
+        let apple = vendor == "apple";
+        let is_riscv = arch.starts_with("riscv");
+        let usual = Self {
+            instructions: Instructions::Usual,
+            fma: has(features, "fma") || Self::FUSING.contains(&arch) || (is_riscv && has(features, "f")),
+            tiles: arch == "aarch64",
+            apple,
+            atomic64: has(atomics, "64"),
+        };
+        if arch == "x86_64" { vec![Self::with_avx2(apple), usual] } else { vec![usual] }
+    }
+
+    /// What kernels are built for that are compiled for this processor.
+    pub fn target(self, lanes: u32, checked: bool) -> Target {
+        Target {
+            backend: BackendKind::CPU,
+            checked,
+            subgroup_size: lanes,
+            textures: TextureModel::Memory,
+            own_math: true,
+            fma: self.fma,
+            exact_fma: self.fma,
+            reductions: Target::WORDS,
+            float_atomics: false,
+            long_loops: true,
+            // (Compiled kernels are as fast as tiles without wide vectors.)
+            tiles: if self.tiles { ProcessorTile::shapes(self.apple) } else { Vec::new() },
+            tile_alignment: 1,
+            max_groups: [u32::MAX; 3],
+            max_invocations: None,
         }
     }
 
-    /// The matrix products that kernels can use.
-    pub fn tiles(self) -> Vec<TileShape> {
-        // (Compiled kernels are as fast as tiles without wide vectors.)
-        if self == Self::Interpreted || ProcessorTile::has_vectors() { ProcessorTile::shapes() } else { Vec::new() }
+    /// What kernels are built for that are interpreted on this machine.
+    pub fn interpreted_target(lanes: u32, checked: bool) -> Target {
+        Target {
+            // (A step of the interpreter is best spent on all of a function.)
+            own_math: false,
+            fma: Interpreter::HAS_FMA,
+            exact_fma: true,
+            reductions: Interpreter::REDUCTIONS,
+            long_loops: false,
+            tiles: ProcessorTile::shapes(cfg!(target_vendor = "apple")),
+            ..Self::of_host().target(lanes, checked)
+        }
     }
 
-    /// The types whose values the lanes of a subgroup can put together.
-    pub const fn reductions(self) -> &'static [Scalar] {
-        match self {
-            Self::Native => Target::WORDS,
-            Self::Interpreted => Interpreter::REDUCTIONS,
-        }
+    /// Lanes that a subgroup has if nothing is compiled. The interpreter needs
+    /// many, to have something to do between one step and the next.
+    pub const fn interpreted_lanes() -> u32 {
+        Interpreter::LANES as u32
+    }
+}
+
+/// A function that runs a subgroup of a kernel from a state on, 0 at first, and
+/// gives the state at the next barrier, or 0 at the end.
+#[derive(Clone, Copy)]
+pub struct ProcessorCode {
+    run: unsafe fn(&Frame, u32) -> u32,
+    context_size: u32,
+}
+
+impl ProcessorCode {
+    /// # Safety
+    ///
+    /// The function is what [`source::RustWriter`] wrote for the kernel that it
+    /// is used for, and `context_size` what it told.
+    pub const unsafe fn new(run: unsafe fn(&Frame, u32) -> u32, context_size: u32) -> Self {
+        Self { run, context_size }
+    }
+}
+
+impl fmt::Debug for ProcessorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessorCode").field("context_size", &self.context_size).finish_non_exhaustive()
     }
 }
 
 enum Code {
-    Native(Box<Native>),
+    Compiled(ProcessorCode),
     Interpreted(Interpreter),
 }
 
@@ -114,28 +206,34 @@ impl ProcessorProgram {
     /// Lanes that a subgroup can have.
     pub const LANES: [u32; 4] = [4, 8, 16, 32];
 
-    /// Compiles a kernel for subgroups of one of [`LANES`](Self::LANES).
-    pub fn compile(kernel: &Kernel, lanes: u32, way: Way) -> Result<Self> {
+    /// A kernel that was compiled with the program.
+    ///
+    /// # Safety
+    ///
+    /// The code was made of this kernel, for subgroups of so many lanes, and
+    /// the processor has the instructions it uses.
+    pub unsafe fn compiled(kernel: &Kernel, lanes: u32, code: ProcessorCode) -> Self {
+        Self::new(kernel, lanes, Code::Compiled(code), code.context_size)
+    }
+
+    /// Prepares a kernel to be interpreted, with subgroups of one of
+    /// [`LANES`](Self::LANES).
+    pub fn interpreted(kernel: &Kernel, lanes: u32) -> Result<Self> {
         let failed = |message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message };
         if !Self::LANES.contains(&lanes) {
             return Err(failed(format!("a subgroup cannot have {lanes} lanes")));
         }
-        // What the compiler does not manage, perhaps for want of memory for code,
-        // is interpreted.
-        let native = (way == Way::Native).then(|| Native::compile(kernel, lanes)).and_then(Result::ok);
-        let (code, context_size) = match native {
-            Some((code, size)) => (Code::Native(Box::new(code)), size),
-            None => {
-                let (code, size) = Interpreter::compile(kernel, lanes).map_err(failed)?;
-                (Code::Interpreted(code), size)
-            }
-        };
-        Ok(Self {
+        let (code, context_size) = Interpreter::compile(kernel, lanes).map_err(failed)?;
+        Ok(Self::new(kernel, lanes, Code::Interpreted(code), context_size))
+    }
+
+    fn new(kernel: &Kernel, lanes: u32, code: Code, context_size: u32) -> Self {
+        Self {
             code,
             context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
             shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
             subgroups: kernel.workgroup.iter().product::<u32>().div_ceil(lanes),
-        })
+        }
     }
 
     pub fn context_size(&self) -> usize {
@@ -198,7 +296,7 @@ impl ProcessorProgram {
                 // code gave for this workgroup.
                 let stop = unsafe {
                     match &self.code {
-                        Code::Native(code) => code.run(&frame, state),
+                        Code::Compiled(code) => (code.run)(&frame, state),
                         Code::Interpreted(code) => code.run(&frame, state),
                     }
                 };

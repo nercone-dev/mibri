@@ -1,4 +1,4 @@
-use super::memory::Half;
+use super::super::scalar::{Convert, Float, Half, Integer, Number, Word};
 use super::{Compute, Interpreter, Registers, Slot};
 use crate::ir::{BinaryOp, CompareOp, Constant, Scalar, SubgroupOp, UnaryOp};
 
@@ -144,17 +144,21 @@ impl Operations {
         if scalar == Scalar::Bool {
             return lanes!(same, |a: u8| -> u8 { a ^ 1 });
         }
+        macro_rules! compute {
+            ($type:ty, $function:path) => {
+                lanes!(same, |a: $type| -> $type { $function(a) })
+            };
+        }
         macro_rules! integer {
             ($type:ty) => {
                 match op {
-                    UnaryOp::Neg => lanes!(same, |a: $type| -> $type { a.wrapping_neg() }),
-                    UnaryOp::Not => lanes!(same, |a: $type| -> $type { !a }),
-                    #[allow(unused_comparisons)]
-                    UnaryOp::Abs => lanes!(same, |a: $type| -> $type { if a < 0 { a.wrapping_neg() } else { a } }),
-                    UnaryOp::CountOnes => lanes!(same, |a: $type| -> $type { a.count_ones() as $type }),
-                    UnaryOp::LeadingZeros => lanes!(same, |a: $type| -> $type { a.leading_zeros() as $type }),
-                    UnaryOp::TrailingZeros => lanes!(same, |a: $type| -> $type { a.trailing_zeros() as $type }),
-                    UnaryOp::ReverseBits => lanes!(same, |a: $type| -> $type { a.reverse_bits() }),
+                    UnaryOp::Neg => compute!($type, Number::neg),
+                    UnaryOp::Not => compute!($type, Integer::not),
+                    UnaryOp::Abs => compute!($type, Number::abs),
+                    UnaryOp::CountOnes => compute!($type, Integer::count_ones),
+                    UnaryOp::LeadingZeros => compute!($type, Integer::leading_zeros),
+                    UnaryOp::TrailingZeros => compute!($type, Integer::trailing_zeros),
+                    UnaryOp::ReverseBits => compute!($type, Integer::reverse_bits),
                     _ => unreachable!("the validator checked that the operation is one of integers"),
                 }
             };
@@ -162,21 +166,21 @@ impl Operations {
         macro_rules! float {
             ($type:ty) => {
                 match op {
-                    UnaryOp::Neg => lanes!(same, |a: $type| -> $type { -a }),
-                    UnaryOp::Abs => lanes!(same, |a: $type| -> $type { a.abs() }),
-                    UnaryOp::Floor => lanes!(same, |a: $type| -> $type { a.floor() }),
-                    UnaryOp::Ceil => lanes!(same, |a: $type| -> $type { a.ceil() }),
-                    UnaryOp::Round => lanes!(same, |a: $type| -> $type { a.round_ties_even() }),
-                    UnaryOp::Trunc => lanes!(same, |a: $type| -> $type { a.trunc() }),
-                    UnaryOp::Sqrt => lanes!(same, |a: $type| -> $type { a.sqrt() }),
-                    UnaryOp::Rsqrt => lanes!(same, |a: $type| -> $type { 1.0 / a.sqrt() }),
-                    UnaryOp::Exp => lanes!(same, |a: $type| -> $type { a.exp() }),
-                    UnaryOp::Exp2 => lanes!(same, |a: $type| -> $type { a.exp2() }),
-                    UnaryOp::Ln => lanes!(same, |a: $type| -> $type { a.ln() }),
-                    UnaryOp::Log2 => lanes!(same, |a: $type| -> $type { a.log2() }),
-                    UnaryOp::Sin => lanes!(same, |a: $type| -> $type { a.sin() }),
-                    UnaryOp::Cos => lanes!(same, |a: $type| -> $type { a.cos() }),
-                    UnaryOp::Tanh => lanes!(same, |a: $type| -> $type { a.tanh() }),
+                    UnaryOp::Neg => compute!($type, Number::neg),
+                    UnaryOp::Abs => compute!($type, Number::abs),
+                    UnaryOp::Floor => compute!($type, Float::floor),
+                    UnaryOp::Ceil => compute!($type, Float::ceil),
+                    UnaryOp::Round => compute!($type, Float::round),
+                    UnaryOp::Trunc => compute!($type, Float::trunc),
+                    UnaryOp::Sqrt => compute!($type, Float::sqrt),
+                    UnaryOp::Rsqrt => compute!($type, Float::rsqrt),
+                    UnaryOp::Exp => compute!(f32, Word::exp),
+                    UnaryOp::Exp2 => compute!(f32, Word::exp2),
+                    UnaryOp::Ln => compute!(f32, Word::ln),
+                    UnaryOp::Log2 => compute!(f32, Word::log2),
+                    UnaryOp::Sin => compute!(f32, Word::sin),
+                    UnaryOp::Cos => compute!(f32, Word::cos),
+                    UnaryOp::Tanh => compute!(f32, Word::tanh),
                     _ => unreachable!("the validator checked the type, and kernels make derivatives of shuffles"),
                 }
             };
@@ -185,36 +189,33 @@ impl Operations {
     }
 
     pub fn binary(op: BinaryOp, scalar: Scalar, same: bool) -> Compute {
+        macro_rules! compute {
+            ($type:ty, $function:path) => {
+                lanes!(same, |a: $type, b: $type| -> $type { $function(a, b) })
+            };
+        }
         match (op, scalar) {
-            (BinaryOp::MulHigh, Scalar::I32) => {
-                return lanes!(same, |a: i32, b: i32| -> i32 { ((a as i64 * b as i64) >> 32) as i32 });
-            }
-            (BinaryOp::MulHigh, _) => {
-                return lanes!(same, |a: u32, b: u32| -> u32 { ((a as u64 * b as u64) >> 32) as u32 });
-            }
-            (BinaryOp::Pow, _) => return lanes!(same, |a: f32, b: f32| -> f32 { a.powf(b) }),
-            (BinaryOp::Atan2, _) => return lanes!(same, |a: f32, b: f32| -> f32 { a.atan2(b) }),
+            (BinaryOp::MulHigh, Scalar::I32) => return compute!(i32, Word::mul_high_signed),
+            (BinaryOp::MulHigh, _) => return compute!(u32, Word::mul_high_unsigned),
+            (BinaryOp::Pow, _) => return compute!(f32, Word::pow),
+            (BinaryOp::Atan2, _) => return compute!(f32, Word::atan2),
             _ => {}
         }
         macro_rules! integer {
             ($type:ty) => {
                 match op {
-                    BinaryOp::Add => lanes!(same, |a: $type, b: $type| -> $type { a.wrapping_add(b) }),
-                    BinaryOp::Sub => lanes!(same, |a: $type, b: $type| -> $type { a.wrapping_sub(b) }),
-                    BinaryOp::Mul => lanes!(same, |a: $type, b: $type| -> $type { a.wrapping_mul(b) }),
-                    BinaryOp::Div => {
-                        lanes!(same, |a: $type, b: $type| -> $type { if b == 0 { 0 } else { a.wrapping_div(b) } })
-                    }
-                    BinaryOp::Rem => {
-                        lanes!(same, |a: $type, b: $type| -> $type { if b == 0 { 0 } else { a.wrapping_rem(b) } })
-                    }
-                    BinaryOp::Min => lanes!(same, |a: $type, b: $type| -> $type { a.min(b) }),
-                    BinaryOp::Max => lanes!(same, |a: $type, b: $type| -> $type { a.max(b) }),
-                    BinaryOp::And => lanes!(same, |a: $type, b: $type| -> $type { a & b }),
-                    BinaryOp::Or => lanes!(same, |a: $type, b: $type| -> $type { a | b }),
-                    BinaryOp::Xor => lanes!(same, |a: $type, b: $type| -> $type { a ^ b }),
-                    BinaryOp::Shl => lanes!(same, |a: $type, b: $type| -> $type { a.wrapping_shl(b as u32) }),
-                    BinaryOp::Shr => lanes!(same, |a: $type, b: $type| -> $type { a.wrapping_shr(b as u32) }),
+                    BinaryOp::Add => compute!($type, Number::add),
+                    BinaryOp::Sub => compute!($type, Number::sub),
+                    BinaryOp::Mul => compute!($type, Number::mul),
+                    BinaryOp::Div => compute!($type, Number::div),
+                    BinaryOp::Rem => compute!($type, Number::rem),
+                    BinaryOp::Min => compute!($type, Number::min),
+                    BinaryOp::Max => compute!($type, Number::max),
+                    BinaryOp::And => compute!($type, Integer::and),
+                    BinaryOp::Or => compute!($type, Integer::or),
+                    BinaryOp::Xor => compute!($type, Integer::xor),
+                    BinaryOp::Shl => compute!($type, Integer::shl),
+                    BinaryOp::Shr => compute!($type, Integer::shr),
                     BinaryOp::MulHigh | BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("handled above"),
                 }
             };
@@ -222,17 +223,13 @@ impl Operations {
         macro_rules! float {
             ($type:ty) => {
                 match op {
-                    BinaryOp::Add => lanes!(same, |a: $type, b: $type| -> $type { a + b }),
-                    BinaryOp::Sub => lanes!(same, |a: $type, b: $type| -> $type { a - b }),
-                    BinaryOp::Mul => lanes!(same, |a: $type, b: $type| -> $type { a * b }),
-                    BinaryOp::Div => lanes!(same, |a: $type, b: $type| -> $type { a / b }),
-                    BinaryOp::Rem => lanes!(same, |a: $type, b: $type| -> $type { a % b }),
-                    BinaryOp::Min => {
-                        lanes!(same, |a: $type, b: $type| -> $type { if a < b || b.is_nan() { a } else { b } })
-                    }
-                    BinaryOp::Max => {
-                        lanes!(same, |a: $type, b: $type| -> $type { if a > b || b.is_nan() { a } else { b } })
-                    }
+                    BinaryOp::Add => compute!($type, Number::add),
+                    BinaryOp::Sub => compute!($type, Number::sub),
+                    BinaryOp::Mul => compute!($type, Number::mul),
+                    BinaryOp::Div => compute!($type, Number::div),
+                    BinaryOp::Rem => compute!($type, Number::rem),
+                    BinaryOp::Min => compute!($type, Number::min),
+                    BinaryOp::Max => compute!($type, Number::max),
                     _ => unreachable!("the validator checked that the operation is one of floats"),
                 }
             };
@@ -245,12 +242,12 @@ impl Operations {
         macro_rules! compare {
             ($type:ty) => {
                 match op {
-                    CompareOp::Eq => lanes!(same, |a: $type, b: $type| -> u8 { (a == b) as u8 }),
-                    CompareOp::Ne => lanes!(same, |a: $type, b: $type| -> u8 { (a != b) as u8 }),
-                    CompareOp::Lt => lanes!(same, |a: $type, b: $type| -> u8 { (a < b) as u8 }),
-                    CompareOp::Le => lanes!(same, |a: $type, b: $type| -> u8 { (a <= b) as u8 }),
-                    CompareOp::Gt => lanes!(same, |a: $type, b: $type| -> u8 { (a > b) as u8 }),
-                    CompareOp::Ge => lanes!(same, |a: $type, b: $type| -> u8 { (a >= b) as u8 }),
+                    CompareOp::Eq => lanes!(same, |a: $type, b: $type| -> u8 { Number::eq(a, b) as u8 }),
+                    CompareOp::Ne => lanes!(same, |a: $type, b: $type| -> u8 { Number::ne(a, b) as u8 }),
+                    CompareOp::Lt => lanes!(same, |a: $type, b: $type| -> u8 { Number::lt(a, b) as u8 }),
+                    CompareOp::Le => lanes!(same, |a: $type, b: $type| -> u8 { Number::le(a, b) as u8 }),
+                    CompareOp::Gt => lanes!(same, |a: $type, b: $type| -> u8 { Number::gt(a, b) as u8 }),
+                    CompareOp::Ge => lanes!(same, |a: $type, b: $type| -> u8 { Number::ge(a, b) as u8 }),
                 }
             };
         }
@@ -259,22 +256,18 @@ impl Operations {
 
     pub fn fma(scalar: Scalar, same: bool) -> Compute {
         if scalar == Scalar::F64 {
-            lanes!(same, |a: f64, b: f64, c: f64| -> f64 { a.mul_add(b, c) })
+            lanes!(same, |a: f64, b: f64, c: f64| -> f64 { Float::fma(a, b, c) })
         } else {
-            lanes!(same, |a: f32, b: f32, c: f32| -> f32 { a.mul_add(b, c) })
+            lanes!(same, |a: f32, b: f32, c: f32| -> f32 { Float::fma(a, b, c) })
         }
     }
 
     pub fn dot4(signed: bool, same: bool) -> Compute {
-        macro_rules! dot {
-            ($type:ty, $sum:ty) => {
-                lanes!(same, |a: u32, b: u32| -> $sum {
-                    let product = |shift: u32| (a >> shift) as $type as $sum * (b >> shift) as $type as $sum;
-                    product(0) + product(8) + product(16) + product(24)
-                })
-            };
+        if signed {
+            lanes!(same, |a: u32, b: u32| -> i32 { Word::dot4_signed(a, b) })
+        } else {
+            lanes!(same, |a: u32, b: u32| -> u32 { Word::dot4_unsigned(a, b) })
         }
-        if signed { dot!(i8, i32) } else { dot!(u8, u32) }
     }
 
     /// Converts as Rust's `as` does.
@@ -282,32 +275,24 @@ impl Operations {
         macro_rules! from {
             ($from:ty, |$a:ident| $value:expr) => {
                 match to {
-                    Scalar::I8 => lanes!(same, |$a: $from| -> i8 { $value as i8 }),
-                    Scalar::U8 => lanes!(same, |$a: $from| -> u8 { $value as u8 }),
-                    Scalar::I16 => lanes!(same, |$a: $from| -> i16 { $value as i16 }),
-                    Scalar::U16 => lanes!(same, |$a: $from| -> u16 { $value as u16 }),
-                    Scalar::I32 => lanes!(same, |$a: $from| -> i32 { $value as i32 }),
-                    Scalar::U32 => lanes!(same, |$a: $from| -> u32 { $value as u32 }),
-                    Scalar::I64 => lanes!(same, |$a: $from| -> i64 { $value as i64 }),
-                    Scalar::U64 => lanes!(same, |$a: $from| -> u64 { $value as u64 }),
+                    Scalar::I8 => lanes!(same, |$a: $from| -> i8 { $value.convert() }),
+                    Scalar::U8 => lanes!(same, |$a: $from| -> u8 { $value.convert() }),
+                    Scalar::I16 => lanes!(same, |$a: $from| -> i16 { $value.convert() }),
+                    Scalar::U16 => lanes!(same, |$a: $from| -> u16 { $value.convert() }),
+                    Scalar::I32 => lanes!(same, |$a: $from| -> i32 { $value.convert() }),
+                    Scalar::U32 => lanes!(same, |$a: $from| -> u32 { $value.convert() }),
+                    Scalar::I64 => lanes!(same, |$a: $from| -> i64 { $value.convert() }),
+                    Scalar::U64 => lanes!(same, |$a: $from| -> u64 { $value.convert() }),
                     // (Integers that an `f32` has to round are all too large.)
-                    Scalar::F16 => lanes!(same, |$a: $from| -> f32 { Half::round($value as f32) }),
-                    Scalar::F32 => lanes!(same, |$a: $from| -> f32 { $value as f32 }),
-                    Scalar::F64 => lanes!(same, |$a: $from| -> f64 { $value as f64 }),
+                    Scalar::F16 => lanes!(same, |$a: $from| -> f32 { Half::round($value.convert()) }),
+                    Scalar::F32 => lanes!(same, |$a: $from| -> f32 { $value.convert() }),
+                    Scalar::F64 => lanes!(same, |$a: $from| -> f64 { $value.convert() }),
                     Scalar::Bool => unreachable!("numbers are compared with zero instead"),
                 }
             };
         }
         match (from, to) {
-            (Scalar::F64, Scalar::F16) => lanes!(same, |a: f64| -> f32 {
-                // The last bit keeps that something was lost, so that the
-                // number is not rounded twice.
-                let near = a as f32;
-                let (size, whole) = ((near as f64).abs(), a.abs());
-                let bits = near.to_bits();
-                let bits = if size > whole { (bits - 1) | 1 } else { bits | (size < whole) as u32 };
-                Half::round(f32::from_bits(bits))
-            }),
+            (Scalar::F64, Scalar::F16) => lanes!(same, |a: f64| -> f32 { Half::round_double(a) }),
             (Scalar::Bool | Scalar::U8, _) => from!(u8, |a| a),
             (Scalar::I8, _) => from!(i8, |a| a),
             (Scalar::I16, _) => from!(i16, |a| a),
@@ -326,8 +311,8 @@ impl Operations {
     pub fn bitcast(from: Scalar, to: Scalar, same: bool) -> Compute {
         match (from, to) {
             (Scalar::F16, Scalar::F16) => lanes!(same, |a: f32| -> f32 { Half::round(a) }),
-            (Scalar::F16, _) => lanes!(same, |a: f32| -> u16 { Half::nearest(a).0 }),
-            (_, Scalar::F16) => lanes!(same, |a: u16| -> f32 { Half(a).single() }),
+            (Scalar::F16, _) => lanes!(same, |a: f32| -> u16 { Half::to_word(a) }),
+            (_, Scalar::F16) => lanes!(same, |a: u16| -> f32 { Half::from_word(a) }),
             _ => Self::copy(from),
         }
     }
@@ -456,16 +441,13 @@ impl Operations {
         macro_rules! float {
             ($type:ty) => {
                 match op {
-                    SubgroupOp::Add | SubgroupOp::ExclusiveAdd | SubgroupOp::InclusiveAdd => {
-                        fold!($type, 0.0, |a, b| a + b)
-                    }
+                    // (Sums of -0.0 keep their sign, but nothing at all is 0.0.)
+                    SubgroupOp::ExclusiveAdd => fold!($type, 0.0, |a, b| a + b),
+                    SubgroupOp::Add | SubgroupOp::InclusiveAdd => fold!($type, -0.0, |a, b| a + b),
                     SubgroupOp::Mul => fold!($type, 1.0, |a, b| a * b),
-                    SubgroupOp::Min => {
-                        fold!($type, <$type>::INFINITY, |a, b| if a < b || b.is_nan() { a } else { b })
-                    }
-                    SubgroupOp::Max => {
-                        fold!($type, <$type>::NEG_INFINITY, |a, b| if a > b || b.is_nan() { a } else { b })
-                    }
+                    // A NaN loses against every number, but not against another.
+                    SubgroupOp::Min => fold!($type, <$type>::NAN, |a, b| Number::min(a, b)),
+                    SubgroupOp::Max => fold!($type, <$type>::NAN, |a, b| Number::max(a, b)),
                     _ => unreachable!("floats have no bits to combine"),
                 }
             };

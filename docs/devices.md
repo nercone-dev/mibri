@@ -24,10 +24,9 @@ let device = Device::open(largest, options)?;
 # }
 ```
 
-The same graphics card can appear more than once, through different backends. The CPU is always there: where
-it cannot run machine code that a program makes, it interprets kernels
-([platforms.md](platforms.md#the-two-ways-of-the-cpu-backend)). `DeviceOptions::interpret` asks for that
-everywhere, for example in a program that must not make code.
+The same graphics card can appear more than once, through different backends. The CPU is always there.
+It runs kernels that were compiled with the program, and interprets all others
+([precompiling.md](precompiling.md)).
 
 A `Device` is a handle: clones share the device, threads can use it at the same
 time, and it closes when the last handle, buffer and texture is gone, after its work is
@@ -132,7 +131,7 @@ let device = Device::open(&info, DeviceOptions { program_cache: Some(cache), ..D
 
 Mibri writes no files unless you do this. A kernel is taken from there only if its
 source, the options and the version of ROCm are the same. Files are never removed, and
-deleting them is always safe. The device runs what is in them, so choose a directory
+deleting them is always safe. (Kernels that were [compiled with the program](precompiling.md) need no cache.) The device runs what is in them, so choose a directory
 that only people you trust can write to. The other backends do not use it: their drivers
 compile fast or keep what they compile themselves.
 

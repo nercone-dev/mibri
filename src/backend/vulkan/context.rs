@@ -1,12 +1,14 @@
+use super::allocator::{Allocator, Failure, Part, Purpose, Sizes};
 use crate::backend::Slots;
 use crate::compile::spirv::{SPIRVOptions, SPIRVWriter};
-use crate::device::{BackendKind, DeviceInfo, DeviceKind, Lock, QueueKind};
+use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Scalar, Target, TextureModel, TileShape};
+use crate::library::Library;
 use crate::memory::MemoryStatus;
+use crate::precompile::{Format, Supply};
 use crate::texture::TextureFormat;
 use ash::vk;
-use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use std::collections::HashSet;
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,10 +59,21 @@ pub struct Instance {
 
 impl Instance {
     const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
+    const LOADER: &CStr = cfg_select! {
+        windows => { c"vulkan-1.dll" }
+        any(target_os = "android", target_os = "openbsd", target_os = "netbsd") => { c"libvulkan.so" }
+        _ => { c"libvulkan.so.1" }
+    };
 
     pub fn new(validation: bool) -> Result<Arc<Self>> {
-        // SAFETY: loading the system's Vulkan loader runs its initializers.
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Unavailable(format!("Vulkan: {e}")))?;
+        let missing = |error| Error::Unavailable(format!("Vulkan: {error}"));
+        // SAFETY: loading the system's Vulkan loader runs its initializers. The
+        // function has this type, and stays as the library does.
+        let entry = unsafe {
+            let library = Library::open(&[Self::LOADER]).map_err(missing)?;
+            let get_instance_proc_addr = library.get(c"vkGetInstanceProcAddr").map_err(missing)?;
+            ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr })
+        };
         // SAFETY: the pointers in the structures live until after each call.
         unsafe {
             let version = entry.try_enumerate_instance_version().ok().flatten().unwrap_or(vk::API_VERSION_1_0);
@@ -545,6 +558,8 @@ pub struct Context {
     /// Bytes the allocator takes from the driver at once.
     memory_block: u64,
     slots: Mutex<[Slots; 3]>,
+    /// Where the code of kernels comes from.
+    pub supply: Supply,
     /// Held shared while commands are submitted, and alone while a window
     /// takes its images back.
     pub images: RwLock<()>,
@@ -610,7 +625,7 @@ impl Context {
         instance: Arc<Instance>,
         physical: vk::PhysicalDevice,
         abilities: Abilities,
-        memory_block: u64,
+        asked: &DeviceOptions,
     ) -> Result<Arc<Self>> {
         /// Queues of a family that are used at the same time.
         const QUEUES: u32 = 4;
@@ -734,7 +749,8 @@ impl Context {
                 pool: vk::DescriptorPool::null(),
                 set_layout: vk::DescriptorSetLayout::null(),
                 allocator: Mutex::new(None),
-                memory_block: memory_block.clamp(4 << 20, 256 << 20).next_multiple_of(4 << 20),
+                supply: Supply::new(Format::SPIRV(abilities.options.clone()), asked),
+                memory_block: asked.memory_block.clamp(4 << 20, 256 << 20).next_multiple_of(4 << 20),
                 slots: Mutex::new(abilities.descriptors.map(Slots::new)),
                 images: RwLock::default(),
                 kinds,
@@ -857,19 +873,12 @@ impl Context {
             self.layout = device.create_pipeline_layout(&info, None).map_err(Self::error)?;
         }
         let first = Self::FIRST_BLOCK.min(self.memory_block);
-        let allocator = Allocator::new(&AllocatorCreateDesc {
-            instance: self.instance.instance.clone(),
-            device: self.device.clone(),
-            physical_device: self.physical,
-            debug_settings: Default::default(),
-            buffer_device_address: true,
-            // Each block is twice as large as the one before. Memory of the
-            // host is used for less, so its blocks stay smaller.
-            allocation_sizes: gpu_allocator::AllocationSizes::new(first, first)
-                .with_max_device_memblock_size(self.memory_block)
-                .with_max_host_memblock_size((self.memory_block / 4).next_multiple_of(4 << 20)),
-        });
-        self.allocator = Mutex::new(Some(allocator.map_err(|e| Self::failed(e.to_string()))?));
+        // Each block is twice as large as the one before. Memory of the host is
+        // used for less, so its blocks stay smaller.
+        let most_of_host = (self.memory_block / 4).next_multiple_of(4 << 20).max(first);
+        let sizes = Sizes { first, most: self.memory_block, most_of_host };
+        // SAFETY: the instance and the device are alive.
+        self.allocator = Mutex::new(Some(unsafe { Allocator::new(&self.instance.instance, self.physical, sizes) }));
         Ok(())
     }
 
@@ -916,44 +925,25 @@ impl Context {
         drop(queues);
     }
 
-    pub fn allocate(
-        &self,
-        requirements: vk::MemoryRequirements,
-        location: gpu_allocator::MemoryLocation,
-        resident: Resident,
-    ) -> Result<gpu_allocator::vulkan::Allocation> {
-        use gpu_allocator::vulkan::AllocationScheme as Scheme;
-        let own = match resident {
-            Resident::Buffer(buffer) => Scheme::DedicatedBuffer(buffer),
-            Resident::Image(image) => Scheme::DedicatedImage(image),
-        };
+    pub fn allocate(&self, requirements: vk::MemoryRequirements, purpose: Purpose, resident: Resident) -> Result<Part> {
         let mut allocator = Lock::get(&self.allocator);
         let allocator = allocator.as_mut().ok_or_else(|| Self::failed("the device is closed"))?;
-        let mut allocate = |allocation_scheme| {
-            allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
-                name: "mibri",
-                requirements,
-                location,
-                linear: matches!(resident, Resident::Buffer(_)),
-                allocation_scheme,
-            })
-        };
         // In a block, something large would leave most of the rest to nobody.
-        let result = if requirements.size > self.memory_block / 2 {
-            allocate(own)
-        } else {
-            match allocate(Scheme::GpuAllocatorManaged) {
+        let is_own = requirements.size > self.memory_block / 2;
+        // SAFETY: the resident was made with this device.
+        let result = unsafe {
+            match allocator.allocate(&self.device, requirements, purpose, resident, is_own) {
                 // There may be room for this, but not for a whole new block.
-                Err(gpu_allocator::AllocationError::OutOfMemory) => allocate(own),
+                Err(Failure::OutOfMemory) if !is_own => {
+                    allocator.allocate(&self.device, requirements, purpose, resident, true)
+                }
                 result => result,
             }
         };
-        result.map_err(|error| match error {
-            // (With 32 bits the addresses of the host can run out first.)
-            gpu_allocator::AllocationError::OutOfMemory | gpu_allocator::AllocationError::FailedToMap(_) => {
-                Error::OutOfMemory { bytes: requirements.size }
-            }
-            other => Self::failed(other.to_string()),
+        result.map_err(|failure| match failure {
+            Failure::OutOfMemory => Error::OutOfMemory { bytes: requirements.size },
+            Failure::NoSuchMemory => Self::failed("the device has no memory of the kind that is needed"),
+            Failure::Driver(error) => Self::error(error),
         })
     }
 
@@ -985,10 +975,10 @@ impl Context {
         MemoryStatus { total, available }
     }
 
-    pub fn free(&self, allocation: gpu_allocator::vulkan::Allocation) {
+    pub fn free(&self, part: Part) {
         if let Some(allocator) = Lock::get(&self.allocator).as_mut() {
-            // It can only fail for memory of another allocator.
-            let _ = allocator.free(allocation);
+            // SAFETY: whoever held the memory does not use it any more.
+            unsafe { allocator.free(&self.device, part) };
         }
     }
 
@@ -1036,7 +1026,9 @@ impl Drop for Context {
         // nothing else is left. Null handles are ignored.
         unsafe {
             let _ = self.device.device_wait_idle();
-            drop(Lock::get(&self.allocator).take());
+            if let Some(allocator) = Lock::get(&self.allocator).take() {
+                allocator.close(&self.device);
+            }
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);

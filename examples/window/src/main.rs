@@ -1,7 +1,7 @@
 //! A turning triangle in a window.
 //!
 //! ```bash
-//! cargo run --release --example window
+//! cargo run --release -p window
 //! ```
 
 use mibri::prelude::*;

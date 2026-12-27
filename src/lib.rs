@@ -17,7 +17,13 @@ mod device;
 mod error;
 pub mod ir;
 pub mod kernel;
+#[cfg(any(
+    all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
+    all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
+))]
+mod library;
 mod memory;
+pub mod precompile;
 mod program;
 mod raster;
 pub mod render;
@@ -36,6 +42,7 @@ pub use half;
 pub use ir::Access;
 pub use memory::MemoryStatus;
 pub use mibri_macros::{KernelType, fragment, function, kernel, vertex};
+pub use precompile::{Precompiled, Precompiler, Profile};
 pub use program::{Invocation, ProgramKey, WorkgroupSize};
 #[cfg(feature = "surface")]
 pub use surface::{Frame, Surface};
@@ -68,6 +75,8 @@ mod documentation {
     pub struct Rendering;
     #[doc = include_str!("../docs/algorithms.md")]
     pub struct Algorithms;
+    #[doc = include_str!("../docs/precompiling.md")]
+    pub struct Precompiling;
     #[doc = include_str!("../docs/performance.md")]
     pub struct Performance;
 

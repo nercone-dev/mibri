@@ -278,6 +278,8 @@ impl<'a> Validator<'a> {
             Op::Constant(constant) if constant.scalar != result => Err("a constant has the wrong type".to_owned()),
             Op::Unary(op, _) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
             Op::Binary(op, ..) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
+            Op::Subgroup(op, _) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
+            Op::Cast(_) if result == Scalar::Bool => Err("numbers are compared with zero, not converted".to_owned()),
             Op::Unary(_, a) | Op::Subgroup(_, a) => self.expect(*a, result),
             Op::Binary(_, a, b) => self.expect(*a, result).and_then(|()| self.expect(*b, result)),
             Op::Compare(_, a, b) => self.expect(*b, self.kernel.scalar(*a)),

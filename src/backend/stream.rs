@@ -7,8 +7,9 @@ use crate::commands::Fence;
 use crate::device::{BackendKind, DeviceInfo, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
+use crate::library::Library;
 use crate::memory::MemoryStatus;
-use libloading::Library;
+use crate::precompile::{Format, Profile};
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -29,14 +30,14 @@ macro_rules! stream_functions {
             /// # Safety
             ///
             /// The library must be the driver of `kind`, and stay loaded.
-            unsafe fn load(library: &Library, kind: BackendKind) -> std::result::Result<Self, libloading::Error> {
+            unsafe fn load(library: &Library, kind: BackendKind) -> std::result::Result<Self, String> {
                 Ok(Self {
                     $(
                         $field: {
-                            let name: &str = if kind == BackendKind::CUDA { $cuda } else { $hip };
+                            let name: &CStr = if kind == BackendKind::CUDA { $cuda } else { $hip };
                             // SAFETY: the declaration follows the vendors'
                             // headers.
-                            *unsafe { library.get(name.as_bytes()) }?
+                            unsafe { library.get(name) }?
                         },
                     )*
                 })
@@ -46,30 +47,30 @@ macro_rules! stream_functions {
 }
 
 stream_functions! {
-    initialize: "cuInit", "hipInit", (c_uint);
-    device_count: "cuDeviceGetCount", "hipGetDeviceCount", (*mut c_int);
-    device_name: "cuDeviceGetName", "hipDeviceGetName", (*mut c_char, c_int, c_int);
-    device_memory: "cuDeviceTotalMem_v2", "hipDeviceTotalMem", (*mut usize, c_int);
-    memory_left: "cuMemGetInfo_v2", "hipMemGetInfo", (*mut usize, *mut usize);
-    unload_module: "cuModuleUnload", "hipModuleUnload", (*mut c_void);
-    find_function: "cuModuleGetFunction", "hipModuleGetFunction", (*mut *mut c_void, *mut c_void, *const c_char);
-    allocate: "cuMemAlloc_v2", "hipMalloc", (*mut u64, usize);
-    free: "cuMemFree_v2", "hipFree", (u64);
-    allocate_host: "cuMemHostAlloc", "hipHostMalloc", (*mut *mut c_void, usize, c_uint);
-    free_host: "cuMemFreeHost", "hipHostFree", (*mut c_void);
-    host_address: "cuMemHostGetDevicePointer_v2", "hipHostGetDevicePointer", (*mut u64, *mut c_void, c_uint);
-    register_host: "cuMemHostRegister_v2", "hipHostRegister", (*mut c_void, usize, c_uint);
-    unregister_host: "cuMemHostUnregister", "hipHostUnregister", (*mut c_void);
-    create_stream: "cuStreamCreate", "hipStreamCreateWithFlags", (*mut *mut c_void, c_uint);
-    finish_stream: "cuStreamSynchronize", "hipStreamSynchronize", (*mut c_void);
-    destroy_stream: "cuStreamDestroy_v2", "hipStreamDestroy", (*mut c_void);
-    wait_in_stream: "cuStreamWaitEvent", "hipStreamWaitEvent", (*mut c_void, *mut c_void, c_uint);
-    create_event: "cuEventCreate", "hipEventCreateWithFlags", (*mut *mut c_void, c_uint);
-    destroy_event: "cuEventDestroy_v2", "hipEventDestroy", (*mut c_void);
-    record_event: "cuEventRecord", "hipEventRecord", (*mut c_void, *mut c_void);
-    query_event: "cuEventQuery", "hipEventQuery", (*mut c_void);
-    fill: "cuMemsetD32Async", "hipMemsetD32Async", (u64, c_uint, usize, *mut c_void);
-    launch: "cuLaunchKernel", "hipModuleLaunchKernel", (*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
+    initialize: c"cuInit", c"hipInit", (c_uint);
+    device_count: c"cuDeviceGetCount", c"hipGetDeviceCount", (*mut c_int);
+    device_name: c"cuDeviceGetName", c"hipDeviceGetName", (*mut c_char, c_int, c_int);
+    device_memory: c"cuDeviceTotalMem_v2", c"hipDeviceTotalMem", (*mut usize, c_int);
+    memory_left: c"cuMemGetInfo_v2", c"hipMemGetInfo", (*mut usize, *mut usize);
+    unload_module: c"cuModuleUnload", c"hipModuleUnload", (*mut c_void);
+    find_function: c"cuModuleGetFunction", c"hipModuleGetFunction", (*mut *mut c_void, *mut c_void, *const c_char);
+    allocate: c"cuMemAlloc_v2", c"hipMalloc", (*mut u64, usize);
+    free: c"cuMemFree_v2", c"hipFree", (u64);
+    allocate_host: c"cuMemHostAlloc", c"hipHostMalloc", (*mut *mut c_void, usize, c_uint);
+    free_host: c"cuMemFreeHost", c"hipHostFree", (*mut c_void);
+    host_address: c"cuMemHostGetDevicePointer_v2", c"hipHostGetDevicePointer", (*mut u64, *mut c_void, c_uint);
+    register_host: c"cuMemHostRegister_v2", c"hipHostRegister", (*mut c_void, usize, c_uint);
+    unregister_host: c"cuMemHostUnregister", c"hipHostUnregister", (*mut c_void);
+    create_stream: c"cuStreamCreate", c"hipStreamCreateWithFlags", (*mut *mut c_void, c_uint);
+    finish_stream: c"cuStreamSynchronize", c"hipStreamSynchronize", (*mut c_void);
+    destroy_stream: c"cuStreamDestroy_v2", c"hipStreamDestroy", (*mut c_void);
+    wait_in_stream: c"cuStreamWaitEvent", c"hipStreamWaitEvent", (*mut c_void, *mut c_void, c_uint);
+    create_event: c"cuEventCreate", c"hipEventCreateWithFlags", (*mut *mut c_void, c_uint);
+    destroy_event: c"cuEventDestroy_v2", c"hipEventDestroy", (*mut c_void);
+    record_event: c"cuEventRecord", c"hipEventRecord", (*mut c_void, *mut c_void);
+    query_event: c"cuEventQuery", c"hipEventQuery", (*mut c_void);
+    fill: c"cuMemsetD32Async", c"hipMemsetD32Async", (u64, c_uint, usize, *mut c_void);
+    launch: c"cuLaunchKernel", c"hipModuleLaunchKernel", (*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
         c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void);
 }
 
@@ -93,7 +94,7 @@ pub enum VendorFunctions {
 /// A loaded driver.
 pub struct StreamDriver {
     pub kind: BackendKind,
-    pub library: &'static Library,
+    pub library: Library,
     pub functions: StreamFunctions,
     vendor: VendorFunctions,
 }
@@ -111,42 +112,35 @@ impl StreamDriver {
     /// The first of these libraries of a vendor that is there. `what` it is
     /// goes into the error. It is never unloaded: drivers have threads of
     /// their own.
-    pub fn library(what: &str, names: &[&str]) -> Result<&'static Library> {
-        let mut result = Err(Error::Unavailable(format!("no {what}")));
-        for name in names {
-            // SAFETY: the vendors' libraries can be loaded at any time.
-            match unsafe { Library::new(*name) } {
-                Ok(library) => return Ok(Box::leak(Box::new(library))),
-                Err(error) => result = Err(Error::Unavailable(format!("no {what}: {error}"))),
-            }
-        }
-        result
+    pub fn library(what: &str, names: &[&CStr]) -> Result<Library> {
+        // SAFETY: the vendors' libraries can be loaded at any time.
+        unsafe { Library::open(names) }.map_err(|error| Error::Unavailable(format!("no {what}: {error}")))
     }
 
     /// The first library that is there, with every function Mibri uses.
-    pub fn load(kind: BackendKind, names: &[&str]) -> Result<Self> {
-        let missing = |error: libloading::Error| Error::Unavailable(format!("no {kind} driver: {error}"));
+    pub fn load(kind: BackendKind, names: &[&CStr]) -> Result<Self> {
+        let missing = |error: String| Error::Unavailable(format!("no {kind} driver: {error}"));
         let library = Self::library(&format!("{kind} driver"), names)?;
         // SAFETY: the declarations follow the vendors' headers.
         let vendor = unsafe {
             if kind == BackendKind::CUDA {
                 VendorFunctions::CUDA {
-                    set_context: *library.get(b"cuCtxSetCurrent").map_err(missing)?,
-                    copy: *library.get(b"cuMemcpyAsync").map_err(missing)?,
-                    message: *library.get(b"cuGetErrorString").map_err(missing)?,
-                    load_module: *library.get(b"cuModuleLoadDataEx").map_err(missing)?,
+                    set_context: library.get(c"cuCtxSetCurrent").map_err(missing)?,
+                    copy: library.get(c"cuMemcpyAsync").map_err(missing)?,
+                    message: library.get(c"cuGetErrorString").map_err(missing)?,
+                    load_module: library.get(c"cuModuleLoadDataEx").map_err(missing)?,
                 }
             } else {
                 VendorFunctions::HIP {
-                    set_device: *library.get(b"hipSetDevice").map_err(missing)?,
-                    copy: *library.get(b"hipMemcpyAsync").map_err(missing)?,
-                    message: *library.get(b"hipGetErrorString").map_err(missing)?,
-                    load_module: *library.get(b"hipModuleLoadData").map_err(missing)?,
+                    set_device: library.get(c"hipSetDevice").map_err(missing)?,
+                    copy: library.get(c"hipMemcpyAsync").map_err(missing)?,
+                    message: library.get(c"hipGetErrorString").map_err(missing)?,
+                    load_module: library.get(c"hipModuleLoadData").map_err(missing)?,
                 }
             }
         };
         // SAFETY: the library is the driver of this kind and never unloaded.
-        let functions = unsafe { StreamFunctions::load(library, kind) }.map_err(missing)?;
+        let functions = unsafe { StreamFunctions::load(&library, kind) }.map_err(missing)?;
         let driver = Self { kind, library, functions, vendor };
         // SAFETY: zero is the only flag there is.
         driver.check(unsafe { (driver.functions.initialize)(0) })?;
@@ -606,6 +600,7 @@ pub trait StreamCompiler: Send + Sync {
     /// that was kept from before.
     fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<ModuleCode>;
     fn entry(&self) -> &'static str;
+    fn format(&self) -> &Format;
 }
 
 /// What a [`StreamCompiler`] gives.
@@ -648,6 +643,11 @@ impl Backend for StreamBackend {
 
     fn target(&self) -> &Target {
         &self.target
+    }
+
+    fn profile(&self) -> Option<Profile> {
+        let (info, target) = (self.info.clone(), self.target.clone());
+        Some(Profile { info, target, format: self.compiler.format().clone() })
     }
 
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {

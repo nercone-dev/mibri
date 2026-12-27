@@ -1,0 +1,20 @@
+[package]
+name = "window"
+description = "A triangle in a window, drawn with Mibri"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mibri = { path = "../.." }
+
+# (Where winit has windows.)
+[target.'cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))'.dependencies]
+# The default features, but window decorations without a title on Wayland: drawing the
+# title needs ttf-parser, which is unmaintained (RUSTSEC-2026-0192).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+
+[lints]
+workspace = true

@@ -1,17 +1,15 @@
-//! Measures what each device of this machine reaches.
-//!
-//! ```bash
-//! cargo run --release --example benchmark
-//! ```
+//! What is measured. The build script goes through it, too, to find the kernels.
 
 use mibri::algorithm::{MatMul, Operation, Reduce, Scan, Sort};
 use mibri::half::f16;
 use mibri::prelude::*;
-use mibri::{Commands, DeviceKind, DeviceOptions, Result};
+use mibri::{Commands, DeviceKind, Result};
 use std::time::Instant;
 
-struct Benchmark {
-    device: Device,
+pub struct Benchmark {
+    pub device: Device,
+    /// Whether nothing is measured, and everything done once.
+    pub is_rehearsal: bool,
 }
 
 impl Benchmark {
@@ -20,6 +18,12 @@ impl Benchmark {
     /// first run compiles the kernels.
     fn time(&self, record: impl Fn(&mut Commands) -> Result<()>) -> Result<f64> {
         let mut best = f64::INFINITY;
+        if self.is_rehearsal {
+            let mut commands = self.device.commands();
+            record(&mut commands)?;
+            commands.submit()?;
+            return Ok(best);
+        }
         let (first, mut runs) = (Instant::now(), 0);
         while runs < 4 || first.elapsed().as_secs_f64() < 0.3 {
             runs += 1;
@@ -33,6 +37,9 @@ impl Benchmark {
     }
 
     fn report(name: &str, amount: f64, unit: &str, seconds: f64) {
+        if seconds == f64::INFINITY {
+            return;
+        }
         println!("  {name:<28} {:>10.1} {unit}  ({:.3} ms)", amount / seconds, seconds * 1e3);
     }
 
@@ -83,7 +90,10 @@ impl Benchmark {
 
         let buffers: Vec<_> = (0..16).map(|_| self.device.buffer_from(&[1.0f32; 64])).collect::<Result<_>>()?;
         let count = 10_000;
-        for (name, shared) in [("10 k dispatches, in order", true), ("10 k dispatches, apart", false)] {
+        let is_real = !self.is_rehearsal;
+        for (name, shared) in
+            [("10 k dispatches, in order", true), ("10 k dispatches, apart", false)].into_iter().filter(|_| is_real)
+        {
             let mut best = [f64::INFINITY; 2];
             for _ in 0..4 {
                 let start = Instant::now();
@@ -101,30 +111,19 @@ impl Benchmark {
             Self::report("  of it recording", count as f64 * 1e-6, "M/s   ", best[0]);
         }
 
-        let descriptor = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1024, 1024).target();
-        let target = self.device.texture(descriptor)?;
-        let places = self.device.buffer_from(&vec![Float4::new(0.0, 0.0, 0.02, 0.02); 1024])?;
         let count = if self.device.info().kind == DeviceKind::CPU { 1_000 } else { 10_000u32 };
         let mut best = [f64::INFINITY; 2];
-        for _ in 0..4 {
-            let start = Instant::now();
-            let mut commands = self.device.commands();
-            commands.render(&Targets::new(&target, Load::Clear([0.0; 4])), |pass| {
-                for i in 0..count {
-                    let color = Float4::new(0.1, 0.2, 0.3, 0.5);
-                    let state = DrawState::default().blend(Blend::Over).topology(Topology::TriangleStrip);
-                    pass.draw(rectangle(&places, i % 1024), plain(color), state, 0..4, 0..1)?;
-                }
-                Ok(())
-            })?;
-            let fence = commands.submit()?;
-            best[0] = best[0].min(start.elapsed().as_secs_f64());
-            fence.wait()?;
-            best[1] = best[1].min(start.elapsed().as_secs_f64());
+        for _ in 0..if self.is_rehearsal { 1 } else { 4 } {
+            let times = self.small_draws(count)?;
+            best = std::array::from_fn(|i| best[i].min(times[i]));
         }
+        let best = if self.is_rehearsal { [f64::INFINITY; 2] } else { best };
         Self::report("small draws", count as f64 * 1e-6, "M/s   ", best[1]);
         Self::report("  of it recording", count as f64 * 1e-6, "M/s   ", best[0]);
 
+        if self.is_rehearsal {
+            return Ok(());
+        }
         let data = vec![1u8; 64 << 20];
         let memory = self.device.buffer::<u8>(data.len())?;
         let mut best = [f64::INFINITY; 2];
@@ -142,14 +141,34 @@ impl Benchmark {
         Ok(())
     }
 
+    /// Seconds until so many draws of a rectangle are recorded, and drawn.
+    fn small_draws(&self, count: u32) -> Result<[f64; 2]> {
+        let descriptor = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1024, 1024).target();
+        let target = self.device.texture(descriptor)?;
+        let places = self.device.buffer_from(&vec![Float4::new(0.0, 0.0, 0.02, 0.02); 1024])?;
+        let start = Instant::now();
+        let mut commands = self.device.commands();
+        commands.render(&Targets::new(&target, Load::Clear([0.0; 4])), |pass| {
+            for i in 0..count {
+                let color = Float4::new(0.1, 0.2, 0.3, 0.5);
+                let state = DrawState::default().blend(Blend::Over).topology(Topology::TriangleStrip);
+                pass.draw(rectangle(&places, i % 1024), plain(color), state, 0..4, 0..1)?;
+            }
+            Ok(())
+        })?;
+        let fence = commands.submit()?;
+        let recorded = start.elapsed().as_secs_f64();
+        fence.wait()?;
+        Ok([recorded, start.elapsed().as_secs_f64()])
+    }
+
     /// Whether the program was given this argument.
-    fn is_asked(what: &str) -> bool {
+    pub fn is_asked(what: &str) -> bool {
         std::env::args().skip(1).any(|argument| argument == what)
     }
 
-    /// `matrices` or `many` as an argument measures only these, and `interpret`
-    /// the CPU without machine code.
-    fn run(&self) -> Result<()> {
+    /// `matrices` or `many` as an argument measures only these.
+    pub fn run(&self) -> Result<()> {
         if Self::is_asked("matrices") {
             return self.products();
         }
@@ -251,18 +270,4 @@ fn scattered() -> (Float4, Float3) {
 #[fragment]
 fn shaded(#[input] color: Float3) -> Float4 {
     color.extend(1.0)
-}
-
-fn main() -> Result<()> {
-    let wanted = std::env::var("MIBRI_BACKEND").ok();
-    for info in Device::list() {
-        if wanted.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&info.backend.to_string())) {
-            continue;
-        }
-        let options = DeviceOptions { interpret: Benchmark::is_asked("interpret"), ..DeviceOptions::default() };
-        let device = Device::open(&info, options)?;
-        println!("{}: {}, subgroups of {}", info.backend, info.name, device.info().subgroup_size);
-        Benchmark { device }.run()?;
-    }
-    Ok(())
 }

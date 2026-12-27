@@ -571,3 +571,51 @@ fn tiles_are_not_stored_to_buffers_that_are_read() {
         assert!(matches!(&error, Error::Kernel(message) if message.contains("&mut")), "{error}");
     });
 }
+
+/// What comes after the end of a kernel does not run, also if it is a barrier.
+#[kernel(workgroup = 16)]
+fn ended(out: &mut [u32], n: u32) {
+    let mut a = 1u32;
+    a += n;
+    let i = Global::id().x;
+    out[i] = a;
+    if n > 3 {
+        return;
+    } else {
+        return;
+    }
+    Group::barrier();
+    out[i] = 8;
+}
+
+#[test]
+fn barriers_after_the_end() {
+    Devices::each(|device| {
+        let out = device.buffer_from(&[0u32; 16]).unwrap();
+        device.run(ended(&out, 5), 16).unwrap();
+        assert_eq!(out.read().unwrap(), [6; 16]);
+    });
+}
+
+#[kernel(workgroup = 5)]
+fn extremes(values: &[f32], out: &mut [f32]) {
+    let i = Global::id().x;
+    out[i * 2] = Subgroup::min(values[i]);
+    out[i * 2 + 1] = Subgroup::max(values[i]);
+}
+
+/// Lanes that do not exist add nothing, not even where there is no number.
+#[test]
+fn extremes_of_no_numbers() {
+    Devices::each(|device| {
+        let values = device.buffer_from(&[f32::NAN; 5]).unwrap();
+        let out = device.buffer_from(&[0f32; 10]).unwrap();
+        device.run(extremes(&values, &out), 5).unwrap();
+        let result = out.read().unwrap();
+        // (SPIR-V does not say what becomes of a NaN here.)
+        if device.info().backend == mibri::BackendKind::Vulkan {
+            return;
+        }
+        assert!(result.iter().all(|value| value.is_nan()), "{result:?}");
+    });
+}

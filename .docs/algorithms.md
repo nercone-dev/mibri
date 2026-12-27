@@ -58,8 +58,8 @@ Four kernels cover a product (`MatMul::cover`, `MatMul::general`):
   can (30 to 230 GB/s).
 - The **processor kernel** is the outer one for processors. It goes through the inner dimension in
   blocks of 256, so that the rows of `b` stay in the cache. Halves are converted to `f32` before
-  (`MatMul::widened`), a block of both factors at a time: Cranelift has no arithmetic for them, and
-  the kernel would convert each element many times.
+  (`MatMul::widened`), a block of both factors at a time:
+  otherwise the kernel would convert each element many times.
 
 Kernels ask for shared memory once, although they describe a product twice (`MatMul::room_for_parts`), and
 take fewer tiles, or none, if their sums do not fit (`MatMul::stores_tiles`). Vulkan allows a device to have

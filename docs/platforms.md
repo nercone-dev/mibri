@@ -19,18 +19,16 @@ With Vulkan 1.2 a device needs `VK_KHR_synchronization2`, `VK_KHR_dynamic_render
 
 ## The two ways of the CPU backend
 
-| | Machine code | Interpreter |
+| | Compiled with the program | Interpreted |
 |---|---|---|
-| Where | x86-64 with SSE4.2 and AArch64, on Linux, Android, Windows, macOS and BSDs | Everywhere else, and if you ask for it (`DeviceOptions::interpret`) |
-| Speed | | A fifth to a twentieth for most kernels, less for sorting, and the same for products of large matrices |
-| Lanes of a subgroup | 8 | 32 |
+| Which kernels | Those that a build script [found](precompiling.md) | All others |
+| Speed | | A quarter to a fiftieth for most kernels, and the same for products of large matrices |
+| Lanes of a subgroup | 8 | 32 if nothing is compiled, and otherwise 8, too |
 
-The interpreter makes no code while the program runs. iOS, tvOS, watchOS and visionOS allow no
-other way, and hardened or sandboxed programs elsewhere may not either: Mibri tries once, and
-takes the interpreter if the system refuses. On macOS, a program with the hardened runtime, which Apple
-asks for to notarize it, needs the entitlement `com.apple.security.cs.allow-jit` for machine code. On 32-bit x86 and Arm, RISC-V, PowerPC,
-LoongArch, s390x and WebAssembly it is what runs. The results are the same, but for the last bits of `sin`,
-`exp` and the like, and of sums of products where only one of the two has an instruction that rounds once.
+Both work on every system and processor, because neither makes code while the program runs. Compiled kernels use
+AVX2 with FMA and F16C on x86-64 where the processor has them, and what every processor of the architecture has
+elsewhere. The results are the same, but for the last bits of `sin`, `exp` and the like, and of sums of products where
+only one of the two has an instruction that rounds once.
 
 Where a program cannot start threads, as on `wasm32-unknown-unknown` and `wasm32-wasip1`, work is
 done when it is submitted, by the thread that does so.
@@ -40,7 +38,7 @@ that a 32-bit program can hold a few GiB in all, whatever `Device::memory` says 
 
 ## What was tested
 
-Every test ran on all of these:
+Every test ran on all of these, on the first five lines also with kernels that were compiled ahead:
 
 | Backend | Hardware | System |
 |---|---|---|
@@ -60,7 +58,9 @@ Every test ran on all of these:
 - The simulators of Apple's systems offer no GPU that Mibri can use: they run on the CPU.
 - Mibri has not run on NVIDIA's own hardware and driver yet: the CUDA backend was tested
   through [ZLUDA](https://github.com/vosen/ZLUDA), and its programs were given to
-  NVIDIA's own assembler.
+  NVIDIA's own assembler. ZLUDA itself ends the program if a thread waits for a device while
+  its thread-local variables are dropped.
+- Metal libraries that are compiled ahead (`Profile::metal` with Xcode's Metal Toolchain) were not tested yet.
 
 ## Differences
 
@@ -74,6 +74,7 @@ These remain although the source is the same:
 | `f16` arithmetic | Done with 32 bits on CPU and CUDA, and on Vulkan devices without `shaderFloat16` |
 | `f64` to `f16` | Rounded twice on Vulkan devices without `shaderFloat16` |
 | Division of floats | Vulkan devices may be wrong in the last two bits |
+| `Subgroup::min` and `max` of nothing but NaN | NaN, but an infinity on some Vulkan devices |
 | Subnormal `f32` | Metal and Vulkan devices may take them for zero |
 | `mul_add` | Vulkan devices without `VK_KHR_shader_fma` may round twice |
 | Accuracy of `sin`, `exp`, ... | Differs in the last bits |

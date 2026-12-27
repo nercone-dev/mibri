@@ -1,0 +1,292 @@
+use super::{Fingerprint, Format, Profile};
+use crate::backend::Backend;
+use crate::backend::idle::IdleBackend;
+use crate::backend::recorder::Recorder;
+use crate::compile::c::CWriter;
+use crate::compile::processor::{Instructions, Processor};
+use crate::device::{BackendKind, Device, DeviceOptions, Lock};
+use crate::error::{Error, Result};
+use crate::ir::Kernel;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+type Seen = BTreeMap<Fingerprint, (Format, Kernel)>;
+
+/// Compiles kernels while a program is built.
+///
+/// ```no_run
+/// // build.rs
+/// use mibri::prelude::*;
+///
+/// // The same source as in the program.
+/// # /*
+/// #[path = "src/kernels.rs"]
+/// mod kernels;
+/// # */
+/// # mod kernels {
+/// #     use mibri::prelude::*;
+/// #     #[kernel]
+/// #     pub fn double(values: &mut [f32]) {
+/// #         let i = Global::id().x;
+/// #         values[i] = values[i] * 2.0;
+/// #     }
+/// # }
+///
+/// fn main() -> mibri::Result<()> {
+///     let mut precompiler = mibri::Precompiler::for_build_script()?;
+///     for profile in precompiler.processors()? {
+///         precompiler.record(profile, |device| {
+///             // Whatever the program does with a device. Nothing is computed.
+///             let values = device.buffer::<f32>(1)?;
+///             device.run(kernels::double(&values), 1)?;
+///             Ok(())
+///         })?;
+///     }
+///     precompiler.finish()
+/// }
+/// ```
+pub struct Precompiler {
+    directory: PathBuf,
+    seen: Arc<Mutex<Seen>>,
+    /// The kernels of GPUs whose code was written.
+    written: Option<BTreeSet<Fingerprint>>,
+}
+
+impl Precompiler {
+    /// The file that [`precompiled!`](crate::precompiled) looks for.
+    const FILE: &'static str = "mibri.rs";
+    /// The directory beside it with what GPUs run.
+    const CODE: &'static str = "mibri";
+
+    /// Writes to a directory.
+    pub fn new(directory: impl Into<PathBuf>) -> Self {
+        Self { directory: directory.into(), seen: Arc::default(), written: None }
+    }
+
+    /// Writes to where Cargo wants files of build scripts.
+    pub fn for_build_script() -> Result<Self> {
+        Ok(Self::new(Self::variable("OUT_DIR")?))
+    }
+
+    fn variable(name: &str) -> Result<String> {
+        std::env::var(name).map_err(|error| Error::Invalid(format!("{name}, which Cargo sets: {error}")))
+    }
+
+    /// Every processor that the program is built for, as Cargo tells build
+    /// scripts: two kinds on x86-64, and otherwise one.
+    pub fn processors(&self) -> Result<Vec<Profile>> {
+        let [arch, vendor] = ["CARGO_CFG_TARGET_ARCH", "CARGO_CFG_TARGET_VENDOR"].map(Self::variable);
+        let [features, atomics] = ["CARGO_CFG_TARGET_FEATURE", "CARGO_CFG_TARGET_HAS_ATOMIC"]
+            .map(|name| std::env::var(name).unwrap_or_default());
+        let processors = Processor::of_target(&arch?, &vendor?, &features, &atomics);
+        processors.into_iter().map(|processor| Profile::processor(processor, Processor::LANES)).collect()
+    }
+
+    /// Goes through the work of a program on a device that looks like `profile`
+    /// and does nothing: what is read is zero, or what was written. Kernels that
+    /// are used, those of algorithms and draws among them, are noted.
+    pub fn record(&mut self, profile: Profile, program: impl FnOnce(&Device) -> Result<()>) -> Result<()> {
+        let backend: Arc<dyn Backend> = Arc::new(IdleBackend::new(profile));
+        let backend = self.recorder(backend)?;
+        // SAFETY: the backend keeps allocations as it should, and no work is
+        // done that could touch any.
+        let device = unsafe { Device::from_backend(backend, &DeviceOptions::default()) }?;
+        program(&device)?;
+        device.wait()
+    }
+
+    /// A backend that does what another one does, and whose kernels are noted. A
+    /// device of the CPU backend that interprets has other kernels, and is refused.
+    pub fn recorder(&self, backend: Arc<dyn Backend>) -> Result<Arc<dyn Backend>> {
+        let profile = backend.profile();
+        let Profile { target, format, .. } =
+            profile.ok_or_else(|| Error::Invalid("no kernels can be compiled ahead for the backend".to_owned()))?;
+        if target != *backend.target() {
+            return Err(Error::Invalid("the device builds kernels to interpret them, not to compile them".to_owned()));
+        }
+        let seen = self.seen.clone();
+        Ok(Arc::new(Recorder::new(backend, move |kernel: &Kernel| {
+            let fingerprint = Fingerprint::of(&format, kernel);
+            Lock::get(&seen).entry(fingerprint).or_insert_with(|| (format.clone(), kernel.clone()));
+        })))
+    }
+
+    /// The kernels that were noted, in order.
+    pub fn fingerprints(&self) -> Vec<Fingerprint> {
+        Lock::get(&self.seen).keys().copied().collect()
+    }
+
+    /// How many kernels were noted.
+    pub fn len(&self) -> usize {
+        Lock::get(&self.seen).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Compiles what was noted, and writes the file for
+    /// [`precompiled!`](crate::precompiled). After more was noted this can be
+    /// done again, and then only compiles what is new.
+    pub fn finish(&mut self) -> Result<()> {
+        let code = self.directory.join(Self::CODE);
+        if self.written.is_none() {
+            if code.exists() {
+                // What an earlier run of the build script left.
+                std::fs::remove_dir_all(&code).map_err(|error| Self::failed(&code, error))?;
+            }
+            std::fs::create_dir_all(&code).map_err(|error| Self::failed(&code, error))?;
+        }
+        let written = self.written.get_or_insert_default();
+        let seen = Lock::get(&self.seen);
+        Self::compile_all(&seen, written, &code)?;
+        written.extend(seen.keys());
+        let mut processors: Vec<(Instructions, u32)> = Vec::new();
+        let (mut functions, mut entries) = (String::new(), String::new());
+        for (index, (fingerprint, (format, kernel))) in seen.iter().enumerate() {
+            let refused = |backend, message| Error::Compile { backend, kernel: kernel.name.clone(), message };
+            let code = if let Format::Processor { instructions, lanes } = format {
+                if !processors.contains(&(*instructions, *lanes)) {
+                    processors.push((*instructions, *lanes));
+                }
+                let name = format!("kernel_{index}");
+                let source = format.rust("run", kernel).map_err(|message| refused(BackendKind::CPU, message))?;
+                // (Compilers divide their work by modules.)
+                let _ = writeln!(
+                    functions,
+                    "/// {}\nmod {name} {{\nuse super::*;\n{}}}",
+                    kernel.name.escape_debug(),
+                    source.text
+                );
+                format!("Processor(ProcessorCode::new({name}::run, {}))", source.context_size)
+            } else {
+                format!("Bytes(include_bytes!({:?}))", code.join(fingerprint.to_string()))
+            };
+            let _ = writeln!(
+                entries,
+                "    PrecompiledKernel {{ fingerprint: Fingerprint({:?}), code: PrecompiledCode::{code} }},",
+                fingerprint.0
+            );
+        }
+        let processors: Vec<_> = processors
+            .into_iter()
+            .map(|(instructions, lanes)| format!("(Instructions::{instructions:?}, {lanes})"))
+            .collect();
+        let path = self.directory.join(Self::FILE);
+        let text = format!(
+            "// Written by Mibri.\n{{\n\
+             #[allow(warnings, clippy::all, clippy::pedantic, clippy::restriction)]\nmod kernels {{\n\
+             use ::mibri::compile::processor::{{Instructions, ProcessorCode, lanes::*}};\n\
+             use ::mibri::precompile::{{Fingerprint, Precompiled, PrecompiledCode, PrecompiledKernel}};\n\n\
+             {functions}\
+             const PROCESSORS: &[(Instructions, u32)] = &[{}];\n\
+             // SAFETY: the functions were written for the kernels with these fingerprints.\n\
+             const KERNELS: &[PrecompiledKernel] = unsafe {{ &[\n{entries}] }};\n\
+             // SAFETY: as above.\n\
+             pub const PRECOMPILED: Precompiled = unsafe {{ Precompiled::new(PROCESSORS, KERNELS) }};\n\
+             }}\nkernels::PRECOMPILED\n}}\n",
+            processors.join(", ")
+        );
+        std::fs::write(&path, text).map_err(|error| Self::failed(&path, error))
+    }
+
+    fn failed(path: &Path, error: std::io::Error) -> Error {
+        Error::Invalid(format!("{}: {error}", path.display()))
+    }
+
+    /// Writes a file for each kernel of a GPU. Some compilers take a good part of a
+    /// second for each, so several run at once.
+    fn compile_all(seen: &Seen, written: &BTreeSet<Fingerprint>, directory: &Path) -> Result<()> {
+        let is_wanted = |(fingerprint, (format, _)): &(&Fingerprint, &(Format, Kernel))| {
+            !matches!(format, Format::Processor { .. }) && !written.contains(*fingerprint)
+        };
+        let kernels: Vec<_> = seen.iter().filter(is_wanted).collect();
+        let next = AtomicUsize::new(0);
+        let work = || -> Result<()> {
+            while let Some((fingerprint, (format, kernel))) = kernels.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let path = directory.join(fingerprint.to_string());
+                let bytes = Self::compile(format, kernel, &path)?;
+                std::fs::write(&path, bytes).map_err(|error| Self::failed(&path, error))?;
+            }
+            Ok(())
+        };
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(kernels.len());
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            threads.into_iter().try_for_each(|thread| {
+                let ended = Err(Error::Invalid("a panic ended the compilation of kernels".to_owned()));
+                thread.join().unwrap_or(ended)
+            })
+        })
+    }
+
+    /// What a driver takes with the least left to do.
+    fn compile(format: &Format, kernel: &Kernel, path: &Path) -> Result<Vec<u8>> {
+        let source = format.write(kernel);
+        let source = source.map_err(|message| Error::Kernel(format!("{}: {message}", kernel.name)))?;
+        match format {
+            Format::Metal => Ok(Self::metal_library(kernel, &source, path).unwrap_or_else(|message| {
+                // The device compiles the source instead, as it would without this.
+                let message = message.lines().next().unwrap_or_default();
+                println!("cargo::warning=no Metal library of {}: {message}", kernel.name);
+                source
+            })),
+            Format::HIP { .. } => Self::hip_code(format, kernel, &source),
+            _ => Ok(source),
+        }
+    }
+
+    /// Compiles with the tools of Xcode, which have to be installed.
+    fn metal_library(kernel: &Kernel, source: &[u8], path: &Path) -> std::result::Result<Vec<u8>, String> {
+        let system = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "macos".to_owned());
+        let kind = std::env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
+        let has_tensors = CWriter::has_tensors(kernel);
+        // The oldest systems that Mibri runs on, so that the library does not ask
+        // for the newest.
+        let (sdk, target) = match (system.as_str(), kind.as_str()) {
+            ("ios", "macabi") => ("macosx", "ios18.0-macabi"),
+            ("ios", "sim") => ("iphonesimulator", "ios18.0-simulator"),
+            ("ios", _) => ("iphoneos", "ios18.0"),
+            ("tvos", "sim") => ("appletvsimulator", "tvos18.0-simulator"),
+            ("tvos", _) => ("appletvos", "tvos18.0"),
+            ("visionos", "sim") => ("xrsimulator", "xros2.0-simulator"),
+            ("visionos", _) => ("xros", "xros2.0"),
+            _ if has_tensors => ("macosx", "macos26.0"),
+            _ => ("macosx", "macos15.0"),
+        };
+        let [from, to] = ["metal", "metallib"].map(|extension| path.with_extension(extension));
+        std::fs::write(&from, source).map_err(|error| error.to_string())?;
+        let version = if has_tensors { "metal4.0" } else { "metal3.2" };
+        let result = Command::new("xcrun")
+            .args(["-sdk", sdk, "metal", &format!("-std={version}"), "-target", &format!("air64-apple-{target}")])
+            // The same as `Context::library` of the Metal backend asks for.
+            .args(["-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=precise", "-fpreserve-invariance"])
+            .args(["-w", "-o"])
+            .args([&to, &from])
+            .output();
+        let output = result.map_err(|error| error.to_string())?;
+        let library = if output.status.success() {
+            std::fs::read(&to).map_err(|error| error.to_string())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        };
+        [from, to].iter().for_each(|file| {
+            let _ = std::fs::remove_file(file);
+        });
+        library
+    }
+
+    #[cfg(all(feature = "hip", any(target_os = "linux", windows), target_pointer_width = "64"))]
+    fn hip_code(format: &Format, kernel: &Kernel, source: &[u8]) -> Result<Vec<u8>> {
+        crate::backend::hip::HIPBackend::compile_source(&kernel.name, source, &format.options())
+    }
+
+    #[cfg(not(all(feature = "hip", any(target_os = "linux", windows), target_pointer_width = "64")))]
+    fn hip_code(_format: &Format, _kernel: &Kernel, _source: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Unavailable("kernels for HIP are compiled on Linux or Windows, with the feature `hip`".to_owned()))
+    }
+}

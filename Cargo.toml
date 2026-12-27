@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/mibri-macros"]
+members = [".", "crates/mibri-macros", "examples/benchmark", "examples/window"]
+default-members = [".", "crates/mibri-macros"]
 
 [workspace.package]
 version = "0.6.0"
@@ -8,6 +9,10 @@ edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/nercone-dev/mibri"
+
+[workspace.lints.rust]
+# Set for tests with the kernels of an earlier run (.docs/testing.md).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mibri_precompiled)"] }
 
 [workspace.lints.clippy]
 # Acronyms are written in capitals (GPU, SPIRV, MSL).
@@ -31,11 +36,11 @@ categories = ["graphics", "hardware-support", "rendering", "concurrency"]
 default = ["cpu", "vulkan", "cuda", "hip", "metal", "surface"]
 # Every backend is found at run time: none needs an SDK to build, and one whose
 # driver is missing is simply not listed.
-cpu = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
-vulkan = ["dep:ash", "dep:gpu-allocator", "dep:spirv"]
-cuda = ["dep:libloading"]
-hip = ["dep:libloading"]
-metal = ["dep:objc2", "dep:objc2-metal", "dep:objc2-foundation", "dep:block2"]
+cpu = []
+vulkan = ["dep:ash"]
+cuda = []
+hip = []
+metal = ["dep:objc2", "dep:dispatch2", "dep:objc2-metal", "dep:objc2-foundation", "dep:block2"]
 # Presenting to windows.
 surface = ["dep:raw-window-handle", "dep:objc2-quartz-core", "dep:objc2-core-foundation"]
 
@@ -43,34 +48,25 @@ surface = ["dep:raw-window-handle", "dep:objc2-quartz-core", "dep:objc2-core-fou
 mibri-macros = { path = "crates/mibri-macros", version = "0.6.0" }
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 half = { version = "2.7", features = ["bytemuck"] }
-spirv = { version = "0.4", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 
-# Where there is a compiler that suits the processor, and programs may make code
-# (src/compile/processor.rs says the same). Elsewhere kernels are interpreted.
-[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(windows, all(unix, not(target_vendor = "apple")), target_os = "macos")))'.dependencies]
-cranelift-codegen = { version = "0.139", optional = true }
-cranelift-frontend = { version = "0.139", optional = true }
-cranelift-jit = { version = "0.139", optional = true }
-cranelift-module = { version = "0.139", optional = true }
-cranelift-native = { version = "0.139", optional = true }
-
-# Where drivers of CUDA and HIP exist.
-[target.'cfg(all(any(target_os = "linux", windows), target_pointer_width = "64"))'.dependencies]
-libloading = { version = "0.9", optional = true }
-
 [target.'cfg(any(windows, all(unix, not(target_vendor = "apple"))))'.dependencies]
-ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"], optional = true }
-gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"], optional = true }
+ash = { version = "0.38", default-features = false, features = ["std", "debug"], optional = true }
 
 # (watchOS has no Metal.)
 [target.'cfg(all(target_vendor = "apple", not(target_os = "watchos")))'.dependencies]
-objc2 = { version = "0.6", optional = true }
-block2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", optional = true }
-objc2-metal = { version = "0.3", optional = true }
-objc2-quartz-core = { version = "0.3", optional = true }
-objc2-core-foundation = { version = "0.3", optional = true }
+objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
+dispatch2 = { version = "0.3", default-features = false, features = ["alloc", "block2", "objc2"], optional = true }
+block2 = { version = "0.6", default-features = false, features = ["alloc"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObjCRuntime", "NSProcessInfo", "NSRange", "NSString", "NSThread", "NSZone"], optional = true }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "block2", "dispatch2", "MTLAllocation", "MTLArgument", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer",
+    "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDepthStencil",
+    "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPipeline", "MTLPixelFormat", "MTLRenderCommandEncoder",
+    "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes",
+], optional = true }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-metal", "CALayer", "CAMetalLayer", "CATransaction"], optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"], optional = true }
 
 [lints]
 workspace = true
@@ -82,13 +78,3 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-# (For the example with a window, where winit has any.)
-[target.'cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))'.dev-dependencies]
-# The default features, but window decorations without a title on Wayland: drawing the
-# title needs ttf-parser, which is unmaintained (RUSTSEC-2026-0192).
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
-
-[[example]]
-name = "window"
-required-features = ["surface"]

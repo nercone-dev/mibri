@@ -3,19 +3,20 @@
 mod float;
 mod team;
 
+use super::host::{AlignedMemory, HostAllocation};
 use super::{Allocation, Backend, Command, GroupCount, Program, QueueObject};
 use crate::atomic::AtomicU64;
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
-use crate::compile::processor::{Frame, ProcessorProgram, Way};
+use crate::compile::processor::{Frame, Instructions, Processor, ProcessorProgram};
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Target, TextureModel};
+use crate::ir::{Kernel, Target};
 use crate::memory::MemoryStatus;
 #[cfg(target_vendor = "apple")]
 use crate::memory::System;
+use crate::precompile::{PrecompiledCode, Profile, Supply};
 use float::FloatMode;
-use std::alloc::Layout;
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -27,77 +28,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use team::{Invitations, Team};
-
-/// Zeroed memory of the host, aligned for vectors and caches.
-struct AlignedMemory {
-    pointer: NonNull<u8>,
-    size: usize,
-    /// What the allocator gave, which `pointer` is inside of.
-    start: NonNull<u8>,
-    layout: Layout,
-}
-
-impl AlignedMemory {
-    const ALIGN: usize = 128;
-    /// What every allocator aligns to by itself. Asked for more, Rust's writes
-    /// the zeros itself, so that all of the memory is taken from the system at
-    /// once; otherwise a page is taken when it is first used.
-    const NATURAL: usize = 8;
-
-    fn new(size: usize) -> Result<Self> {
-        let failed = Error::OutOfMemory { bytes: size as u64 };
-        let layout = size.checked_add(Self::ALIGN).map(|bytes| Layout::from_size_align(bytes, Self::NATURAL));
-        let Some(Ok(layout)) = layout else { return Err(failed) };
-        // SAFETY: the layout has a size.
-        let start = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or(failed)?;
-        let before = start.addr().get().next_multiple_of(Self::ALIGN) - start.addr().get();
-        // SAFETY: less than `ALIGN` bytes on, `size` bytes are left.
-        let pointer = unsafe { start.add(before) };
-        Ok(Self { pointer, size, start, layout })
-    }
-}
-
-impl Drop for AlignedMemory {
-    fn drop(&mut self) {
-        // SAFETY: allocated with this layout, and nothing else frees it.
-        unsafe { std::alloc::dealloc(self.start.as_ptr(), self.layout) };
-    }
-}
-
-struct CPUAllocation {
-    pointer: NonNull<u8>,
-    size: u64,
-    location: MemoryLocation,
-    /// `None` for memory that belongs to someone else.
-    _memory: Option<AlignedMemory>,
-}
-
-// SAFETY: plain memory; who may touch it when is up to the frontend.
-unsafe impl Send for CPUAllocation {}
-// SAFETY: as above.
-unsafe impl Sync for CPUAllocation {}
-
-impl Allocation for CPUAllocation {
-    fn address(&self) -> u64 {
-        self.pointer.as_ptr() as u64
-    }
-
-    fn size(&self) -> u64 {
-        self.size
-    }
-
-    fn mapped(&self) -> Option<NonNull<u8>> {
-        Some(self.pointer)
-    }
-
-    fn location(&self) -> MemoryLocation {
-        self.location
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
 
 struct CPUProgram {
     code: ProcessorProgram,
@@ -114,7 +44,9 @@ impl Program for CPUProgram {
 pub struct CPUBackend {
     info: DeviceInfo,
     target: Target,
-    way: Way,
+    supply: Supply,
+    /// What this processor would run if it was compiled.
+    profile: Profile,
     team: Arc<Team>,
 }
 
@@ -159,35 +91,41 @@ impl CPUBackend {
     }
 
     pub fn list() -> Vec<DeviceInfo> {
-        vec![Self::describe(Way::best().usual_lanes())]
+        vec![Self::describe(Processor::interpreted_lanes())]
+    }
+
+    /// What the processor can run of the kernels that were compiled with the
+    /// program: its own instructions first, and otherwise those that every
+    /// processor has.
+    fn compiled_for(options: &DeviceOptions) -> Option<(Processor, u32)> {
+        let known = |instructions, lanes| {
+            options.precompiled.iter().any(|precompiled| precompiled.processors().contains(&(instructions, lanes)))
+        };
+        let host = Processor::of_host();
+        let usual =
+            Processor { instructions: Instructions::Usual, fma: Processor::FUSES_USUALLY, tiles: false, ..host };
+        let lanes = options.cpu_subgroup_size.unwrap_or(Processor::LANES);
+        if known(host.instructions, lanes) {
+            return Some((host, lanes));
+        }
+        known(Instructions::Usual, lanes).then_some((usual, lanes))
     }
 
     pub fn open(_index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
-        let way = if options.interpret { Way::Interpreted } else { Way::best() };
-        let lanes = options.cpu_subgroup_size.unwrap_or(way.usual_lanes());
-        if !ProcessorProgram::LANES.contains(&lanes) {
-            let known = ProcessorProgram::LANES;
-            return Err(Error::Invalid(format!("subgroups on the CPU have one of {known:?} lanes, not {lanes}")));
-        }
-        let team = Team::new(options.threads.unwrap_or_else(DeviceOptions::usual_threads).max(1));
-        let target = Target {
-            backend: BackendKind::CPU,
-            checked,
-            subgroup_size: lanes,
-            textures: TextureModel::Memory,
-            // (A step of the interpreter is best spent on all of a function.)
-            own_math: way == Way::Native,
-            fma: way.has_fma(),
-            exact_fma: way == Way::Interpreted || way.has_fma(),
-            reductions: way.reductions(),
-            float_atomics: false,
-            long_loops: way == Way::Native,
-            tiles: way.tiles(),
-            tile_alignment: 1,
-            max_groups: [u32::MAX; 3],
-            max_invocations: None,
+        let compiled = Self::compiled_for(options);
+        let (processor, best) =
+            compiled.unwrap_or((Processor::of_host(), options.cpu_subgroup_size.unwrap_or(Processor::LANES)));
+        let mut profile = Profile::processor(processor, best)?;
+        profile.target.checked = checked;
+        let (lanes, target) = if compiled.is_some() {
+            (best, profile.target.clone())
+        } else {
+            let lanes = options.cpu_subgroup_size.unwrap_or(Processor::interpreted_lanes());
+            (lanes, Processor::interpreted_target(lanes, checked))
         };
-        Ok(Arc::new(Self { info: Self::describe(lanes), target, way, team: Arc::new(team) }))
+        let team = Team::new(options.threads.unwrap_or_else(DeviceOptions::usual_threads).max(1));
+        let supply = Supply::new(profile.format.clone(), options);
+        Ok(Arc::new(Self { info: Self::describe(lanes), target, supply, profile, team: Arc::new(team) }))
     }
 }
 
@@ -200,14 +138,17 @@ impl Backend for CPUBackend {
         &self.target
     }
 
+    fn profile(&self) -> Option<Profile> {
+        Some(self.profile.clone())
+    }
+
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
-        let bytes = usize::try_from(size).ok().and_then(|size| size.checked_next_multiple_of(16));
-        let memory = AlignedMemory::new(bytes.ok_or(Error::OutOfMemory { bytes: size })?)?;
-        Ok(Arc::new(CPUAllocation { pointer: memory.pointer, size, location, _memory: Some(memory) }))
+        Ok(Arc::new(HostAllocation::new(size, location)?))
     }
 
     unsafe fn import(&self, pointer: NonNull<u8>, size: u64) -> Result<Arc<dyn Allocation>> {
-        Ok(Arc::new(CPUAllocation { pointer, size, location: MemoryLocation::HostRead, _memory: None }))
+        // SAFETY: passed on to the caller.
+        Ok(Arc::new(unsafe { HostAllocation::import(pointer, size) }))
     }
 
     fn memory(&self) -> Result<MemoryStatus> {
@@ -215,7 +156,14 @@ impl Backend for CPUBackend {
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
-        let code = ProcessorProgram::compile(kernel, self.info.subgroup_size, self.way)?;
+        let lanes = self.info.subgroup_size;
+        let code = match self.supply.find(kernel, BackendKind::CPU)? {
+            // SAFETY: the code was made for this kernel and these lanes, and for
+            // instructions that the processor has: all of that is a part of what
+            // it was looked up by.
+            Some(PrecompiledCode::Processor(code)) => unsafe { ProcessorProgram::compiled(kernel, lanes, code) },
+            _ => ProcessorProgram::interpreted(kernel, lanes)?,
+        };
         Ok(Arc::new(CPUProgram { code, time: Mutex::default() }))
     }
 
@@ -517,8 +465,8 @@ impl Worker {
         // The block has to be as aligned as the types in it.
         let block = AlignedMemory::new(arguments.len())?;
         // SAFETY: the block is new and as large.
-        unsafe { std::ptr::copy_nonoverlapping(arguments.as_ptr(), block.pointer.as_ptr(), arguments.len()) };
-        let block = Span { from: block.pointer.as_ptr(), to: block.pointer.as_ptr() };
+        unsafe { std::ptr::copy_nonoverlapping(arguments.as_ptr(), block.pointer().as_ptr(), arguments.len()) };
+        let block = Span { from: block.pointer().as_ptr(), to: block.pointer().as_ptr() };
         let threads = (team.size() as u64).min(total);
         let next = AtomicU64::new(0);
         let work = Work { program, arguments: block, count, total, threads, next, failure: Mutex::new(None) };
@@ -540,14 +488,14 @@ impl Worker {
         // (A thread that ends may wait for work after it lost what it kept.)
         let kept = SCRATCH.try_with(RefCell::take).ok().flatten();
         let memory = match kept {
-            Some(memory) if memory.size >= size => memory,
+            Some(memory) if memory.size() >= size => memory,
             _ => AlignedMemory::new(size)?,
         };
-        let start = memory.pointer.as_ptr();
+        let start = memory.pointer().as_ptr();
         // SAFETY: the memory has room for both parts.
         f(start, unsafe { start.add(shared) });
         // One kernel that needs much must not take it from all others.
-        if memory.size <= Self::KEPT {
+        if memory.size() <= Self::KEPT {
             let _ = SCRATCH.try_with(|scratch| scratch.replace(Some(memory)));
         }
         Ok(())

@@ -1,7 +1,12 @@
 # Testing
 
-`cargo test` runs every test on every device of the machine, and on processors that can both with machine code
-and interpreted. `MIBRI_BACKEND` limits it to one backend.
+`cargo test` runs every test on every device of the machine. `MIBRI_BACKEND` limits it to one backend. The CPU interprets
+there, with 32 lanes and with 8.
+
+`tests/precompiled.sh` tests kernels that are compiled ahead, for the CPU and for GPUs: it notes the kernels of
+all tests (`MIBRI_TEST_RECORD`), compiles them into the tests (`--cfg mibri_precompiled`), and runs these again. Devices are
+then opened with `require_precompiled`, so that a kernel that is not found fails. A change of `RustWriter`, `lanes.rs`,
+`vectors.rs` or `scalar.rs` has to be tested this way: `cargo test` alone does not compile what they give.
 
 | File | Subject |
 |---|---|
@@ -13,6 +18,7 @@ and interpreted. `MIBRI_BACKEND` limits it to one backend.
 | `tests/language.rs` | What the macros make of Rust's syntax, and corners of the types |
 | `tests/safety.rs` | Mistakes in safe code give errors or defined results |
 | `tests/failures.rs` | Failures of the device reach the program |
+| `tests/precompile.rs` | Build scripts find the kernels that devices ask for |
 | Documentation | Every example of `README.md` and `docs/` |
 
 Tests state what the documentation or a specification promises (Rust's `as`, IEEE 754, the
@@ -43,14 +49,19 @@ drivers offer.
 Do not run the tests of HIP and of CUDA through ZLUDA at the same time. With some 18 processes on
 one AMD GPU, about one run in ten stood still: ROCm 7.2 waited inside of `hipModuleLoadData` for
 its own packet that clears the cache of code (`AqlQueue::ExecutePM4`), in every process at once.
-Why is not known. One backend after the other was not seen to do it.
+Why is not known. Twelve processes of HIP alone did it once, too. Run at most four test programs with HIP at a time.
 
 ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through NVIDIA's
 `ptxas` (`ptxas --gpu-name sm_70`) for `sm_70` and a current architecture.
 
-`cargo run --example window -- <backend> <frames>` checks windows, and
-`cargo run --release --example benchmark` speed: all of it, or only `matrices` or `many` (small pieces of
+`cargo run -p window -- <backend> <frames>` checks windows, and
+`cargo run --release -p benchmark` speed: all of it, or only `matrices` or `many` (small pieces of
 work). `MIBRI_BACKEND` chooses the backend there, too.
+
+The version for x86-64 without AVX2 needs a processor without it: `qemu-x86_64 -cpu Nehalem`.
+
+`threads_that_end_can_wait` ends about every third run with ZLUDA: ZLUDA's own thread-local variables are gone when the
+test waits. Leave it out there (`--skip`).
 
 ## Other processors and systems
 
@@ -71,15 +82,16 @@ The same works for `i686-unknown-linux-musl`, `riscv64gc-unknown-linux-musl`, `p
 
 | System | How |
 |---|---|
-| Simulators of iOS, tvOS, watchOS, visionOS | `CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn <device>"`, and `cargo test --target aarch64-apple-ios-sim --tests` |
+| Simulators of iOS, tvOS, watchOS, visionOS | (Kernels that were noted on the Mac suit them, too.) `CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn <device>"`, and `cargo test --target aarch64-apple-ios-sim --tests` |
 | Android | Push the test programs to `/data/local/tmp` with `adb` and run them there, with `TMPDIR` set to it |
 | WebAssembly | `wasm32-wasip1` in Node.js (`node:wasi`). Tests that need threads or files fail |
 
 32-bit programs run out of addresses when many tests open devices at the same time. Mesa's llvmpipe
 then gives pointers that lead nowhere, and the program crashes: use `RUST_TEST_THREADS=2`.
 
-Comparing the two ways of the CPU backend finds more than either alone: 15,000 random kernels with nested
-loops, `break`, `return`, arrays and barriers gave the same results before the interpreter was first released.
+Comparing the two ways of the CPU backend finds more than either alone. Random kernels with nested
+loops, `break`, `return`, arrays, barriers and operations of subgroups (about 1,200, with 4 to 32 lanes, on AArch64, AVX2 and
+SSE2) gave the same results before compiled kernels were first released.
 
 ## What was learned
 

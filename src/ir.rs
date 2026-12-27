@@ -16,6 +16,8 @@ pub use builder::{Builder, Target, TextureModel, TileShape};
 pub use optimize::Optimizer;
 pub use validate::Validator;
 
+use std::hash::{Hash, Hasher};
+
 /// The type of one value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scalar {
@@ -298,6 +300,16 @@ pub enum SubgroupOp {
     InclusiveAdd,
 }
 
+impl SubgroupOp {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
+        match self {
+            Self::And | Self::Or | Self::Xor => scalar.is_integer(),
+            _ => !matches!(scalar, Scalar::Bool),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AtomicOp {
     Load,
@@ -509,7 +521,7 @@ impl TextureShape {
 }
 
 /// How the mip level of a sample is chosen.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LevelOfDetail {
     /// From the derivatives of the coordinates; fragment shaders only.
     Automatic,
@@ -518,7 +530,7 @@ pub enum LevelOfDetail {
 
 /// Texture access. Handles are `U64` values taken from the argument block or
 /// from memory. Integer coordinates and layers are `U32`, others `F32`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureOp {
     Sample {
         texture: ValueID,
@@ -572,7 +584,7 @@ pub enum TileUse {
     Accumulator,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Statement {
     Let(ValueID, Op),
     Texture([ValueID; 4], TextureOp),
@@ -727,7 +739,7 @@ pub type Block = Vec<Statement>;
 
 /// A variable or array private to an invocation. Variables are zero at the
 /// start, the contents of arrays undefined.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Local {
     pub scalar: Scalar,
     /// `None` for a plain variable.
@@ -735,13 +747,13 @@ pub struct Local {
 }
 
 /// An array shared by a workgroup. Its contents are undefined at the start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Shared {
     pub scalar: Scalar,
     pub length: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tile {
     /// The product it belongs to.
     pub shape: TileShape,
@@ -779,7 +791,7 @@ pub enum Access {
 }
 
 /// One entry of the argument block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Parameter {
     /// 16 bytes at `offset`: the device address (`U64`), the number of
     /// elements (`U32`, saturated) of `element` bytes, whose addresses are
@@ -845,7 +857,7 @@ pub struct Varying {
 
 /// Inputs and outputs of the rendering stages. All of them are locals that are
 /// written before or read after the body.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Interface {
     /// Vertex: the clip-space position.
     pub position: Option<[LocalID; 4]>,
@@ -862,7 +874,7 @@ pub struct Interface {
 }
 
 /// A compiled-to-be function: a compute kernel or a shader.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kernel {
     pub name: String,
     pub stage: Stage,
@@ -880,6 +892,29 @@ pub struct Kernel {
     /// all of them take part.
     pub collective: bool,
     pub body: Block,
+}
+
+/// The name does not count: it changes nothing.
+impl Hash for Kernel {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            name: _,
+            stage,
+            workgroup: [x, y, z],
+            parameters,
+            argument_size,
+            values,
+            locals,
+            shared,
+            tiles,
+            interface,
+            collective,
+            body,
+        } = self;
+        // (Not as an array: numbers in a row are hashed as the machine holds them.)
+        (stage, x, y, z, argument_size, collective).hash(state);
+        (parameters, values, locals, shared, tiles, interface, body).hash(state);
+    }
 }
 
 impl Kernel {

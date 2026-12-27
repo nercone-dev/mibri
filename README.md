@@ -2,9 +2,9 @@
 
 A fast, high-performance, and versatile library for GPU-based image rendering and high-speed parallel computation.
 
-A kernel or shader is a Rust function in your program. Mibri compiles it at run
-time for the device it runs on: a CPU, or a GPU through Vulkan, CUDA, HIP (ROCm)
-or Metal.
+A kernel or shader is a Rust function in your program. Mibri compiles it for the
+device it runs on: a CPU, or a GPU through Vulkan, CUDA, HIP (ROCm) or Metal. A
+build script can do that together with your program.
 
 ```rust
 use mibri::prelude::*;
@@ -29,9 +29,12 @@ fn main() -> mibri::Result<()> {
 - **One source.** Kernels, shaders, buffers, textures and queues work the same on
   every backend. Devices without rendering hardware of their own (CPU, CUDA and
   HIP) draw with a rasterizer that is itself written as Mibri kernels.
-- **Nothing to install for building.** No SDK, no shader compiler, no build
-  script. Drivers are looked for at run time, and a program without any still
-  runs on the CPU, also where the system lets no program make machine code.
+- **Nothing to install for building.** No SDK and no shader compiler. Drivers are
+  looked for at run time, and a program without any still runs on the CPU.
+- **Compiled ahead if you like.** With [a few lines of a build
+  script](docs/precompiling.md) kernels become machine code, SPIR-V, PTX or Metal
+  libraries inside of your program. CPUs need this to be fast: Mibri makes no machine
+  code at run time, which many systems do not allow, and interprets what is missing.
 - **Safe by default.** Indices are kept inside of buffers, buffers live as long as
   work uses them, and commands wait for the ones they depend on.
 - **Fast.** Kernels are compiled for the constants and types they are used with.
@@ -64,7 +67,8 @@ showing pictures in windows (`surface`). All are on by default. Rust 1.98 or new
 is required.
 
 - [docs/](docs/README.md): how to use Mibri.
-- [examples/](examples/): a window with a triangle, and a benchmark of your devices.
+- [examples/](examples/): a window with a triangle, and a benchmark of your devices
+  with kernels that are compiled ahead.
 - [.docs/](.docs/architecture.md): how Mibri works inside, and why it is that way.
 
 ## License

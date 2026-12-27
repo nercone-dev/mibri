@@ -10,8 +10,11 @@ pub mod cpu;
 pub mod cuda;
 #[cfg(all(feature = "hip", any(target_os = "linux", windows), target_pointer_width = "64"))]
 pub mod hip;
+pub mod host;
+pub mod idle;
 #[cfg(all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")))]
 pub mod metal;
+pub mod recorder;
 #[cfg(all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple")))))]
 pub mod vulkan;
 
@@ -20,6 +23,7 @@ use crate::device::{BackendKind, DeviceInfo, DeviceOptions, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Target};
 use crate::memory::MemoryStatus;
+use crate::precompile::Profile;
 use crate::render::{PipelineState, RenderPass};
 use crate::texture::{SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureMemory, TextureRegion};
 use std::any::Any;
@@ -176,6 +180,12 @@ pub trait Backend: Send + Sync {
     fn info(&self) -> &DeviceInfo;
     /// What kernels are built for.
     fn target(&self) -> &Target;
+    /// What kernels have to be built for to be compiled with the program. `None` if
+    /// none can be.
+    fn profile(&self) -> Option<Profile> {
+        None
+    }
+
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>>;
 
     /// The memory of the device, and what is left of it now.

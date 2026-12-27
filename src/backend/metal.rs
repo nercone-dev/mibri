@@ -8,11 +8,12 @@ use super::{
 };
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
-use crate::compile::c::{CWriter, Dialect};
+use crate::compile::c::CWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
-use crate::ir::{Access, Builtin, Kernel, Op, Scalar, Target, TextureModel, TileShape};
+use crate::ir::{Access, Builtin, Kernel, Op, Target};
 use crate::memory::MemoryStatus;
+use crate::precompile::{Profile, Supply};
 use crate::render::{
     BlendFactor, Cull, DepthCompare, DrawArguments, IndexedDrawArguments, Load, PipelineState, RenderPass, Topology,
     Vertices,
@@ -22,6 +23,7 @@ use crate::texture::{
     TextureMemory, TextureRegion, TextureStorage,
 };
 use block2::RcBlock;
+use dispatch2::DispatchData;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::sel;
@@ -184,6 +186,7 @@ struct Context {
     samplers: Table,
     /// Fills memory with words; Metal itself fills with bytes.
     fill: OnceLock<Object<dyn MTLComputePipelineState>>,
+    supply: Supply,
 }
 
 // SAFETY: devices and pipeline states can be used from any thread.
@@ -195,6 +198,8 @@ impl Context {
     /// The language of kernels, and of those with tensors.
     const VERSION: MTLLanguageVersion = MTLLanguageVersion::Version3_2;
     const TENSOR_VERSION: MTLLanguageVersion = MTLLanguageVersion::Version4_0;
+    /// What a compiled library starts with.
+    const LIBRARY: &[u8] = b"MTLB";
 
     const FILL: &'static str = "#include <metal_stdlib>
 kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buffer(3)]],
@@ -202,6 +207,10 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
 
     fn message(error: &NSError) -> String {
         error.localizedDescription().to_string()
+    }
+
+    fn failure(name: &str, error: &NSError) -> Error {
+        Error::Compile { backend: BackendKind::Metal, kernel: name.to_owned(), message: Self::message(error) }
     }
 
     fn library(&self, name: &str, source: &str, version: MTLLanguageVersion) -> Result<Object<dyn MTLLibrary>> {
@@ -212,9 +221,24 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
         // Equal positions of two pipelines give equal depths.
         options.setPreserveInvariance(true);
         options.setLanguageVersion(version);
-        self.device.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options)).map_err(|error| {
-            Error::Compile { backend: BackendKind::Metal, kernel: name.to_owned(), message: Self::message(&error) }
-        })
+        let library = self.device.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options));
+        library.map_err(|error| Self::failure(name, &error))
+    }
+
+    /// The library of a kernel or shader: as it was compiled with the program, or
+    /// made of source.
+    fn library_of(&self, kernel: &Kernel) -> Result<Object<dyn MTLLibrary>> {
+        let mut bytes = self.supply.bytes(kernel, BackendKind::Metal)?;
+        if bytes.starts_with(Self::LIBRARY) {
+            let data = DispatchData::from_bytes(&bytes);
+            if let Ok(library) = self.device.newLibraryWithData_error(&data) {
+                return Ok(library);
+            }
+            // It was made for a newer system. The source suits all of them.
+            bytes = self.supply.source(kernel)?;
+        }
+        let version = if CWriter::has_tensors(kernel) { Self::TENSOR_VERSION } else { Self::VERSION };
+        self.library(&kernel.name, &String::from_utf8_lossy(&bytes), version)
     }
 
     fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Object<dyn MTLFunction>> {
@@ -228,17 +252,12 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
     fn compute(
         &self,
         name: &str,
-        source: &str,
+        library: &ProtocolObject<dyn MTLLibrary>,
         entry: &str,
-        version: MTLLanguageVersion,
     ) -> Result<Object<dyn MTLComputePipelineState>> {
-        let library = self.library(name, source, version)?;
-        let function = Self::function(&library, entry)?;
-        self.device.newComputePipelineStateWithFunction_error(&function).map_err(|error| Error::Compile {
-            backend: BackendKind::Metal,
-            kernel: name.to_owned(),
-            message: Self::message(&error),
-        })
+        let function = Self::function(library, entry)?;
+        let pipeline = self.device.newComputePipelineStateWithFunction_error(&function);
+        pipeline.map_err(|error| Self::failure(name, &error))
     }
 
     fn fill(&self) -> Result<&Object<dyn MTLComputePipelineState>> {
@@ -246,7 +265,8 @@ kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buf
             return Ok(fill);
         }
         // A failure is not kept: there may be room for it the next time.
-        let fill = self.compute("fill", Self::FILL, "mibri_fill", Self::VERSION)?;
+        let library = self.library("fill", Self::FILL, Self::VERSION)?;
+        let fill = self.compute("fill", &library, "mibri_fill")?;
         Ok(self.fill.get_or_init(|| fill))
     }
 
@@ -262,7 +282,7 @@ pub struct MetalBackend {
 }
 
 impl MetalBackend {
-    const LANES: u32 = 32;
+    const LANES: u32 = Profile::METAL_LANES;
     /// The most textures and samplers that can exist at a time.
     const TEXTURES: u32 = 1 << 18;
     const SAMPLERS: u32 = 2048;
@@ -284,28 +304,6 @@ impl MetalBackend {
         // Older systems cannot turn off assumptions about NaNs and order.
         let has_math_modes = MTLCompileOptions::new().respondsToSelector(sel!(setMathMode:));
         has_math_modes && device.supportsFamily(MTLGPUFamily::Metal3) && device.supportsFamily(MTLGPUFamily::Apple7)
-    }
-
-    /// Every GPU multiplies SIMD-group matrices. Those from the M5 and A19 on
-    /// have matrix units, which are many times as fast.
-    fn tiles(device: &ProtocolObject<dyn MTLDevice>) -> Vec<TileShape> {
-        let floats = [(Scalar::F32, Scalar::F32), (Scalar::F16, Scalar::F32), (Scalar::F16, Scalar::F16)];
-        let integers = [(Scalar::I8, Scalar::I32), (Scalar::U8, Scalar::U32)];
-        let shapes = |[rows, inner, columns]: [u32; 3], scalars: &[(Scalar, Scalar)]| -> Vec<TileShape> {
-            let shape = |(a, accumulator)| TileShape { rows, inner, columns, a, b: a, accumulator };
-            scalars.iter().copied().map(shape).collect()
-        };
-        let mut tiles = shapes([8; 3], &floats);
-        if Self::has_tensors(device) {
-            // Sums of `f32` from factors of `f32` in larger tiles take more
-            // registers than there are.
-            tiles.extend(shapes([16, 32, 32], &floats[..1]));
-            tiles.extend(shapes([32; 3], &floats[1..]));
-            tiles.extend(shapes([32; 3], &integers));
-            // Metal also allows 16 x 32 x 16. An M5 gave wrong sums of `i8` with
-            // it, and is faster with SIMD-group matrices for others.
-        }
-        tiles
     }
 
     /// Whether kernels can use the matrix units. Their operations come as source
@@ -348,32 +346,19 @@ impl MetalBackend {
         })
     }
 
-    pub fn open(index: usize, _options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
+    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
         autoreleasepool(|_| -> Result<Arc<dyn Backend>> {
             let device = Self::devices().into_iter().nth(index).filter(|device| Self::is_supported(device));
             let device = device.ok_or_else(|| Error::Unavailable(format!("there is no Metal device {index}")))?;
-            let target = Target {
-                backend: BackendKind::Metal,
-                checked,
-                subgroup_size: Self::LANES,
-                textures: TextureModel::Hardware,
-                own_math: false,
-                fma: true,
-                exact_fma: true,
-                reductions: Target::WORDS,
-                float_atomics: true,
-                long_loops: false,
-                tiles: Self::tiles(&device),
-                tile_alignment: 1,
-                max_groups: [u32::MAX; 3],
-                max_invocations: None,
-            };
+            let Profile { target, format, .. } = Profile::metal(Self::has_tensors(&device));
+            let target = Target { checked, ..target };
             let info = Self::describe(index, &device);
             let samplers = device.maxArgumentBufferSamplerCount().min(Self::SAMPLERS as usize) as u32;
             let context = Context {
                 textures: Table::new(&device, Self::TEXTURES)?,
                 samplers: Table::new(&device, samplers)?,
                 fill: OnceLock::new(),
+                supply: Supply::new(format, options),
                 device,
             };
             Ok(Arc::new(Self { context: Arc::new(context), info, target }))
@@ -466,6 +451,11 @@ impl Backend for MetalBackend {
         &self.target
     }
 
+    fn profile(&self) -> Option<Profile> {
+        let (info, target) = (self.info.clone(), self.target.clone());
+        Some(Profile { info, target, format: self.context.supply.format().clone() })
+    }
+
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
         autoreleasepool(|_| {
             if size > self.info.max_allocation {
@@ -517,13 +507,8 @@ impl Backend for MetalBackend {
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
         autoreleasepool(|_| {
-            let mut source = CWriter::prelude(Dialect::Metal).to_owned() + &CWriter::write(Dialect::Metal, kernel);
-            let mut version = Context::VERSION;
-            if CWriter::has_tensors(kernel) {
-                source.insert_str(0, CWriter::tensor_prelude());
-                version = Context::TENSOR_VERSION;
-            }
-            let pipeline = self.context.compute(&kernel.name, &source, CWriter::ENTRY, version)?;
+            let library = self.context.library_of(kernel)?;
+            let pipeline = self.context.compute(&kernel.name, &library, CWriter::ENTRY)?;
             let refuse = |message: String| {
                 Err(Error::Compile { backend: BackendKind::Metal, kernel: kernel.name.clone(), message })
             };
@@ -635,10 +620,7 @@ impl Backend for MetalBackend {
     fn pipeline(&self, vertex: &Kernel, fragment: &Kernel, state: &PipelineState) -> Result<Arc<dyn Program>> {
         autoreleasepool(|_| {
             let name = format!("{} and {}", vertex.name, fragment.name);
-            let function = |kernel: &Kernel, entry: &str| {
-                let source = CWriter::prelude(Dialect::Metal).to_owned() + &CWriter::write(Dialect::Metal, kernel);
-                Context::function(&*self.context.library(&kernel.name, &source, Context::VERSION)?, entry)
-            };
+            let function = |kernel: &Kernel, entry: &str| Context::function(&*self.context.library_of(kernel)?, entry);
             let descriptor = MTLRenderPipelineDescriptor::new();
             descriptor.setVertexFunction(Some(&*function(vertex, "mibri_vertex")?));
             descriptor.setFragmentFunction(Some(&*function(fragment, "mibri_fragment")?));

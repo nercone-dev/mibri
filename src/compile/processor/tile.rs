@@ -1,7 +1,6 @@
-//! Matrix products for processors, in vectors as wide as they have. Cranelift
-//! has no instructions for more than 128 bits, and the interpreter takes a step
-//! for each operation, but this code comes from the compiler of the library,
-//! once for each kind of processor.
+//! Matrix products for processors, in vectors as wide as they have. The
+//! interpreter takes a step for each operation, and compiled kernels keep to
+//! 256 bits, but this code is chosen for the processor when it runs.
 
 use crate::ir::{Scalar, Tile, TileShape};
 use half::f16;
@@ -80,18 +79,15 @@ impl ProcessorTile {
     const ROWS: usize = 12;
     const INNER: usize = 64;
     const COLUMNS: usize = 32;
+    const NARROW: [usize; 2] = [Self::ROWS, Self::COLUMNS];
     /// Rows and columns of the products that Apple's own library computes. Its
     /// matrix units need larger tiles.
-    #[cfg(target_vendor = "apple")]
     const WIDE: [usize; 2] = [32, 64];
 
-    /// The products there is code for, the fastest first.
-    pub fn shapes() -> Vec<TileShape> {
-        let sizes = [
-            #[cfg(target_vendor = "apple")]
-            Self::WIDE,
-            [Self::ROWS, Self::COLUMNS],
-        ];
+    /// The products there is code for, the fastest first; some only where the
+    /// system has Apple's library.
+    pub fn shapes(apple: bool) -> Vec<TileShape> {
+        let sizes: &[_] = if apple { &[Self::WIDE, Self::NARROW] } else { &[Self::NARROW] };
         let shape = |[rows, columns]: [usize; 2], a| TileShape {
             rows: rows as u32,
             inner: Self::INNER as u32,
@@ -100,7 +96,7 @@ impl ProcessorTile {
             b: a,
             accumulator: Scalar::F32,
         };
-        sizes.into_iter().flat_map(|size| [Scalar::F32, Scalar::F16].map(|scalar| shape(size, scalar))).collect()
+        sizes.iter().flat_map(|size| [Scalar::F32, Scalar::F16].map(|scalar| shape(*size, scalar))).collect()
     }
 
     /// Bytes a tile takes.

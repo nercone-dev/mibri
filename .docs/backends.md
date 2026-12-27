@@ -13,47 +13,54 @@ this: its base has to keep to the same limit.
 
 ## CPU
 
-There are two ways (`compile::processor::Way`): machine code from Cranelift, and an interpreter. Both run a
-subgroup at a time, and share the analysis, the tiles and the loop over the subgroups of a workgroup. Their results
-differ in the last bits of functions like `sin`, and where only one of them has `Target::fma`. The tests run both on
-processors that can, and the interpreter also with subgroups that do not fill its rows.
+There are two ways: machine code that was compiled with the program (`ProcessorCode`), and an interpreter. Both run a
+subgroup at a time, and share the analysis, the tiles, the loop over the subgroups of a workgroup, and what
+each operation means for one lane (`scalar.rs`). Their results differ in the last bits of functions like `sin`, and where only
+one of them has `Target::fma`.
 
-### Machine code
+A device has one `Target` for all kernels. If some were compiled for its processor (`CPUBackend::compiled_for`), it is that of
+compiled kernels, also for those that are missing and get interpreted. That is slower for them than with 32
+lanes. But the size of a subgroup is seen by programs, and cannot change from kernel to kernel.
 
-`compile/processor/native` translates to Cranelift. A subgroup is one call of the compiled
-function, and each value is a vector with a part for each lane.
+### Compiled kernels
+
+`compile/processor/source.rs` (`RustWriter`) writes a function for a kernel. A subgroup is one call, and each value is
+a scalar or a row, `Lanes<T, N>`.
 
 - `Analysis` finds values that are the same in all lanes (kept as one scalar) or grow
   by a constant from lane to lane (indices, so that memory is read as whole vectors).
 - Branches on values that differ between lanes run both ways with a mask of active
   lanes. Loops keep a mask of lanes that are still inside. A variable that lives in one
   block needs no mask when written, because lanes outside of the block never see it.
-- A barrier splits the function: it returns a number for where to go on, and the caller
-  runs all subgroups of the workgroup up to the barrier before the next part. Values that
-  are needed after a barrier live in a context in memory (`Spans`). Threads for each
+- A barrier ends the function: it returns a number for where to go on, and the caller
+  runs all subgroups of the workgroup up to the barrier before the next part. Statements with a barrier inside are written as
+  a machine, `loop { match part { .. } }`, and all others with the `if`, `loop` and labels of Rust. The compiler
+  turns the machine back into jumps. Values that are needed after a barrier are kept in the context (`Spans`). Coroutines
+  (`async`) would do that alone, but keep every such value in memory all the time. Threads for each
   invocation or fibers were considered; both cost much more for each barrier.
 - A `bool` that is loaded counts by its lowest bit. Shared memory starts with any bytes, and a
   mask whose bits differ would mix two values, or an index with its limit.
-- Halves are held as `f32` and rounded when they are stored or converted, with integer
-  arithmetic that is the same on every processor.
+- Halves are held as `f32` and rounded when they are stored or converted, with F16C or with integer
+  arithmetic that gives the same.
 - `f64` becomes `f16` by way of an `f32` whose last bit remembers that something was lost
   (rounding to odd). Without it the value would be rounded twice.
+- Lanes that must not touch memory read from `NOTHING`, and write to the first bytes of the context (`SINK`), so that
+  there is no branch for each lane.
+- What another thread writes may change between two reads. Compilers may read twice where the source reads once, and
+  then an index could pass the comparison and be another one afterwards. `Indices` finds the loads whose values
+  say where memory is reached. These are volatile (`Memory::fetch`); all others are not, as that would cost vectors.
 
-Cranelift was chosen over LLVM because it is a crate: nothing has to be installed, and it
-compiles a kernel in about a millisecond. LLVM would make better loops.
+Rows are arrays, not vectors of the processor: Rust has no portable ones in its stable version. The compiler makes vectors of
+loops over arrays, but gives up on long chains: 128 products and sums in a row became 2048 scalar
+instructions. So `vectors.rs` names the instructions for common operations (AVX2, SSE2, NEON), and leaves all others to
+the compiler. `[x; N]` for equal lanes became a call of `memset_pattern16` on Apple's systems; `Lanes::splat` avoids that.
 
-Whether the system lets a program run code that it makes is only known after trying, so `Native::is_supported`
-compiles an empty kernel, once. A single kernel that Cranelift does not manage is interpreted.
+On x86-64 there are two versions of each kernel, chosen when the device is opened: with AVX2, FMA and F16C
+(`#[target_feature]`), and with what the program is built for. Every function that a kernel calls is
+`#[inline(always)]` without features of its own, and gets those of the kernel. `type V` in the kernel says which instructions
+`vectors.rs` takes. AVX-512 is only used for matrix tiles, which are chosen at run time.
 
-macOS needs memory that was made for code (`CodeMemory`, `MAP_JIT`). With Cranelift's own, which becomes executable
-later, everything seems to work, but the system ends a program with the hardened runtime when it runs the code.
-`codesign -f -s - -o runtime <program>` shows what happens there, without and with
-`com.apple.security.cs.allow-jit`. Mac Catalyst lacks the function that such memory needs, and interprets.
-
-RISC-V is interpreted, although Cranelift knows it. Without the vector extension Cranelift has no vectors for
-it at all. With it (0.139, in QEMU 11 with `v=true,vlen=128`) `remainders_of_far_numbers` always crashed, and tests
-of rendering gave wrong pixels when others ran at the same time. Try again with a later version: every test
-has to pass many times, and on real hardware.
+Each kernel is a module: the compiler divides its work by modules.
 
 ### The interpreter
 
@@ -68,7 +75,7 @@ invocations.
   has to know.
 - Numbers, addresses, and positions in the workgroup are the same for every workgroup, and are written once
   for a dispatch (`ProcessorProgram::prepare`). That made short kernels a third faster.
-- Masks work as in machine code. All state is in the context, so a barrier only gives back the number of
+- Masks work as in compiled kernels. All state is in the context, so a barrier only gives back the number of
   the next step.
 - A subgroup may have fewer than 32 lanes. Then the others compute something that nobody looks at. No operation
   can end the program, whatever they hold.
@@ -77,8 +84,6 @@ invocations.
 
 Considered and not chosen:
 
-- **Cranelift's own interpreter (Pulley)**: its vectors have 128 bits, so four times as many steps, and it
-  would keep Cranelift among the dependencies where the point is to do without.
 - **A compiler of our own for 32-bit x86 and Arm**: much code for processors that few still use for this,
   and no help for systems that allow no code.
 - **All invocations of a workgroup at once**, which would need no barriers: the rows of large workgroups leave
@@ -86,7 +91,7 @@ Considered and not chosen:
 
 ### Both
 
-Cranelift has no vectors of more than 128 bits. Matrix products are therefore a unit of their own
+Kernels keep to vectors of 256 bits, and to one row for each operation. Matrix products are therefore a unit of their own
 (`processor/tile.rs`): code of the library for AVX2, AVX-512 or NEON, which kernels call for the tile
 operations. A tile is 12 x 64 x 32 elements, copied out of the matrices as `f32`, which also undoes
 strides that would fall on the same places of a cache. Products became four times as fast on a Ryzen
@@ -190,7 +195,7 @@ its vector (`lane_addresses`).
 - The elements of integer matrices are of a signed type if they have a sign, as drivers
   list them. All other integers are unsigned types.
 - Validation: `DeviceOptions::validation`. The tests turn it on.
-- `MemoryLocation::HostWrite` is memory of the host. gpu-allocator's `CpuToGpu` takes memory of the
+- `MemoryLocation::HostWrite` is memory of the host. `Purpose::Upload` takes memory of the
   card that the host can write to, if there is any, which fills the card with what was meant to stay
   outside. It is `MemoryLocation::DeviceWrite`, for those who want just that, and for arguments. A
   program that streams weights to an RX 9060 XT while kernels run was 1.7 times as fast with it:

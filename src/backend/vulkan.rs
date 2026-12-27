@@ -1,5 +1,6 @@
 //! Vulkan 1.3, or 1.2 with some extensions, on GPUs of every vendor.
 
+mod allocator;
 mod context;
 mod queue;
 #[cfg(feature = "surface")]
@@ -12,8 +13,10 @@ use crate::device::{BackendKind, DeviceInfo, DeviceOptions, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
 use crate::memory::MemoryStatus;
+use crate::precompile::Profile;
 use crate::render::{Blend, BlendFactor, Cull, DepthCompare, PipelineState, Topology};
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
+use allocator::{Part, Purpose};
 use ash::vk;
 use context::{Abilities, Context, Instance, Resident};
 use queue::VulkanQueue;
@@ -25,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 /// Where the memory of a buffer comes from.
 enum Memory {
-    Own(Option<gpu_allocator::vulkan::Allocation>),
+    Own(Option<Part>),
     /// Memory of the host, which belongs to someone else.
     Host(vk::DeviceMemory),
 }
@@ -68,12 +71,11 @@ impl VulkanAllocation {
     }
 
     fn new(context: &Arc<Context>, size: u64, location: MemoryLocation) -> Result<Self> {
-        use gpu_allocator::MemoryLocation as Kind;
-        let kind = match location {
-            MemoryLocation::Device => Kind::GpuOnly,
+        let purpose = match location {
+            MemoryLocation::Device => Purpose::Device,
             // (Memory of the host if there is none left.)
-            MemoryLocation::DeviceWrite => Kind::CpuToGpu,
-            MemoryLocation::HostWrite | MemoryLocation::HostRead => Kind::GpuToCpu,
+            MemoryLocation::DeviceWrite => Purpose::Upload,
+            MemoryLocation::HostWrite | MemoryLocation::HostRead => Purpose::Download,
         };
         // Kernels read small elements as part of whole words.
         let bytes = size.max(1).next_multiple_of(Self::WORDS);
@@ -92,13 +94,13 @@ impl VulkanAllocation {
                 size,
             };
             let requirements = device.get_buffer_memory_requirements(buffer);
-            let memory = context.allocate(requirements, kind, Resident::Buffer(buffer))?;
+            let memory = context.allocate(requirements, purpose, Resident::Buffer(buffer))?;
             // Memory of a discrete GPU may be mapped, but reading it is slow.
-            let coherent = memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+            let coherent = memory.properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
             if coherent && (location != MemoryLocation::Device || context.abilities.info.unified_memory) {
-                allocation.mapped = memory.mapped_ptr().map(NonNull::cast);
+                allocation.mapped = memory.mapped;
             }
-            let bound = device.bind_buffer_memory(buffer, memory.memory(), memory.offset());
+            let bound = device.bind_buffer_memory(buffer, memory.memory, memory.offset);
             allocation.memory = Memory::Own(Some(memory));
             bound.map_err(Context::error)?;
             let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
@@ -221,7 +223,7 @@ pub struct VulkanTexture {
     context: Arc<Context>,
     image: vk::Image,
     /// `None` for the images of a window, which belong to it.
-    memory: Option<gpu_allocator::vulkan::Allocation>,
+    memory: Option<Part>,
     owned: bool,
     format: vk::Format,
     aspect: vk::ImageAspectFlags,
@@ -320,7 +322,7 @@ struct TextureRemains {
     context: Arc<Context>,
     /// `None` for the images of a window, which belong to it.
     image: Option<vk::Image>,
-    memory: Option<gpu_allocator::vulkan::Allocation>,
+    memory: Option<Part>,
     views: Vec<vk::ImageView>,
     sampled: Vec<u32>,
     storage: Option<u32>,
@@ -443,7 +445,8 @@ struct Module<'a> {
 
 impl<'a> Module<'a> {
     fn new(context: &'a Context, kernel: &Kernel) -> Result<Self> {
-        let code = SPIRVWriter::write(kernel, &context.abilities.options);
+        let bytes = context.supply.bytes(kernel, BackendKind::Vulkan)?;
+        let code: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
         let info = vk::ShaderModuleCreateInfo::default().code(&code);
         // SAFETY: the writer gives valid modules, which use only what was
         // enabled.
@@ -478,7 +481,7 @@ impl VulkanBackend {
         let missing = || Error::Unavailable(format!("there is no Vulkan device {index}"));
         let device = instance.devices().get(index).copied().ok_or_else(missing)?;
         let abilities = Abilities::of(&instance, device, index, checked).ok_or_else(missing)?;
-        let context = Context::new(instance, device, abilities, options.memory_block)?;
+        let context = Context::new(instance, device, abilities, options)?;
         let beginner = Arc::new(VulkanQueue::new(context.clone(), QueueKind::General, None)?);
         Ok(Arc::new(Self { context, beginner }))
     }
@@ -543,6 +546,12 @@ impl Backend for VulkanBackend {
 
     fn target(&self) -> &Target {
         &self.context.abilities.target
+    }
+
+    fn profile(&self) -> Option<Profile> {
+        let Abilities { info, target, .. } = &self.context.abilities;
+        let format = self.context.supply.format().clone();
+        Some(Profile { info: info.clone(), target: target.clone(), format })
     }
 
     fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
@@ -675,9 +684,8 @@ impl Backend for VulkanBackend {
             let image = context.device.create_image(&info, None).map_err(Context::error)?;
             let mut object = VulkanTexture::new(context, image, true, texture.format, home);
             let requirements = context.device.get_image_memory_requirements(image);
-            let memory =
-                context.allocate(requirements, gpu_allocator::MemoryLocation::GpuOnly, Resident::Image(image))?;
-            let bound = context.device.bind_image_memory(image, memory.memory(), memory.offset());
+            let memory = context.allocate(requirements, Purpose::Device, Resident::Image(image))?;
+            let bound = context.device.bind_image_memory(image, memory.memory, memory.offset);
             object.memory = Some(memory);
             bound.map_err(Context::error)?;
             if texture.samples == 1 {

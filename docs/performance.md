@@ -71,7 +71,7 @@ assert_eq!(out.read()?, [64.0, 64.0]);
 ```
 
 Subgroups have 32 lanes on NVIDIA, Apple and most AMD GPUs, 8 to 32 on Intel, and by
-default 8 on the CPU, or 32 where it interprets (`DeviceOptions::cpu_subgroup_size`).
+default 32 on the CPU, or 8 with compiled kernels (`DeviceOptions::cpu_subgroup_size`).
 
 ## Matrix units
 
@@ -101,13 +101,12 @@ Threads look for more work for a tenth of a millisecond before they sleep.
 thread that calls it: that is sooner than to wake another. (Except with a time limit.) It
 computes with the usual float mode there, and leaves the thread's own as it was.
 
-Without machine code ([platforms.md](platforms.md#the-two-ways-of-the-cpu-backend)) each operation of a
-kernel is a step for 32 lanes at once. There, what matters is how many steps a kernel takes, and that all
+Compile your kernels with the program ([precompiling.md](precompiling.md)): nothing else makes them faster by
+as much. Where they are interpreted, each operation of a kernel is a step for 32 lanes at once. There, what matters is how many steps a kernel takes, and that all
 lanes have something to do: use workgroups of whole subgroups, and `MatMul` or `Tile` for products,
 which are as fast as ever.
 
-Products of bytes (`dot4_signed`) are the fastest arithmetic of processors, most of all if the
-bytes of one factor are known to be below 128, as after `& 0x7f7f_7f7f`.
+Products of bytes (`dot4_signed`) are the fastest arithmetic of processors.
 Memory that is read in order of `Global::id().x` is much faster than
 memory that each lane reads from another place.
 
@@ -126,8 +125,8 @@ with many triangles needs memory for them, and takes several steps when
 ## Measuring
 
 ```bash
-cargo run --release --example benchmark
+cargo run --release -p benchmark
 ```
 
-measures all devices of a machine. Always measure with `--release`: the CPU
-backend's compiler and the recording of kernels are part of your program.
+measures all devices of a machine. Always measure with `--release`: the
+kernels of the CPU backend and the recording of kernels are part of your program.

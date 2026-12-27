@@ -1,8 +1,55 @@
 //! What every test needs: all devices of this machine.
 
-use mibri::compile::processor::Way;
-use mibri::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, FileCache};
-use std::sync::OnceLock;
+use mibri::backend::Backends;
+use mibri::compile::processor::Processor;
+use mibri::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, FileCache, Precompiled, Precompiler};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+/// The kernels that an earlier run of these tests noted (`.docs/testing.md`).
+#[cfg(mibri_precompiled)]
+static KERNELS: Precompiled = include!(concat!(env!("MIBRI_TEST_KERNELS"), "/", env!("CARGO_CRATE_NAME"), "/mibri.rs"));
+
+/// Notes the kernels of all tests, and compiles them after each.
+struct Recording;
+
+static RECORDED: Mutex<Option<Precompiler>> = Mutex::new(None);
+
+impl Recording {
+    /// The same device, whose kernels are built as if they were to be compiled.
+    fn device(info: &DeviceInfo, options: DeviceOptions, directory: PathBuf) -> Device {
+        let processors = vec![(Processor::of_host().instructions, Processor::LANES)].leak();
+        // SAFETY: there is no code in it.
+        let nothing = Box::leak(Box::new(unsafe { Precompiled::new(processors, &[]) }));
+        let options = DeviceOptions { precompiled: vec![nothing], ..options };
+        let mut recorded = RECORDED.lock().unwrap();
+        if recorded.is_none() {
+            let directory = directory.join(env!("CARGO_CRATE_NAME"));
+            *recorded = Some(Precompiler::new(directory));
+            // SAFETY: the function is a part of the C library.
+            assert_eq!(unsafe { atexit(Self::finish) }, 0);
+        }
+        let backend = Backends::open(info, &options, true).unwrap();
+        let backend = recorded.as_ref().unwrap().recorder(backend).unwrap();
+        // SAFETY: it does what Mibri's own backend does.
+        unsafe { Device::from_backend(backend, &options) }.unwrap()
+    }
+
+    /// Compiles what is new. (Not only when the process ends: by then HIP's
+    /// compiler is gone.)
+    extern "C" fn finish() {
+        if let Ok(mut recorded) = RECORDED.lock()
+            && let Some(precompiler) = &mut *recorded
+            && let Err(error) = precompiler.finish()
+        {
+            eprintln!("the kernels were not compiled: {error}");
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn atexit(function: extern "C" fn()) -> std::ffi::c_int;
+}
 
 pub struct Devices;
 
@@ -18,26 +65,26 @@ impl Devices {
             // HIP takes minutes to compile all kernels of the tests.
             let cache = std::env::var_os("MIBRI_TEST_CACHE").map(|path| FileCache::open(path).unwrap());
             let options = DeviceOptions { validation: true, program_cache: cache, ..DeviceOptions::default() };
-            // The processor runs kernels in two ways, if it can. One of them has
-            // rows that not every subgroup fills.
-            let ways = |info: DeviceInfo| {
-                let mut ways = vec![(info.clone(), options.clone())];
-                if info.backend == BackendKind::CPU {
-                    let interpreted = DeviceOptions { interpret: true, ..options.clone() };
-                    ways.push((info.clone(), DeviceOptions { cpu_subgroup_size: Some(8), ..interpreted.clone() }));
-                    if Way::best() == Way::Native {
-                        ways.push((info, interpreted));
-                    }
+            // The processor runs kernels in two ways, if some were compiled. The
+            // interpreter has rows that not every subgroup fills.
+            let ways = |info: DeviceInfo| -> Vec<Device> {
+                let open = |options: DeviceOptions| {
+                    let device = Device::open(&info, options);
+                    device.unwrap_or_else(|error| panic!("{} {}: {error}", info.backend, info.name))
+                };
+                if let Some(directory) = std::env::var_os("MIBRI_TEST_RECORD") {
+                    return vec![Recording::device(&info, options.clone(), directory.into())];
                 }
-                ways
+                #[cfg(mibri_precompiled)]
+                let options =
+                    DeviceOptions { precompiled: vec![&KERNELS], require_precompiled: true, ..options.clone() };
+                let mut devices = vec![open(options.clone())];
+                if info.backend == BackendKind::CPU && cfg!(not(mibri_precompiled)) {
+                    devices.push(open(DeviceOptions { cpu_subgroup_size: Some(8), ..options.clone() }));
+                }
+                devices
             };
-            let devices: Vec<_> = list
-                .flat_map(ways)
-                .map(|(info, options)| {
-                    Device::open(&info, options)
-                        .unwrap_or_else(|error| panic!("{} {}: {error}", info.backend, info.name))
-                })
-                .collect();
+            let devices: Vec<_> = list.flat_map(ways).collect();
             assert!(!devices.is_empty(), "no device to test");
             devices
         })
@@ -63,6 +110,7 @@ impl Devices {
                 // Also so that no work is left when the process ends.
                 device.wait().unwrap();
             }));
+            Recording::finish();
             if let Err(panic) = result {
                 eprintln!("failed: {name}");
                 std::panic::resume_unwind(panic);

@@ -1,14 +1,16 @@
 //! SPIR-V for Vulkan, written word by word.
 
+pub mod grammar;
+
 use crate::ir::*;
-use spirv::{
+use grammar::{
     BuiltIn, Capability, Decoration, ExecutionMode, GlslStd450Op as GLOp, GroupOperation, Op as Code, Scope,
     StorageClass,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What the driver allows modules to use.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SPIRVOptions {
     /// Largest argument block that is given as push constants; the address of
     /// a larger one is.
@@ -186,7 +188,8 @@ impl<'a> SPIRVWriter<'a> {
         if self.vulkan_memory() {
             self.capability(Capability::VulkanMemoryModel);
         }
-        let mut out = vec![spirv::MAGIC_NUMBER, 0x0001_0000 | self.options.minor_version << 8, 0, self.next, 0];
+        let mut out =
+            vec![grammar::Module::MAGIC_NUMBER, 0x0001_0000 | self.options.minor_version << 8, 0, self.next, 0];
         for capability in &self.capabilities {
             Self::instruction(&mut out, Code::Capability, &[*capability]);
         }
@@ -196,13 +199,14 @@ impl<'a> SPIRVWriter<'a> {
         let mut library = vec![self.library];
         library.extend(Self::text("GLSL.std.450"));
         Self::instruction(&mut out, Code::ExtInstImport, &library);
-        let memory = if self.vulkan_memory() { spirv::MemoryModel::Vulkan } else { spirv::MemoryModel::GLSL450 } as u32;
-        let physical = spirv::AddressingModel::PhysicalStorageBuffer64 as u32;
+        let memory =
+            if self.vulkan_memory() { grammar::MemoryModel::Vulkan } else { grammar::MemoryModel::GLSL450 } as u32;
+        let physical = grammar::AddressingModel::PhysicalStorageBuffer64 as u32;
         Self::instruction(&mut out, Code::MemoryModel, &[physical, memory]);
         let model = match kernel.stage {
-            Stage::Compute => spirv::ExecutionModel::GLCompute,
-            Stage::Vertex => spirv::ExecutionModel::Vertex,
-            Stage::Fragment => spirv::ExecutionModel::Fragment,
+            Stage::Compute => grammar::ExecutionModel::GLCompute,
+            Stage::Vertex => grammar::ExecutionModel::Vertex,
+            Stage::Fragment => grammar::ExecutionModel::Fragment,
         };
         let mut entry = vec![model as u32, self.entry];
         entry.extend(Self::text(Self::ENTRY));
@@ -359,19 +363,19 @@ impl<'a> SPIRVWriter<'a> {
             TypeKey::Image(shape) => {
                 let float = self.scalar_type(Scalar::F32);
                 let dim = match shape {
-                    TextureShape::D2 | TextureShape::D2Array => spirv::Dim::Dim2D,
-                    TextureShape::D3 => spirv::Dim::Dim3D,
-                    TextureShape::Cube => spirv::Dim::DimCube,
+                    TextureShape::D2 | TextureShape::D2Array => grammar::Dim::Dim2D,
+                    TextureShape::D3 => grammar::Dim::Dim3D,
+                    TextureShape::Cube => grammar::Dim::DimCube,
                 };
-                let unknown = spirv::ImageFormat::Unknown as u32;
+                let unknown = grammar::ImageFormat::Unknown as u32;
                 (Code::TypeImage, vec![float, dim as u32, 0, shape.is_array() as u32, 0, 1, unknown])
             }
             TypeKey::StorageImage => {
                 self.capability(Capability::StorageImageReadWithoutFormat);
                 self.capability(Capability::StorageImageWriteWithoutFormat);
                 let float = self.scalar_type(Scalar::F32);
-                let unknown = spirv::ImageFormat::Unknown as u32;
-                (Code::TypeImage, vec![float, spirv::Dim::Dim2D as u32, 0, 0, 0, 2, unknown])
+                let unknown = grammar::ImageFormat::Unknown as u32;
+                (Code::TypeImage, vec![float, grammar::Dim::Dim2D as u32, 0, 0, 0, 2, unknown])
             }
             TypeKey::SampledImage(shape) => (Code::TypeSampledImage, vec![self.type_id(TypeKey::Image(shape))]),
             TypeKey::Sampler => (Code::TypeSampler, vec![]),
@@ -562,14 +566,14 @@ impl<'a> SPIRVWriter<'a> {
     /// How memory that others see is accessed. The alignment is only given for
     /// addresses.
     fn visible(&self, alignment: Option<u32>) -> Vec<u32> {
-        let mut access = spirv::MemoryAccess::empty();
+        let mut access = 0;
         if self.vulkan_memory() {
-            access |= spirv::MemoryAccess::NON_PRIVATE_POINTER;
+            access |= grammar::MemoryAccess::NON_PRIVATE_POINTER;
         }
         if alignment.is_some() {
-            access |= spirv::MemoryAccess::ALIGNED;
+            access |= grammar::MemoryAccess::ALIGNED;
         }
-        if access.is_empty() { Vec::new() } else { std::iter::once(access.bits()).chain(alignment).collect() }
+        if access == 0 { Vec::new() } else { std::iter::once(access).chain(alignment).collect() }
     }
 
     fn null(&mut self, ty: ID) -> ID {
@@ -1000,13 +1004,13 @@ impl<'a> SPIRVWriter<'a> {
                 self.act(Code::DemoteToHelperInvocation, &[]);
             }
             Statement::Barrier => {
-                use spirv::MemorySemantics as S;
+                use grammar::MemorySemantics as S;
                 let mut semantics = S::ACQUIRE_RELEASE | S::UNIFORM_MEMORY | S::WORKGROUP_MEMORY | S::IMAGE_MEMORY;
                 if self.vulkan_memory() {
                     semantics |= S::MAKE_AVAILABLE | S::MAKE_VISIBLE;
                 }
                 let scope = self.word(Scope::Workgroup as u32);
-                let semantics = self.word(semantics.bits());
+                let semantics = self.word(semantics);
                 self.act(Code::ControlBarrier, &[scope, scope, semantics]);
             }
             Statement::TileZero(tile) => {
@@ -1059,7 +1063,7 @@ impl<'a> SPIRVWriter<'a> {
     }
 
     fn layout(&mut self, transposed: bool) -> ID {
-        use spirv::CooperativeMatrixLayout as Layout;
+        use grammar::CooperativeMatrixLayout as Layout;
         self.word(if transposed { Layout::ColumnMajorKHR } else { Layout::RowMajorKHR } as u32)
     }
 
@@ -1074,9 +1078,9 @@ impl<'a> SPIRVWriter<'a> {
 
     fn tile_type(&mut self, tile: &Tile) -> ID {
         let role = match tile.role {
-            TileUse::A => spirv::CooperativeMatrixUse::MatrixAKHR,
-            TileUse::B => spirv::CooperativeMatrixUse::MatrixBKHR,
-            TileUse::Accumulator => spirv::CooperativeMatrixUse::MatrixAccumulatorKHR,
+            TileUse::A => grammar::CooperativeMatrixUse::MatrixAKHR,
+            TileUse::B => grammar::CooperativeMatrixUse::MatrixBKHR,
+            TileUse::Accumulator => grammar::CooperativeMatrixUse::MatrixAccumulatorKHR,
         };
         self.type_id(TypeKey::Matrix(tile.scalar(), tile.rows(), tile.columns(), role as u32))
     }
@@ -1378,7 +1382,7 @@ impl<'a> SPIRVWriter<'a> {
                 self.capability(Capability::DotProduct);
                 self.capability(Capability::DotProductInput4x8BitPacked);
                 let code = if *signed { Code::SDot } else { Code::UDot };
-                let format = spirv::PackedVectorFormat::PackedVectorFormat4x8Bit as u32;
+                let format = grammar::PackedVectorFormat::PackedVectorFormat4x8Bit as u32;
                 let operands = [self.value(*a), self.value(*b), format];
                 self.result(code, ty, &operands)
             }
@@ -1744,7 +1748,7 @@ impl<'a> SPIRVWriter<'a> {
     fn texture(&mut self, ids: &[ValueID; 4], op: &TextureOp) {
         let texel = self.vector_type(Scalar::F32, 4);
         let word = self.scalar_type(Scalar::U32);
-        let lod = spirv::ImageOperands::LOD.bits();
+        let lod = grammar::ImageOperands::LOD;
         let result = match op {
             TextureOp::Sample { texture, sampler, shape, at, layer, level } => {
                 let index = self.index_of(*texture, false);
