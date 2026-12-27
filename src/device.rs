@@ -11,7 +11,7 @@ use crate::backend::{Allocation, Backend, Backends, Program, QueueObject};
 use crate::buffer::{Buffer, MemoryLocation};
 use crate::commands::{Activity, Commands, Fence, Queue};
 use crate::error::{Error, Result};
-use crate::ir::{AtomicOp, Kernel, Op, Parameter, Stage, Statement};
+use crate::ir::{AtomicOp, Kernel, Op, Parameter, Scalar, Stage, Statement};
 use crate::kernel::Element;
 use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
@@ -121,7 +121,7 @@ impl Device {
     }
 
     /// Opens the best device, or the best one of the backend named by the
-    /// environment variable `MIBRI_BACKEND`.
+    /// environment variable `MIBRI_BACKEND`, if that is not empty.
     pub fn new() -> Result<Self> {
         Self::with_options(DeviceOptions::default())
     }
@@ -129,12 +129,13 @@ impl Device {
     /// The same with options.
     pub fn with_options(options: DeviceOptions) -> Result<Self> {
         let mut devices = Self::list();
-        if let Ok(name) = std::env::var("MIBRI_BACKEND") {
-            let backend = BackendKind::from_name(&name)
-                .ok_or_else(|| Error::Invalid(format!("MIBRI_BACKEND names no backend: {name}")))?;
-            devices.retain(|info| info.backend == backend);
-        }
         let mut result = Err(Error::Unavailable("no device was found".to_owned()));
+        if let Some(name) = std::env::var_os("MIBRI_BACKEND").filter(|name| !name.is_empty()) {
+            let backend = name.to_str().and_then(BackendKind::from_name);
+            let backend = backend.ok_or_else(|| Error::Invalid(format!("MIBRI_BACKEND names no backend: {name:?}")))?;
+            devices.retain(|info| info.backend == backend);
+            result = Err(Error::Unavailable(format!("no {backend} device was found, which MIBRI_BACKEND asks for")));
+        }
         for info in devices {
             result = Self::open(&info, options.clone());
             if result.is_ok() {
@@ -194,6 +195,7 @@ impl Device {
         })))
     }
 
+    /// What the device is and can do.
     pub fn info(&self) -> &DeviceInfo {
         self.0.backend.info()
     }
@@ -216,6 +218,7 @@ impl Device {
         self.0.backend.profile()
     }
 
+    /// What runs the device below everything that backends share.
     pub fn backend(&self) -> &Arc<dyn Backend> {
         &self.0.backend
     }
@@ -233,6 +236,7 @@ impl Device {
         Buffer::new(self, length, MemoryLocation::Device)
     }
 
+    /// The same in a chosen place.
     pub fn buffer_in<T: Element>(&self, length: usize, location: MemoryLocation) -> Result<Buffer<T>> {
         Buffer::new(self, length, location)
     }
@@ -272,10 +276,12 @@ impl Device {
         Ok(Buffer::from_memory(self, memory, data.len()))
     }
 
+    /// A new texture, whose texels are zero.
     pub fn texture(&self, descriptor: TextureDescriptor) -> Result<Texture> {
         Texture::new(self, descriptor)
     }
 
+    /// A new sampler, which says how textures are filtered.
     pub fn sampler(&self, descriptor: SamplerDescriptor) -> Result<Sampler> {
         Sampler::new(self, descriptor)
     }
@@ -358,8 +364,14 @@ impl Device {
     fn check_kernel(&self, kernel: &Kernel) -> Result<()> {
         let info = self.info();
         let fail = |message: String| Err(Error::Kernel(format!("{}: {message}", kernel.name)));
-        if kernel.shared_size() > info.max_shared_memory as u64 {
-            let (size, most) = (kernel.shared_size(), info.max_shared_memory);
+        // Vulkan's kernels hold a `bool` as a whole word, and so a half that the device cannot
+        // compute with.
+        let is_word = |scalar: Scalar| {
+            info.backend == BackendKind::Vulkan && (scalar == Scalar::Bool || (scalar == Scalar::F16 && !info.float16))
+        };
+        let size = kernel.shared_size_with(&|scalar| if is_word(scalar) { 4 } else { scalar.size() });
+        if size > info.max_shared_memory as u64 {
+            let most = info.max_shared_memory;
             return fail(format!("{size} bytes of shared memory; {} allows {most}", info.name));
         }
         if !kernel.tiles.is_empty() && !kernel.workgroup[0].is_multiple_of(info.subgroup_size) {
@@ -370,7 +382,7 @@ impl Device {
             let (size, most) = (kernel.private_size(), Self::PRIVATE_MEMORY);
             return fail(format!("{size} bytes of private arrays; an invocation has {most}"));
         }
-        if !info.float64 && kernel.values.contains(&crate::ir::Scalar::F64) {
+        if !info.float64 && kernel.values.contains(&Scalar::F64) {
             return fail(format!("{} has no f64", info.name));
         }
         if !info.atomic64
@@ -483,7 +495,14 @@ pub struct DeviceQueue {
     queue: Arc<Queue>,
 }
 
+impl std::fmt::Debug for DeviceQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceQueue").field("device", &self.device).field("kind", &self.queue.kind).finish()
+    }
+}
+
 impl DeviceQueue {
+    /// Starts a list of commands for this queue.
     pub fn commands(&self) -> Commands {
         Commands::new(&self.device, self.queue.clone())
     }
@@ -495,6 +514,7 @@ impl DeviceQueue {
         result
     }
 
+    /// The queue of the backend.
     pub fn object(&self) -> &Arc<dyn QueueObject> {
         self.queue.object()
     }

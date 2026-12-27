@@ -608,6 +608,17 @@ impl Program {
             let any = covered.iter().fold(false.constant(), |any, (hit, _)| any | *hit);
             Flow::if_then(Subgroup::any(any), || {
                 let weights = center.unwrap_or_else(|| weigh((0.5, 0.5)));
+                // A square of four pixels that the triangle misses runs only because others
+                // in the subgroup do. Beyond the triangle values grow without a limit, so
+                // that a loop which counts up to one might never end: it gets those of a
+                // corner. In a square that is hit, pixels beside the triangle need theirs for
+                // derivatives, as everywhere.
+                let lane = Subgroup::lane();
+                let own = any.select::<u32>(1u32.constant(), 0u32.constant());
+                let pair = own | Subgroup::shuffle(own, lane ^ 1);
+                let square = (pair | Subgroup::shuffle(pair, lane ^ 2)).compare(CompareOp::Ne, 0);
+                let corner_only = [1.0f32, 0.0, 0.0];
+                let weights = [0, 1, 2].map(|i: usize| square.select::<f32>(weights[i], corner_only[i]));
                 let whole = weights[0] + weights[1] + weights[2];
                 for (n, (id, varying)) in (0u32..).zip(&interface.varyings) {
                     let value = |corner: u32| passed.at(first + corner * self.varyings + n).get();

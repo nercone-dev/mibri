@@ -10,8 +10,8 @@ mod emit;
 #[cfg(target_os = "macos")]
 mod memory;
 
-use super::Frame;
 use super::analysis::Analysis;
+use super::{Frame, ProcessorProgram};
 use crate::ir::{Block, Kernel, Stage, Statement};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{AbiParam, Signature, types};
@@ -51,7 +51,7 @@ unsafe impl Sync for JITCode {}
 impl JITCode {
     /// Bytes of stack that a kernel may take. It runs on threads of the program, too,
     /// whose stacks may be small, and what does not fit into registers is there.
-    const MOST_STACK: u32 = 64 << 10;
+    const MOST_STACK: u32 = ProcessorProgram::USUAL_STACK as u32;
     /// Instructions of Cranelift from which on a kernel is not compiled: the time that
     /// takes grows faster than the kernel.
     const MOST_INSTRUCTIONS: usize = 200_000;

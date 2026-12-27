@@ -5,16 +5,22 @@ use std::hash::Hash;
 
 /// What runs the kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BackendKind {
     /// The processor, through code generated for it.
     CPU,
+    /// GPUs through Vulkan.
     Vulkan,
+    /// GPUs of NVIDIA through CUDA.
     CUDA,
+    /// GPUs of AMD through HIP, which is a part of ROCm.
     HIP,
+    /// GPUs of Apple.
     Metal,
 }
 
 impl BackendKind {
+    /// All of them, in the order that [`Device::new`](crate::Device::new) prefers.
     pub const ALL: [Self; 5] = [Self::Metal, Self::Vulkan, Self::CUDA, Self::HIP, Self::CPU];
 
     /// The backend with this name, in any case.
@@ -35,7 +41,9 @@ impl fmt::Display for BackendKind {
     }
 }
 
+/// What sort of hardware a device is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum DeviceKind {
     /// A graphics card with its own memory.
     Discrete,
@@ -50,10 +58,13 @@ pub enum DeviceKind {
 /// What a device is and can do.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
+    /// What runs its kernels.
     pub backend: BackendKind,
     /// The position among the devices of the backend.
     pub index: usize,
+    /// What its driver calls it.
     pub name: String,
+    /// What sort of hardware it is.
     pub kind: DeviceKind,
     /// Bytes of memory the device has.
     pub memory: u64,
@@ -91,6 +102,7 @@ pub struct DeviceInfo {
 
 /// A line of work of a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum QueueKind {
     /// Everything: compute, rendering and copies.
     General,

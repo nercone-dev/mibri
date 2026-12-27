@@ -22,7 +22,8 @@ impl<'a> Validator<'a> {
             return Err(format!("{}: a private array has no elements", kernel.name));
         }
         let mut validator = Self { kernel, visible: vec![false; kernel.values.len()], operands: Vec::new() };
-        validator.block(&kernel.body, false).map_err(|e| format!("{}: {e}", kernel.name))
+        let checked = validator.interface().and_then(|()| validator.block(&kernel.body, false));
+        checked.map_err(|e| format!("{}: {e}", kernel.name))
     }
 
     fn used(&self, value: ValueID) -> Result<Scalar, String> {
@@ -76,7 +77,9 @@ impl<'a> Validator<'a> {
             }
             Statement::Texture(ids, op) => {
                 self.texture(op)?;
+                let is_size = matches!(op, TextureOp::Size { .. } | TextureOp::StorageSize { .. });
                 for id in ids {
+                    Self::gives(self.type_of(*id)?, if is_size { Scalar::U32 } else { Scalar::F32 })?;
                     self.define(*id, defined)?;
                 }
             }
@@ -106,7 +109,7 @@ impl<'a> Validator<'a> {
                 self.block(otherwise, in_loop)?;
             }
             Statement::For { index, start, end, body } => {
-                let scalar = self.kernel.scalar(*index);
+                let scalar = self.type_of(*index)?;
                 self.expect(*start, scalar)?;
                 self.expect(*end, scalar)?;
                 if !scalar.is_integer() {
@@ -263,53 +266,102 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// The type of a value, which may have a number that the kernel does not know.
+    fn type_of(&self, value: ValueID) -> Result<Scalar, String> {
+        self.kernel.values.get(value.0 as usize).copied().ok_or_else(|| "unknown value".to_owned())
+    }
+
+    /// The type of what an operation gives, where it is always the same.
+    fn gives(found: Scalar, expected: Scalar) -> Result<(), String> {
+        if found == expected { Ok(()) } else { Err(format!("a {expected:?} is taken for a {found:?}")) }
+    }
+
+    fn builtin(&self, builtin: &Builtin) -> Result<(), String> {
+        let stage = match builtin {
+            Builtin::VertexIndex | Builtin::InstanceIndex => Stage::Vertex,
+            Builtin::LocalID(axis) | Builtin::GroupID(axis) | Builtin::GroupCount(axis) if *axis > 2 => {
+                return Err("there are three axes".to_owned());
+            }
+            _ => Stage::Compute,
+        };
+        match stage {
+            _ if self.kernel.stage == stage => Ok(()),
+            Stage::Vertex => Err("only a vertex shader has vertices".to_owned()),
+            _ => Err("shaders have no workgroup, no subgroup and no global index".to_owned()),
+        }
+    }
+
     fn op(&self, id: ValueID, op: &Op) -> Result<(), String> {
-        let result = self.kernel.scalar(id);
+        let result = self.type_of(id)?;
+        let accepts = |accepts: bool, op: &dyn std::fmt::Debug| {
+            if accepts { Ok(()) } else { Err(format!("{op:?} means nothing for {result:?}")) }
+        };
+        if matches!(op, Op::Subgroup(..) | Op::Shuffle(..) | Op::Any(_) | Op::All(_))
+            && self.kernel.stage != Stage::Compute
+        {
+            return Err("shaders have no workgroup, no subgroup and no global index".to_owned());
+        }
         match op {
-            Op::Builtin(Builtin::VertexIndex | Builtin::InstanceIndex) if self.kernel.stage != Stage::Vertex => {
-                Err("only a vertex shader has vertices".to_owned())
-            }
-            Op::Builtin(Builtin::VertexIndex | Builtin::InstanceIndex) => Ok(()),
-            Op::Builtin(_) | Op::Subgroup(..) | Op::Shuffle(..) | Op::Any(_) | Op::All(_)
-                if self.kernel.stage != Stage::Compute =>
-            {
-                Err("shaders have no workgroup, no subgroup and no global index".to_owned())
-            }
             Op::Constant(constant) if constant.scalar != result => Err("a constant has the wrong type".to_owned()),
-            Op::Unary(op, _) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
-            Op::Binary(op, ..) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
-            Op::Subgroup(op, _) if !op.accepts(result) => Err(format!("{op:?} means nothing for {result:?}")),
-            Op::Cast(_) if result == Scalar::Bool => Err("numbers are compared with zero, not converted".to_owned()),
-            Op::Unary(_, a) | Op::Subgroup(_, a) => self.expect(*a, result),
-            Op::Binary(_, a, b) => self.expect(*a, result).and_then(|()| self.expect(*b, result)),
-            Op::Compare(_, a, b) => self.expect(*b, self.kernel.scalar(*a)),
-            Op::Select(c, a, b) => {
-                self.expect(*c, Scalar::Bool)?;
-                self.expect(*a, result)?;
-                self.expect(*b, result)
-            }
-            Op::Fma(a, b, c) => [a, b, c].into_iter().try_for_each(|v| self.expect(*v, result)),
-            Op::Bitcast(a) if self.kernel.scalar(*a).size() != result.size() => {
-                Err("only types of the same size have the same bits".to_owned())
-            }
-            Op::Dot4 { a, b, .. } => self.expect(*a, Scalar::U32).and_then(|()| self.expect(*b, Scalar::U32)),
-            Op::Load(address) => self.address(address),
+            Op::Constant(_) => Ok(()),
+            Op::Builtin(builtin) => self.builtin(builtin).and_then(|()| Self::gives(result, Scalar::U32)),
             Op::Argument(offset) if offset.saturating_add(result.size()) > self.kernel.argument_size => {
                 Err("an argument lies beyond the end of the arguments".to_owned())
             }
-            Op::AddressOf(index) => match self.kernel.parameters.get(*index as usize) {
-                Some(Parameter::Buffer { .. }) => Ok(()),
-                _ => Err("only a buffer has an address".to_owned()),
+            Op::Argument(offset) if !offset.is_multiple_of(result.size()) => {
+                Err("an argument lies at no multiple of its size".to_owned())
+            }
+            Op::Argument(_) => Ok(()),
+            Op::Unary(op, a) => accepts(op.accepts(result), op).and_then(|()| self.expect(*a, result)),
+            Op::Binary(op, a, b) => {
+                accepts(op.accepts(result), op)?;
+                self.all(&[*a, *b], result)
+            }
+            Op::Compare(_, a, b) => {
+                Self::gives(result, Scalar::Bool)?;
+                self.expect(*b, self.type_of(*a)?)
+            }
+            Op::Select(c, a, b) => self.expect(*c, Scalar::Bool).and_then(|()| self.all(&[*a, *b], result)),
+            Op::Fma(a, b, c) => accepts(result.is_float(), &"Fma").and_then(|()| self.all(&[*a, *b, *c], result)),
+            Op::Cast(_) if result == Scalar::Bool => Err("numbers are compared with zero, not converted".to_owned()),
+            Op::Cast(_) => Ok(()),
+            Op::Bitcast(a) => match self.type_of(*a)? {
+                _ if result == Scalar::Bool => Err("a bool has no bits".to_owned()),
+                Scalar::Bool => Err("a bool has no bits".to_owned()),
+                from if from.size() != result.size() => {
+                    Err("only types of the same size have the same bits".to_owned())
+                }
+                _ => Ok(()),
             },
+            Op::Dot4 { signed, a, b } => {
+                Self::gives(result, if *signed { Scalar::I32 } else { Scalar::U32 })?;
+                self.all(&[*a, *b], Scalar::U32)
+            }
+            Op::Load(_) if result == Scalar::Bool => Err("a bool cannot be loaded from a buffer".to_owned()),
+            Op::Load(address) => self.address(address),
             Op::LoadLocal { id, index } => self.local(*id, *index, result),
             Op::LoadShared { id, index } => self.shared(*id, *index, result),
-            Op::Shuffle(a, lane) => self.expect(*a, result).and_then(|()| self.expect(*lane, Scalar::U32)),
+            Op::AddressOf(index) => match self.kernel.parameters.get(*index as usize) {
+                Some(Parameter::Buffer { .. }) => Self::gives(result, Scalar::U64),
+                _ => Err("only a buffer has an address".to_owned()),
+            },
+            Op::Subgroup(op, a) => accepts(op.accepts(result), op).and_then(|()| self.expect(*a, result)),
+            Op::Shuffle(a, lane) => {
+                accepts(result.size() == 4 && result != Scalar::Bool, &"Shuffle")?;
+                self.expect(*a, result).and_then(|()| self.expect(*lane, Scalar::U32))
+            }
+            Op::Any(a) | Op::All(a) => {
+                Self::gives(result, Scalar::Bool)?;
+                self.expect(*a, Scalar::Bool)
+            }
             Op::Atomic { place, value, .. } | Op::CompareExchange { place, value, .. } => {
                 if self.kernel.stage != Stage::Compute {
                     return Err("shaders cannot write to buffers".to_owned());
                 }
-                if matches!(op, Op::Atomic { op, .. } if !op.accepts(result)) {
-                    return Err(format!("{op:?} of {result:?}"));
+                match op {
+                    Op::Atomic { op, .. } => accepts(op.accepts(result), op)?,
+                    // (Floats are exchanged as their bits.)
+                    _ => accepts(matches!(result.size(), 4 | 8) && !result.is_float(), &"CompareExchange")?,
                 }
                 self.expect(*value, result)?;
                 if let Op::CompareExchange { expected, .. } = op {
@@ -325,7 +377,15 @@ impl<'a> Validator<'a> {
                     }
                 }
             }
-            _ => Ok(()),
         }
+    }
+
+    /// Checks the variables that a shader has its inputs and results in.
+    fn interface(&self) -> Result<(), String> {
+        let Interface { position, varyings, fragment_position, front_facing, colors, depth } = &self.kernel.interface;
+        let floats = position.iter().chain(fragment_position).chain(colors).flatten().chain(depth);
+        floats.into_iter().try_for_each(|id| self.local(*id, None, Scalar::F32))?;
+        varyings.iter().try_for_each(|(id, varying)| self.local(*id, None, varying.scalar))?;
+        front_facing.iter().try_for_each(|id| self.local(*id, None, Scalar::Bool))
     }
 }

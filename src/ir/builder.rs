@@ -5,6 +5,7 @@ pub use target::{Target, TextureModel, TileShape};
 
 use super::*;
 use crate::atomic::AtomicU64;
+use crate::float::FloatMode;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -62,6 +63,22 @@ impl Drop for Restore {
     }
 }
 
+/// Puts a setting of the current builder back when it is dropped, also when a kernel
+/// panics and its caller goes on: what follows must not lose its checks.
+struct Reset<F: FnMut(&mut Builder)>(F);
+
+impl<F: FnMut(&mut Builder)> Drop for Reset<F> {
+    fn drop(&mut self) {
+        CURRENT.with(|current| {
+            if let Ok(mut current) = current.try_borrow_mut()
+                && let Some(builder) = current.as_mut()
+            {
+                (self.0)(builder);
+            }
+        });
+    }
+}
+
 impl Builder {
     /// Runs `body`, which describes a kernel with the kernel language, and
     /// gives the kernel, optimized, or what is wrong with it.
@@ -75,6 +92,8 @@ impl Builder {
         if workgroup.contains(&0) {
             return Err(format!("{name}: a workgroup size cannot be zero"));
         }
+        // Constants are computed here, for every thread that uses the kernel later.
+        let _mode = FloatMode::usual();
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let builder = Self {
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
@@ -110,6 +129,9 @@ impl Builder {
             return Err("the kernel's builder vanished while it was running".to_owned());
         };
         drop(restore);
+        if builder.blocks.len() > 1 {
+            return Err(format!("{name}: a panic in a branch or loop was caught, which is not complete"));
+        }
         builder.kernel.body = builder.blocks.pop().unwrap_or_default();
         builder.kernel.argument_size = builder.kernel.argument_size.next_multiple_of(16);
         if let Some(error) = builder.errors.first() {
@@ -196,11 +218,15 @@ impl Builder {
         self.checked
     }
 
-    /// Turns the checks of the accesses that follow on or off, where the
-    /// target has them, and gives whether they were on.
-    pub fn set_checked(&mut self, checked: bool) -> bool {
-        let checked = checked && self.target.checked;
-        std::mem::replace(&mut self.checked, checked)
+    /// Runs `describe`, whose accesses are not checked.
+    ///
+    /// # Safety
+    ///
+    /// They must stay inside of the buffers and arrays.
+    pub(crate) unsafe fn unchecked<R>(describe: impl FnOnce() -> R) -> R {
+        let before = Self::with(|b| std::mem::replace(&mut b.checked, false));
+        let _reset = Reset(move |b| b.checked = before);
+        describe()
     }
 
     /// Says whether the kernel only runs in whole workgroups.
@@ -208,9 +234,11 @@ impl Builder {
         self.kernel.collective = collective;
     }
 
-    /// Sets whether `a * b + c` must be rounded twice, and gives what it was.
-    pub fn set_precise(&mut self, precise: bool) -> bool {
-        std::mem::replace(&mut self.precise, precise)
+    /// Runs `describe`, where `a * b + c` is rounded twice.
+    pub(crate) fn precisely<R>(describe: impl FnOnce() -> R) -> R {
+        let before = Self::with(|b| std::mem::replace(&mut b.precise, true));
+        let _reset = Reset(move |b| b.precise = before);
+        describe()
     }
 
     pub fn push(&mut self, statement: Statement) {
@@ -264,11 +292,11 @@ impl Builder {
         describe: impl FnOnce() -> R,
     ) -> R {
         let table = ArgumentTable { address, end: Kernel::HEADER, parameters: Vec::new() };
-        let before = Self::with(|b| b.table.replace(table));
+        let mut before = Self::with(|b| b.table.replace(table));
+        let _reset = Reset(move |b| b.table = before.take());
         let result = describe();
         Self::with(|b| {
-            let table = std::mem::replace(&mut b.table, before);
-            if table.is_none_or(|table| table.parameters != expected) {
+            if b.table.as_ref().is_none_or(|table| table.parameters != expected) {
                 b.error("a shader takes other parameters than it was given arguments");
             }
         });
@@ -278,9 +306,8 @@ impl Builder {
     /// Runs `describe` as if this were the size of the dispatch.
     pub(crate) fn with_size<R>(size: [ValueID; 3], describe: impl FnOnce() -> R) -> R {
         let before = Self::with(|b| b.size.replace(size));
-        let result = describe();
-        Self::with(|b| b.size = before);
-        result
+        let _reset = Reset(move |b| b.size = before);
+        describe()
     }
 
     /// The invocations of the dispatch along an axis, or the size of the target.
@@ -337,13 +364,8 @@ impl Builder {
         self.argument(Scalar::U64, offset)
     }
 
-    /// Most blocks inside of each other. Whatever goes through a kernel does so
-    /// recursively, and a thread has only so much stack. Metal's own compiler
-    /// ends at 256.
-    const DEEPEST: usize = 200;
-
     pub fn open(&mut self) {
-        if self.blocks.len() > Self::DEEPEST {
+        if self.blocks.len() > self.target.deepest as usize {
             self.error("branches and loops lie too deep inside of each other");
         }
         self.blocks.push(Vec::new());

@@ -20,6 +20,7 @@ impl Reference {
                 let i = i.rem_euclid(2 * size);
                 if i < size { i } else { 2 * size - 1 - i }
             }
+            _ => unimplemented!("{mode:?}"),
         }
     }
 
@@ -60,6 +61,7 @@ impl Reference {
             TextureFormat::RG32Float => [float(0), float(1), 0.0, 1.0],
             TextureFormat::RGBA32Float => [float(0), float(1), float(2), float(3)],
             TextureFormat::Depth32Float => [float(0), 0.0, 0.0, 1.0],
+            _ => unimplemented!("{format:?}"),
         }
     }
 
@@ -667,5 +669,41 @@ fn texels_without_weight_do_not_count() {
         let found = sample(device, &texture, SamplerDescriptor::LINEAR, &places);
         assert_eq!(found[0].0[0], 2.0);
         assert_eq!(found[1].0[0], 3.0);
+    });
+}
+
+/// Where three faces meet, there are three texels: their mean takes the place of a fourth
+/// (Vulkan 1.4, "Cube Map Edge Handling").
+#[test]
+fn corners_of_a_cube_are_the_mean_of_three_faces() {
+    Devices::each(|device| {
+        // Hardware may choose something else.
+        if device.backend().target().textures == mibri::ir::TextureModel::Hardware {
+            return;
+        }
+        let cube = device.texture(TextureDescriptor::new(TextureFormat::R32Float, 1, 1).cube()).unwrap();
+        // +x, -x, +y, -y, +z, -z
+        cube.write(0, mibri::bytemuck::cast_slice(&[1.0f32, 2.0, 4.0, 8.0, 16.0, 32.0])).unwrap();
+        let signs = [[1.0f32, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, -1.0, -1.0]];
+        let directions = device.buffer_from(&signs.map(Vector)).unwrap();
+        let out = device.buffer::<Float4>(4).unwrap();
+        let sampler = device.sampler(SamplerDescriptor::LINEAR).unwrap();
+        device.run(sample_cube(&cube, &sampler, &directions, &out), 4).unwrap();
+        for (found, expected) in out.read().unwrap().into_iter().zip([21.0f32, 22.0, 41.0, 42.0]) {
+            assert!((found.0[0] - expected / 3.0).abs() < 1e-3, "{found:?}, not {expected} / 3");
+        }
+    });
+}
+
+/// The formats say that depths lie from 0 to 1, which Vulkan demands of copies.
+#[test]
+fn depths_lie_between_their_limits() {
+    Devices::each(|device| {
+        let depth = device.texture(TextureDescriptor::new(TextureFormat::Depth32Float, 2, 1)).unwrap();
+        depth.write(0, mibri::bytemuck::cast_slice(&[0.0f32, 1.0])).unwrap();
+        for wrong in [-0.5f32, 1.5, f32::NAN, f32::INFINITY] {
+            assert!(depth.write(0, mibri::bytemuck::cast_slice(&[0.5, wrong])).is_err(), "{wrong}");
+        }
+        assert_eq!(depth.read(0).unwrap(), mibri::bytemuck::cast_slice::<f32, u8>(&[0.0, 1.0]));
     });
 }

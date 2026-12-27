@@ -4,23 +4,36 @@ use crate::compile::processor::precompiled::{RustSource, RustWriter};
 use crate::compile::ptx::PTXWriter;
 use crate::compile::spirv::{SPIRVOptions, SPIRVWriter};
 use crate::device::BackendKind;
-use crate::ir::Kernel;
+use crate::ir::{BinaryOp, Kernel, Op};
 
 /// What a device takes kernels as. Two devices with equal formats run the same
 /// code.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
     /// Machine code of a processor, which the compiler of the program makes.
-    Processor { instructions: Instructions, lanes: u32 },
+    Processor {
+        /// What the processor has to have.
+        instructions: Instructions,
+        /// Lanes of a subgroup.
+        lanes: u32,
+    },
     /// A library, or source in the Metal Shading Language.
     Metal,
     /// A module for Vulkan.
     SPIRV(SPIRVOptions),
     /// NVIDIA's assembly language, for a compute capability such as 80 for 8.0
     /// and all later ones.
-    PTX { architecture: u32 },
+    PTX {
+        /// The compute capability.
+        architecture: u32,
+    },
     /// Machine code for an architecture of AMD such as `gfx1200`.
-    HIP { architecture: String, lanes: u32 },
+    HIP {
+        /// The name that ROCm gives it.
+        architecture: String,
+        /// Lanes of a subgroup.
+        lanes: u32,
+    },
 }
 
 impl Format {
@@ -46,6 +59,17 @@ impl Format {
     /// What Mibri writes for the kernel. The driver compiles it, or for `HIP`
     /// the compiler that comes with it.
     pub fn write(&self, kernel: &Kernel) -> Result<Vec<u8>, String> {
+        // The builder puts others in their place (`Target::own_math`, `Target::reductions`).
+        let is_missing = |op: &Op| match (self, op) {
+            (Self::PTX { .. } | Self::SPIRV(_), Op::Binary(BinaryOp::Pow | BinaryOp::Atan2, ..)) => true,
+            (Self::PTX { .. } | Self::SPIRV(_), Op::Binary(BinaryOp::Rem, a, _)) => kernel.scalar(*a).is_float(),
+            (Self::PTX { .. } | Self::SPIRV(_), Op::Unary(op, _)) => op.is_transcendental(),
+            (Self::HIP { .. }, Op::Subgroup(..)) => true,
+            _ => false,
+        };
+        if kernel.uses(&is_missing) {
+            return Err(format!("{} has no instruction for an operation of the kernel", self.backend()));
+        }
         Ok(match self {
             Self::Processor { .. } => self.rust("kernel", kernel)?.text.into_bytes(),
             Self::Metal => {

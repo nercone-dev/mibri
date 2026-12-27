@@ -178,6 +178,10 @@ impl Allocation for HostAllocation {
         self.location
     }
 
+    fn is_slow_to_read(&self) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

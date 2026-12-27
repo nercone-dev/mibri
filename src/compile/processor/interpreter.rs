@@ -181,6 +181,7 @@ impl Interpreter {
         all(any(target_arch = "riscv32", target_arch = "riscv64"), target_feature = "f"),
     ));
 
+    /// (Not halves: they are added as `f32`, which rounds them before, as in machine code.)
     pub const REDUCTIONS: &[Scalar] = &[
         Scalar::I8,
         Scalar::U8,
@@ -190,7 +191,6 @@ impl Interpreter {
         Scalar::U32,
         Scalar::I64,
         Scalar::U64,
-        Scalar::F16,
         Scalar::F32,
         Scalar::F64,
     ];

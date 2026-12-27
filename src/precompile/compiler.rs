@@ -7,8 +7,8 @@ use crate::compile::processor::{Instructions, Processor};
 use crate::device::{BackendKind, Device, DeviceOptions, Lock};
 use crate::error::{Error, Result};
 use crate::ir::Kernel;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
+use std::collections::BTreeMap;
+use std::fmt::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,8 +52,26 @@ type Seen = BTreeMap<Fingerprint, (Format, Kernel)>;
 pub struct Precompiler {
     directory: PathBuf,
     seen: Arc<Mutex<Seen>>,
-    /// The kernels of GPUs whose code was written.
-    written: Option<BTreeSet<Fingerprint>>,
+    /// The kernels of GPUs that were compiled, and whether there is code: `false`
+    /// where the compiler is not installed.
+    written: Option<BTreeMap<Fingerprint, bool>>,
+}
+
+/// What the compilers of GPUs gave.
+#[derive(Default)]
+struct Compiled {
+    /// Whether there is code for a kernel.
+    written: BTreeMap<Fingerprint, bool>,
+    /// Why something is missing, and for which kernels. Without a compiler that is the
+    /// same for all.
+    complaints: BTreeMap<String, Vec<String>>,
+}
+
+impl fmt::Debug for Precompiler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (directory, count) = (&self.directory, self.len());
+        f.debug_struct("Precompiler").field("directory", directory).field("kernels", &count).finish_non_exhaustive()
+    }
 }
 
 impl Precompiler {
@@ -87,13 +105,14 @@ impl Precompiler {
     }
 
     /// Goes through the work of a program on a device that looks like `profile`
-    /// and does nothing: what is read is zero, or what was written. Kernels that
-    /// are used, those of algorithms and draws among them, are noted.
+    /// and runs no kernels: what is read is what the host wrote or copied there, and
+    /// zero elsewhere, also in textures. Kernels that are used, those of algorithms and
+    /// draws among them, are noted.
     pub fn record(&mut self, profile: Profile, program: impl FnOnce(&Device) -> Result<()>) -> Result<()> {
         let backend: Arc<dyn Backend> = Arc::new(IdleBackend::new(profile));
         let backend = self.recorder(backend)?;
-        // SAFETY: the backend keeps allocations as it should, and no work is
-        // done that could touch any.
+        // SAFETY: the backend keeps allocations as it should. What it copies and fills is
+        // done when a submission returns, one after the other.
         let device = unsafe { Device::from_backend(backend, &DeviceOptions::default()) }?;
         program(&device)?;
         device.wait()
@@ -125,6 +144,7 @@ impl Precompiler {
         Lock::get(&self.seen).len()
     }
 
+    /// Whether no kernel was noted yet.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -143,8 +163,7 @@ impl Precompiler {
         }
         let written = self.written.get_or_insert_default();
         let seen = Lock::get(&self.seen);
-        Self::compile_all(&seen, written, &code)?;
-        written.extend(seen.keys());
+        written.extend(Self::compile_all(&seen, written, &code)?);
         let mut processors: Vec<(Instructions, u32)> = Vec::new();
         let (mut functions, mut entries) = (String::new(), String::new());
         for (index, (fingerprint, (format, kernel))) in seen.iter().enumerate() {
@@ -163,6 +182,8 @@ impl Precompiler {
                     source.text
                 );
                 format!("Processor(ProcessorCode::new({name}::run, {}))", source.context_size)
+            } else if written.get(fingerprint) == Some(&false) {
+                continue;
             } else {
                 // (Rust looks beside the file that says so.)
                 format!("Bytes(include_bytes!(\"{}/{fingerprint}\"))", Self::CODE)
@@ -219,17 +240,36 @@ impl Precompiler {
 
     /// Writes a file for each kernel of a GPU. Some compilers take a good part of a
     /// second for each, so several run at once.
-    fn compile_all(seen: &Seen, written: &BTreeSet<Fingerprint>, directory: &Path) -> Result<()> {
+    fn compile_all(
+        seen: &Seen,
+        written: &BTreeMap<Fingerprint, bool>,
+        directory: &Path,
+    ) -> Result<BTreeMap<Fingerprint, bool>> {
         let is_wanted = |(fingerprint, (format, _)): &(&Fingerprint, &(Format, Kernel))| {
-            !matches!(format, Format::Processor { .. }) && !written.contains(*fingerprint)
+            !matches!(format, Format::Processor { .. }) && !written.contains_key(*fingerprint)
         };
         let kernels: Vec<_> = seen.iter().filter(is_wanted).collect();
         let next = AtomicUsize::new(0);
+        let compiled = Mutex::new(Compiled::default());
+        let complain = |kernel: &Kernel, message: &str| {
+            let message = message.lines().next().unwrap_or_default().to_owned();
+            Lock::get(&compiled).complaints.entry(message).or_default().push(kernel.name.clone());
+        };
         let work = || -> Result<()> {
             while let Some((fingerprint, (format, kernel))) = kernels.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let path = directory.join(fingerprint.to_string());
-                let bytes = Self::compile(format, kernel, &path)?;
-                std::fs::write(&path, bytes).map_err(|error| Self::failed(&path, error))?;
+                let bytes = match Self::compile(format, kernel, &path, |message| complain(kernel, message)) {
+                    // The device compiles the kernel, as it would without a build script.
+                    Err(Error::Unavailable(message)) => {
+                        complain(kernel, &message);
+                        None
+                    }
+                    result => Some(result?),
+                };
+                if let Some(bytes) = &bytes {
+                    std::fs::write(&path, bytes).map_err(|error| Self::failed(&path, error))?;
+                }
+                Lock::get(&compiled).written.insert(**fingerprint, bytes.is_some());
             }
             Ok(())
         };
@@ -240,18 +280,25 @@ impl Precompiler {
                 let ended = Err(Error::Invalid("a panic ended the compilation of kernels".to_owned()));
                 thread.join().unwrap_or(ended)
             })
-        })
+        })?;
+        let Compiled { written, complaints } = std::mem::take(&mut *Lock::get(&compiled));
+        for (message, kernels) in complaints {
+            let others = if kernels.len() > 1 { format!(" and {} more", kernels.len() - 1) } else { String::new() };
+            println!("cargo::warning=no machine code of {}{others}: {message}", kernels[0]);
+        }
+        Ok(written)
     }
 
     /// What a driver takes with the least left to do.
-    fn compile(format: &Format, kernel: &Kernel, path: &Path) -> Result<Vec<u8>> {
+    /// [`Error::Unavailable`] if there is no compiler, and `complain` is told if there is
+    /// something in its place.
+    fn compile(format: &Format, kernel: &Kernel, path: &Path, complain: impl Fn(&str)) -> Result<Vec<u8>> {
         let source = format.write(kernel);
         let source = source.map_err(|message| Error::Kernel(format!("{}: {message}", kernel.name)))?;
         match format {
             Format::Metal => Ok(Self::metal_library(kernel, &source, path).unwrap_or_else(|message| {
                 // The device compiles the source instead, as it would without this.
-                let message = message.lines().next().unwrap_or_default();
-                println!("cargo::warning=no Metal library of {}: {message}", kernel.name);
+                complain(&message);
                 source
             })),
             Format::HIP { .. } => Self::hip_code(format, kernel, &source),

@@ -18,6 +18,7 @@ mod subgroup;
 mod text;
 mod values;
 
+use super::super::ProcessorProgram;
 use super::super::analysis::Analysis;
 use super::super::tile::ProcessorTile;
 use crate::ir::*;
@@ -157,11 +158,7 @@ impl<'a> RustWriter<'a> {
     /// to 32, as a function called `name`. The processor has the `features`
     /// when it is called.
     pub fn write(kernel: &'a Kernel, lanes: u32, name: &str, features: &str) -> Result<RustSource, String> {
-        let is_foreign =
-            |s: &Statement| matches!(s, Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard);
-        if kernel.contains(&is_foreign) {
-            return Err("textures are memory for processors, and shaders are parts of kernels".to_owned());
-        }
+        ProcessorProgram::check(kernel, lanes)?;
         let mut shared = Vec::new();
         let mut size = 0;
         for array in &kernel.shared {

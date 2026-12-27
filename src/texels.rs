@@ -428,7 +428,12 @@ impl Texels {
                 let large = value * 8193.0;
                 large - (large - value)
             });
-            value.abs().compare(CompareOp::Lt, 65520.0).select::<f32>(rounded, value * f32::INFINITY)
+            // Below 2^-14 its steps get no smaller: they are those of `f32` from 0.5 on.
+            let size = value.abs();
+            let small = Language::precise(|| (size + 0.5) - 0.5);
+            let small = value.compare(CompareOp::Lt, 0.0).select::<f32>(-small, small);
+            let rounded = size.compare(CompareOp::Lt, 6.103_515_6e-5).select::<f32>(small, rounded);
+            size.compare(CompareOp::Lt, 65520.0).select::<f32>(rounded, value * f32::INFINITY)
         };
         let rounded: Value<Float4> = match format {
             _ if format.is_srgb() => color.xyz().map(Self::round_srgb).extend(step(color.w())),
@@ -483,6 +488,12 @@ impl Texels {
         let part = scaled - corner;
         let first = corner.cast::<i32>();
         let taps = linear.select::<u32>(if volume { 8u32.constant() } else { 4u32.constant() }, 1);
+        // Three faces meet at the corner of a cube, where there is no fourth texel. The
+        // others share its weight, which is their mean in its place.
+        let (beyond_x, beyond_y) = (first.x + 1 >= width as i32, first.y + 1 >= height as i32);
+        let outside_x = (first.x < 0).select::<f32>(1.0 - part.x, beyond_x.select::<f32>(part.x, 0.0));
+        let outside_y = (first.y < 0).select::<f32>(1.0 - part.y, beyond_y.select::<f32>(part.y, 0.0));
+        let share = linear.select::<f32>(outside_x * outside_y * (1.0 / 3.0), 0.0);
         let mut color = float4(0.0, 0.0, 0.0, 0.0);
         for tap in 0..taps {
             let (i, j, k) = (tap & 1, (tap >> 1) & 1, tap >> 2);
@@ -500,10 +511,15 @@ impl Texels {
             if volume {
                 weight *= (k == 0).select::<f32>(1.0 - part.z, part.z);
             }
+            if cube {
+                let is_outside_x = column < 0 || column >= width as i32;
+                let is_outside_y = row < 0 || row >= height as i32;
+                weight = (is_outside_x & is_outside_y).select::<f32>(0.0, weight + share);
+            }
             let weight = linear.select::<f32>(weight, 1.0);
             // Without a weight an infinite texel counts for nothing, too.
-            let share = Texels::decode(descriptor, Texels::offset(descriptor, x, y, z, level)) * weight;
-            color += (weight != 0.0).select::<Float4>(share, float4(0.0, 0.0, 0.0, 0.0));
+            let part = Texels::decode(descriptor, Texels::offset(descriptor, x, y, z, level)) * weight;
+            color += (weight != 0.0).select::<Float4>(part, float4(0.0, 0.0, 0.0, 0.0));
         }
         color
     }

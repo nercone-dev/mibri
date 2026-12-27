@@ -172,7 +172,17 @@ a fifth slower, as places that are evenly far apart fall into the same sets of t
 side by side.
 
 Threads that run kernels have 16 MiB of stack where addresses are plenty (`Team::thread`): kernels that were compiled with
-the program, but without optimization, took up to 10 MiB for 6000 values.
+the program, but without optimization, took up to 10 MiB for 6000 values. The threads of the program, which run work that they wait for,
+have less: 512 KiB on some systems, where 400 values were too many and ended the program. So `ProcessorProgram::stack` estimates what
+such a kernel may take, and a waiting thread leaves large ones to the queue's (`Job::is_large`). Whether the compiler optimized is not
+known, so optimized kernels are taken for as large. That costs them up to a hundred microseconds where a thread waits already, which is little beside what they do.
+
+The lanes of a whole subgroup are added up in one order by all engines, and by `Subgroup::reduce` where it is made of shuffles: the upper half to the
+lower one, until one is left. The JIT had another one once, and sums of floats depended on whether there was a build script. Running sums, and sums in
+subgroups that miss lanes, still differ for `f64`. Halves are added as `f32`. Made of shuffles, which round them, the lanes of one subgroup got different sums.
+
+Kernels are built with the usual float mode, too (`FloatMode` in `Builder::build`). A thread that takes subnormal numbers for zero, as those for
+sound do, folded constants wrongly, and all other threads got them with the kernel.
 
 A failure of the work that a submission waits for does not end it, on any backend: a fence is for the order. Who reads what
 should have been written gets to know (`Losses`).
@@ -213,7 +223,11 @@ its vector (`lane_addresses`).
   (`mibri_count_ones`), and in large kernels made 65504 of what is too large for a half (`mibri_narrow`).
 - MSL has no option against strict aliasing, and `Buffer::cast` lets a kernel see memory as two types. Nothing that
   was tried gave wrong results.
-- A queue may have 1024 submissions under way. Metal's own limit of 64 made the next one wait.
+- A queue may have 256 submissions under way. Metal's own limit of 64 made the next one wait, and with 1024 a
+  program that never waited held 240 MB of command buffers.
+- A new texture is not filled with zeros by Mibri, though `docs/rendering.md` promises them: memory comes from the system
+  empty, also if the program just let go of some. Apple documents that for buffers only. 2112 textures that were
+  made where others with contents had been held nothing but zeros.
 - GPUs from the M5 on have matrix units in their cores, which Metal 4 offers as tensor operations.
   Their source code comes with the system (`MetalPerformancePrimitives`) and is compiled into the
   kernels that have such tiles (`tensors.metal`), which takes about 0.15 s more for each. An M5
@@ -242,11 +256,23 @@ its vector (`lane_addresses`).
 - Version 1.3, or 1.2 with extensions (below), with buffer addresses, descriptor indexing, timeline
   semaphores, dynamic rendering and `synchronization2`.
 - Arguments go through push constants when they fit, and through a buffer otherwise.
+- A size of subgroups is only asked for where there are several. Asked for, `maxComputeWorkgroupSubgroups` limits the workgroup, and Mesa's lavapipe,
+  which has one size of 4 lanes, refused every reduction, scan and sort.
+- Shared memory counts a `bool` as four bytes (`Device::check_kernel`), as the specification does.
+- llvmpipe has room for 80 conditions inside of each other. It ignores further ones without an error, also those of bounds checks, or crashes: see
+  `Target::deepest`.
+- llvmpipe's own atomic sums of `f32` are none (Mesa 25.0): 10,000 invocations that added to one number missed some each time. Exchanges are right, so
+  sums are made of them there.
+- The host checks the depths that it writes to a texture. Copies of others than 0 to 1 are not allowed without
+  `VK_EXT_depth_range_unrestricted`. What comes from a buffer is up to the caller.
+- With Mesa 25.0, making and dropping queues on many threads at once crashed in the driver now and then: its thread touched the semaphore of
+  work that was over already. Newer versions count who uses it.
 - One descriptor set holds all textures and samplers for the life of the device.
 - A pipeline fixes its subgroup size where the device allows it, because the kernel was
   recorded for that size.
 - `VK_KHR_shader_fma` gives an `Fma` that rounds once. Without it GLSL's `Fma` is used, which
-  the specification allows to round twice.
+  the specification allows to round twice. `Math` must not rely on it then (`Target::exact_fma`): the sine of 100,000 was wrong by one part
+  in 70 until `Math::quadrant` got a way without.
 - Matrices use the Vulkan memory model, as their extension demands; other kernels the one of
   GLSL, which every driver has.
 - The elements of integer matrices are of a signed type if they have a sign, as drivers
@@ -333,6 +359,10 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
   `BusyWaitSignal`), and a second thread of the runtime with it. The first 500 microseconds are
   spent awake, so that short work is noticed at once; later the sleeps are a sixteenth of the time
   that has passed, and a millisecond at most.
+- HIP does not copy the code of a module (`hsa_code_object_reader_create_from_memory`), so a program keeps it until the
+  module is unloaded.
+- On Windows HIPRTC is a library of its own whose name has the version in it (`HIPBackend::compiler_name`). Until 1.0 it
+  was looked for inside of `amdhip64_6.dll`, and no device was ever found there.
 - `hipFree` waits for all streams, and stops other threads that allocate meanwhile; `cuMemFree` may
   do so, too. Freeing on another thread was tried: with work always under way, one frame still took
   as long as all of the work. So a `Reclaimer` frees when nothing runs, and gives the memory to new

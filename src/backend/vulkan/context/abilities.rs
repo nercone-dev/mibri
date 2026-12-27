@@ -271,7 +271,9 @@ impl Abilities {
             }
 
             let (least, most) = (sizes.min_subgroup_size, sizes.max_subgroup_size);
-            let fixes = sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+            // (With one size there is nothing to choose, and to ask for it would only limit how
+            // many subgroups a workgroup has.)
+            let fixes = least != most && sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
             // Wide subgroups leave few registers to each lane on Intel's GPUs.
             const INTEL: u32 = 0x8086;
             let wish = if base.vendor_id == INTEL { 16 } else { 32 };
@@ -291,9 +293,14 @@ impl Abilities {
             let max_workgroup = limits.max_compute_work_group_size;
             let has = |feature: vk::Bool32| feature == vk::TRUE;
             let float16 = has(v12.shader_float16);
+            // Those of Mesa's software rasterizer are not atomic: sums of many threads miss
+            // some (seen with 25.0, where every other atomic operation is right).
+            let is_software = kind == DeviceKind::Software;
             let float_atomics = [
-                has(atomics.shader_buffer_float32_atomic_add),
-                has(atomics.shader_shared_float32_atomic_add) && has(atomics.shader_shared_float32_atomics),
+                !is_software && has(atomics.shader_buffer_float32_atomic_add),
+                !is_software
+                    && has(atomics.shader_shared_float32_atomic_add)
+                    && has(atomics.shader_shared_float32_atomics),
             ];
             let filters = |format: &TextureFormat| {
                 let known = functions
@@ -308,7 +315,10 @@ impl Abilities {
                 memory: heaps.map(|heap| heap.size).sum(),
                 unified_memory: kind != DeviceKind::Discrete,
                 subgroup_size: lanes,
-                max_workgroup_invocations: limits.max_compute_work_group_invocations.min(max_workgroup[0]),
+                max_workgroup_invocations: limits
+                    .max_compute_work_group_invocations
+                    .min(max_workgroup[0])
+                    .min(if fixes { lanes.saturating_mul(sizes.max_compute_workgroup_subgroups) } else { u32::MAX }),
                 max_shared_memory: limits.max_compute_shared_memory_size,
                 max_allocation: if has(later.maintenance.maintenance4) {
                     limited.max_buffer_size.min(subgroups.max_memory_allocation_size)
@@ -376,7 +386,11 @@ impl Abilities {
                 tile_alignment: SPIRVWriter::TILE_ALIGNMENT,
                 max_groups: limits.max_compute_work_group_count,
                 max_invocations: None,
+                // Mesa's software rasterizer has room for 80 conditions, and says nothing
+                // about more, but takes them for true or crashes.
+                deepest: if is_software { 72 } else { Target::DEEPEST },
             };
+            let imports = Self::imports(functions, device, extensions.contains(Self::IMPORT));
             Some(Self {
                 info,
                 target,
@@ -386,7 +400,7 @@ impl Abilities {
                 max_subgroups: sizes.max_compute_workgroup_subgroups,
                 max_workgroup,
                 descriptors: Self::descriptors(&floats, &limits),
-                import_alignment: import.min_imported_host_pointer_alignment,
+                import_alignment: if imports { import.min_imported_host_pointer_alignment } else { 0 },
                 float_atomics,
                 full_indices: has(core.full_draw_index_uint32),
                 draws_at_once: if has(core.multi_draw_indirect) { limits.max_draw_indirect_count.max(1) } else { 1 },
@@ -421,6 +435,23 @@ impl Abilities {
             }
         }
         extensions
+    }
+
+    /// Whether buffers can lie in memory of the host.
+    fn imports(functions: &ash::Instance, device: vk::PhysicalDevice, is_known: bool) -> bool {
+        let info = vk::PhysicalDeviceExternalBufferInfo::default()
+            .usage(super::super::VulkanAllocation::USAGE)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut properties = vk::ExternalBufferProperties::default();
+        if is_known {
+            // SAFETY: the structures live until after the call, and the device has the
+            // extension that the kind of handle belongs to.
+            unsafe { functions.get_physical_device_external_buffer_properties(device, &info, &mut properties) };
+        }
+        let features = properties.external_memory_properties.external_memory_features;
+        // (An allocation is for one buffer, but says so only where that may be asked for.)
+        features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+            && !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
     }
 
     /// The types that lanes can put together: all there are, as

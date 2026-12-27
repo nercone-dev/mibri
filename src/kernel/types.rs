@@ -6,7 +6,9 @@ use half::f16;
 /// One scalar of a type, and where it is in the type's memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Leaf {
+    /// Its type.
     pub scalar: Scalar,
+    /// Bytes from the start of the memory.
     pub offset: u32,
 }
 
@@ -51,12 +53,14 @@ pub unsafe trait KernelType: Copy + Send + Sync + 'static {
     /// `self` as a constant of the kernel.
     fn constant(self) -> Self::Value;
 
+    /// The scalars of the type, the first at the start.
     fn leaf_list() -> Vec<Leaf> {
         let mut out = Vec::new();
         Self::leaves(0, &mut out);
         out
     }
 
+    /// The number of scalars in the type.
     fn leaf_count() -> usize {
         Self::leaf_list().len()
     }
@@ -90,6 +94,7 @@ pub trait Argument: KernelType {
 /// Anything that can stand for a value of the type `T` in a kernel: the value
 /// itself or a constant.
 pub trait IntoValue<T: KernelType>: Copy {
+    /// The value.
     fn into_value(self) -> T::Value;
 }
 
@@ -101,25 +106,32 @@ impl<T: KernelType> IntoValue<T> for T {
 
 /// The reverse of [`IntoValue`]: something whose kernel type is known.
 pub trait Staged: Copy {
+    /// The type of the value.
     type Type: KernelType;
 
+    /// The value.
     fn stage(self) -> <Self::Type as KernelType>::Value;
 }
 
 /// A type that is one scalar.
 pub trait Primitive: KernelType<Value = Expr<Self>, Place = Place<Self>> + Default + PartialEq {
+    /// The scalar that the type is.
     const SCALAR: Scalar;
 
+    /// `self` as the representation holds constants.
     fn to_constant(self) -> Constant;
 }
 
+/// A number of any type, on which `+`, `-`, `*` and `/` work.
 pub trait Number: Primitive + for<'a> Argument<Host<'a> = Self> + bytemuck::Pod + PartialOrd {
     /// The nearest value of the type.
     fn from_f64(value: f64) -> Self;
 }
 
+/// A number without a fraction.
 pub trait Integer: Number + Bits {}
 
+/// A number with a fraction: `f16`, `f32` or `f64`.
 pub trait Float: Number {}
 
 /// The floats that every target computes exponentials, sines and the like of.

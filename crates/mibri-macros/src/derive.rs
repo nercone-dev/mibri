@@ -57,23 +57,25 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
     let place_doc = format!("A variable or buffer element of the type [`{name}`] inside a kernel.");
     Ok(quote! {
         #[doc = #value_doc]
-        #[derive(Clone, Copy)]
+        #[allow(missing_docs)]
+        #[derive(Clone, Copy, Debug)]
         #visibility struct #value {
             #(#field_visibilities #field_names: <#types as ::mibri::kernel::KernelType>::Value,)*
         }
 
         #[doc = #place_doc]
-        #[derive(Clone, Copy)]
+        #[allow(missing_docs)]
+        #[derive(Clone, Copy, Debug)]
         #visibility struct #place {
             #(#field_visibilities #field_names: <#types as ::mibri::kernel::KernelType>::Place,)*
             #[doc(hidden)]
             __base: ::mibri::kernel::BaseOf<#name>,
         }
 
-        #[allow(dead_code)]
+        #[allow(dead_code, missing_docs)]
         impl #value { #(#accessors)* }
 
-        #[allow(dead_code)]
+        #[allow(dead_code, missing_docs)]
         impl #place { #(#place_accessors)* }
 
         #[allow(dead_code)]

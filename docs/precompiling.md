@@ -23,10 +23,10 @@ Mibri has to be a dependency of the build script, too, where it needs no backend
 
 ```toml
 [dependencies]
-mibri = "0.6"
+mibri = "1"
 
 [build-dependencies]
-mibri = { version = "0.6", default-features = false }
+mibri = { version = "1", default-features = false }
 ```
 
 The build script needs the source of the kernels: as a module of its own, or in a crate that both depend on.
@@ -85,8 +85,9 @@ let device = Device::with_options(DeviceOptions { precompiled: vec![&KERNELS], .
 Only kernels that the build script comes across are compiled. A kernel is another one for other types, other
 values of a `#[constant]`, another workgroup size, and for draws without rendering hardware also for another
 blend mode, format, number of samples and pair of shaders. Algorithms choose among kernels by sizes, too: rehearse with
-the sizes that you will use. Buffers cost little there, because nothing is computed. What the device gives
-back is zero, or what was written.
+the sizes that you will use. Buffers cost little there, because no kernel runs. What a buffer gives back is what the
+host wrote or copied there last, and zero elsewhere, whatever kernels should have written: do not decide by results what is done next.
+Textures give zeros.
 
 To find what is missing, set `DeviceOptions::engines` to `Engines::only(Engine::Precompiled)`: then a device refuses all
 other kernels, and the error names them. Otherwise they go to the next engine, as if there was no build script.
@@ -102,8 +103,10 @@ others, and one for every other architecture. For GPUs say which ones you expect
 |---|---|
 | `Profile::metal(matrix_units)` | `true` for the GPUs from the M5 on in programs for macOS 26.2 or newer, `false` for all others |
 | `Profile::cuda(capability)` | 70, 72, 75 or 80 for 7.0 to 8.0. All later ones use the code for 80 |
-| `Profile::hip(architecture)` | Such as `"gfx1200"`: code for one runs on no other |
+| `Profile::hip(architecture)` | Such as `"gfx1200"`: code for one runs on no other. The build dependency needs `features = ["hip"]` for this |
 | `Device::profile` | That of a device you have. Print it, to write it down for the build script. The only way for Vulkan, whose drivers differ too much |
+
+Where the compiler for a GPU is not installed, the build script warns, and the device compiles these kernels itself.
 
 GPUs run kernels as fast without this. They only start sooner, which matters most for HIP. A kernel for a
 Vulkan device with other abilities than the profile says is translated when it is used.
@@ -120,7 +123,10 @@ interpreted ones, and large ones need megabytes of stack. Put them into a crate 
 # In the Cargo.toml of the workspace
 [profile.dev.package.my-kernels]
 opt-level = 3
+debug = false
 ```
+
+Without the second line a kernel of some thousand operations takes many times as long to compile.
 
 (Not 1: the compiler of Rust 1.101 was seen to crash there, for one of 700 random kernels.)
 

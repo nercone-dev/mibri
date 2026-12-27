@@ -102,10 +102,12 @@ impl MatMul {
         Self { transposed: [a, b], strides: [a_stride, b_stride, self.strides[2]], ..self }
     }
 
+    /// How many elements lie between the starts of two rows (or columns, if transposed) of `a`, `b` and `c`.
     pub const fn strides(self, a: u32, b: u32, c: u32) -> Self {
         Self { strides: [a, b, c], ..self }
     }
 
+    /// Adds the product to what `c` holds, instead of replacing it.
     pub const fn accumulate(self) -> Self {
         Self { accumulate: true, ..self }
     }

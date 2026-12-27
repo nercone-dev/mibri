@@ -11,14 +11,23 @@ use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Rem, Shl, Shr, Sub};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Vector<T, const N: usize>(pub [T; N]);
 
+/// Two `f32`.
 pub type Float2 = Vector<f32, 2>;
+/// Three `f32`, 12 bytes in memory.
 pub type Float3 = Vector<f32, 3>;
+/// Four `f32`.
 pub type Float4 = Vector<f32, 4>;
+/// Two `i32`.
 pub type Int2 = Vector<i32, 2>;
+/// Three `i32`, 12 bytes in memory.
 pub type Int3 = Vector<i32, 3>;
+/// Four `i32`.
 pub type Int4 = Vector<i32, 4>;
+/// Two `u32`.
 pub type UInt2 = Vector<u32, 2>;
+/// Three `u32`, 12 bytes in memory.
 pub type UInt3 = Vector<u32, 3>;
+/// Four `u32`.
 pub type UInt4 = Vector<u32, 4>;
 
 macro_rules! constructors {
@@ -45,6 +54,7 @@ constructors! {
 }
 
 impl<T: Copy> Vector<T, 4> {
+    /// A vector of these components.
     pub const fn new(x: T, y: T, z: T, w: T) -> Self {
         Self([x, y, z, w])
     }
@@ -62,14 +72,17 @@ impl<T: Default + Copy, const N: usize> Default for Vector<T, N> {
 }
 
 impl<T: Copy, const N: usize> Vector<T, N> {
+    /// A vector whose components are all `value`.
     pub const fn splat(value: T) -> Self {
         Self([value; N])
     }
 
+    /// The vector of what `f` makes of each component.
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> Vector<U, N> {
         Vector(self.0.map(f))
     }
 
+    /// The vector of what `f` makes of each pair of components.
     pub fn zip<U: Copy, V>(self, other: Vector<U, N>, mut f: impl FnMut(T, U) -> V) -> Vector<V, N> {
         Vector(std::array::from_fn(|i| f(self.0[i], other.0[i])))
     }
@@ -84,11 +97,13 @@ macro_rules! swizzles {
         )*
     };
     (@ $name:ident $index:literal) => {
+        /// One component.
         pub fn $name(self) -> T {
             self.0[$index]
         }
     };
     (@ $name:ident $($index:literal)*) => {
+        /// Some of the components, in this order.
         pub fn $name(self) -> Vector<T, { [$($index),*].len() }> {
             Vector([$(self.0[$index]),*])
         }
@@ -106,20 +121,24 @@ swizzles! {
 }
 
 impl<T: Copy> Vector<T, 2> {
+    /// A vector of these components.
     pub const fn new(x: T, y: T) -> Self {
         Self([x, y])
     }
 
+    /// The same with a third component.
     pub fn extend(self, z: impl Into<T>) -> Vector<T, 3> {
         Vector([self.0[0], self.0[1], z.into()])
     }
 }
 
 impl<T: Copy> Vector<T, 3> {
+    /// A vector of these components.
     pub const fn new(x: T, y: T, z: T) -> Self {
         Self([x, y, z])
     }
 
+    /// The same with a fourth component.
     pub fn extend(self, w: impl Into<T>) -> Vector<T, 4> {
         Vector([self.0[0], self.0[1], self.0[2], w.into()])
     }
@@ -148,6 +167,7 @@ unsafe impl<T: Number, const N: usize> KernelType for Vector<T, N> {
     type Place = Place<Self>;
 
     fn leaves(offset: u32, out: &mut Vec<Leaf>) {
+        const { assert!(N > 0, "a vector has at least one component") };
         out.extend((0..N as u32).map(|i| Leaf { scalar: T::SCALAR, offset: offset + i * T::SCALAR.size() }));
     }
 
@@ -278,6 +298,7 @@ impl<T: Neg<Output = T>, const N: usize> Neg for Vector<T, N> {
 
 /// One number or one per component.
 pub trait PerComponent<T: Number, const N: usize> {
+    /// A value for each component.
     fn components(self) -> [Expr<T>; N];
 }
 
@@ -311,31 +332,38 @@ impl<T: Number, const N: usize> Vector<Expr<T>, N> {
         self.zip(Vector(other.components()), |a, b| a.binary(op, b))
     }
 
+    /// The smaller of each two components.
     pub fn min(self, other: impl PerComponent<T, N>) -> Self {
         self.with(BinaryOp::Min, other)
     }
 
+    /// The larger of each two components.
     pub fn max(self, other: impl PerComponent<T, N>) -> Self {
         self.with(BinaryOp::Max, other)
     }
 
+    /// Each component held to the range from `low` to `high`.
     pub fn clamp(self, low: impl PerComponent<T, N>, high: impl PerComponent<T, N>) -> Self {
         self.max(low).min(high)
     }
 
+    /// The components without their signs.
     pub fn abs(self) -> Self {
         self.map(Expr::abs)
     }
 
+    /// Converts each component as `as` does.
     pub fn cast<U: Number>(self) -> Vector<Expr<U>, N> {
         self.map(Expr::cast)
     }
 
+    /// The sum of the components.
     pub fn sum(self) -> Expr<T> {
         let [first, rest @ ..] = &self.0[..] else { return T::from_f64(0.0).constant() };
         rest.iter().fold(*first, |sum, v| sum + *v)
     }
 
+    /// The scalar product.
     pub fn dot(self, other: Self) -> Expr<T> {
         (self * other).sum()
     }
@@ -363,10 +391,12 @@ impl<T: Integer, const N: usize> Vector<Expr<T>, N> {
 }
 
 impl<T: Real, const N: usize> Vector<Expr<T>, N> {
+    /// The length of the vector.
     pub fn length(self) -> Expr<T> {
         self.dot(self).sqrt()
     }
 
+    /// The distance between two points.
     pub fn distance(self, other: Self) -> Expr<T> {
         (self - other).length()
     }
@@ -376,18 +406,22 @@ impl<T: Real, const N: usize> Vector<Expr<T>, N> {
         self * self.dot(self).recip_sqrt()
     }
 
+    /// Each component rounded down.
     pub fn floor(self) -> Self {
         self.map(Expr::floor)
     }
 
+    /// What each component has beyond the whole number below it.
     pub fn fract(self) -> Self {
         self.map(Expr::fract)
     }
 
+    /// The square root of each component.
     pub fn sqrt(self) -> Self {
         self.map(Expr::sqrt)
     }
 
+    /// Each component to the power of the one of `exponent`.
     pub fn powf(self, exponent: impl PerComponent<T, N>) -> Self {
         self.zip(Vector(exponent.components()), |a, b| a.powf(b))
     }
@@ -406,26 +440,31 @@ impl<T: Real, const N: usize> Vector<Expr<T>, N> {
 }
 
 impl<T: Number> Vector<Expr<T>, 3> {
+    /// The vector product.
     pub fn cross(self, other: Self) -> Self {
         self.yzx() * other.zxy() - self.zxy() * other.yzx()
     }
 }
 
 impl<const N: usize> Vector<f32, N> {
+    /// The scalar product.
     pub fn dot(self, other: Self) -> f32 {
         self.0.iter().zip(other.0).map(|(a, b)| a * b).sum()
     }
 
+    /// The length of the vector.
     pub fn length(self) -> f32 {
         self.dot(self).sqrt()
     }
 
+    /// The vector of length one in the same direction. A zero vector gives NaN.
     pub fn normalize(self) -> Self {
         self / self.length()
     }
 }
 
 impl Vector<f32, 3> {
+    /// The vector product.
     pub fn cross(self, other: Self) -> Self {
         self.yzx() * other.zxy() - self.zxy() * other.yzx()
     }
@@ -435,23 +474,28 @@ impl Vector<f32, 3> {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, mibri_macros::KernelType)]
 pub struct Float4x4 {
+    /// The columns, one after the other.
     pub columns: Vector<f32, 16>,
 }
 
 impl Float4x4 {
+    /// The matrix that changes nothing.
     pub const IDENTITY: Self =
         Self { columns: Vector([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]) };
 
+    /// A matrix of these columns.
     pub fn from_columns(columns: [[f32; 4]; 4]) -> Self {
         Self { columns: Vector(std::array::from_fn(|i| columns[i / 4][i % 4])) }
     }
 
+    /// Moves positions by `by`.
     pub fn translation(by: Float3) -> Self {
         let mut matrix = Self::IDENTITY;
         matrix.columns.0[12..15].copy_from_slice(&by.0);
         matrix
     }
 
+    /// Multiplies the axes with the components of `by`.
     pub fn scale(by: Float3) -> Self {
         let mut matrix = Self::IDENTITY;
         (0..3).for_each(|i| matrix.columns.0[i * 5] = by.0[i]);
@@ -507,6 +551,7 @@ impl Float4x4 {
         ])
     }
 
+    /// The product of the matrix and a column.
     pub fn transform(&self, v: Float4) -> Float4 {
         Vector(std::array::from_fn(|row| (0..4).map(|column| self.columns.0[column * 4 + row] * v.0[column]).sum()))
     }
@@ -524,6 +569,7 @@ impl Mul for Float4x4 {
 }
 
 impl Float4x4Value {
+    /// The product of the matrix and a column.
     pub fn transform(self, v: Vector<Expr<f32>, 4>) -> Vector<Expr<f32>, 4> {
         Vector(std::array::from_fn(|row| {
             let term = |column: usize| self.columns.0[column * 4 + row] * v.0[column];

@@ -583,3 +583,52 @@ fn the_processor_computes_the_same_whoever_waits() {
         }
     });
 }
+
+#[kernel(workgroup = 32)]
+fn sums_of_halves(values: &[f16], out: &mut [f16], doubles: &mut [f32]) {
+    let i = Global::id().x;
+    let sum = Subgroup::add(values[i] * (0.1 as f16));
+    out[i] = sum;
+    // Whether all lanes have the same.
+    doubles[i] = Subgroup::max(sum as f32) - Subgroup::min(sum as f32);
+}
+
+/// All lanes of a subgroup get one sum, whatever the target computes halves with.
+#[test]
+fn lanes_agree_about_sums_of_halves() {
+    Devices::each(|device| {
+        let values: Vec<f16> = (0..32).map(|i| f16::from_f32(i as f32 * 0.37 + 0.01)).collect();
+        let (values, out) = (device.buffer_from(&values).unwrap(), device.buffer::<f16>(32).unwrap());
+        let differences = device.buffer::<f32>(32).unwrap();
+        device.run(sums_of_halves(&values, &out, &differences), 32).unwrap();
+        assert_eq!(differences.read().unwrap(), [0.0; 32]);
+    });
+}
+
+/// Copies of any bytes, right after a kernel and by themselves.
+#[test]
+fn copies_begin_and_end_at_any_byte() {
+    Devices::each(|device| {
+        const LENGTH: usize = 3_000_001;
+        let values: Vec<u8> = (0..LENGTH).map(|i| (i * 7 % 251) as u8).collect();
+        let from = device.buffer_from(&values).unwrap();
+        let marks = device.buffer::<u32>(8).unwrap();
+        for (start, to, length) in [(0, 0, LENGTH), (1, 0, 5), (3, 5, LENGTH - 100), (4, 8, 1_000_003), (2, 2, 4096)] {
+            for after_kernel in [true, false] {
+                let copy = device.buffer_from(&vec![255u8; LENGTH]).unwrap();
+                let mut commands = device.commands();
+                if after_kernel {
+                    commands.dispatch(mark(&marks), 8).unwrap();
+                }
+                commands.copy(&from.slice(start..start + length), &copy.slice(to..to + length)).unwrap();
+                commands.submit().unwrap();
+                let copy = copy.read().unwrap();
+                assert!(copy[to..to + length] == values[start..start + length], "{start} {to} {length}");
+                assert!(
+                    copy[..to].iter().chain(&copy[to + length..]).all(|byte| *byte == 255),
+                    "{start} {to} {length}"
+                );
+            }
+        }
+    });
+}

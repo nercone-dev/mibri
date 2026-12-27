@@ -60,6 +60,12 @@ pub enum UnaryOp {
 }
 
 impl UnaryOp {
+    /// Whether it is an exponential, a logarithm, a sine or the like, for which targets
+    /// may have no instruction ([`Target::own_math`](super::Target::own_math)).
+    pub const fn is_transcendental(self) -> bool {
+        matches!(self, Self::Exp | Self::Exp2 | Self::Ln | Self::Log2 | Self::Sin | Self::Cos | Self::Tanh)
+    }
+
     /// Whether the operation means something for the type.
     pub const fn accepts(self, scalar: Scalar) -> bool {
         match self {

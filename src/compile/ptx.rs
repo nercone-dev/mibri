@@ -842,7 +842,7 @@ impl<'a> PTXWriter<'a> {
             BinaryOp::Sub => format!("sub.{ty}"),
             BinaryOp::Mul => format!("mul.lo.{ty}"),
             BinaryOp::Div => format!("div.{ty}"),
-            BinaryOp::Rem => format!("rem.{ty}"),
+            BinaryOp::Rem if !float => format!("rem.{ty}"),
             BinaryOp::Min => format!("min.{ty}"),
             BinaryOp::Max => format!("max.{ty}"),
             BinaryOp::And => format!("and.{bits}"),
@@ -851,7 +851,7 @@ impl<'a> PTXWriter<'a> {
             BinaryOp::Shl => format!("shl.{bits}"),
             BinaryOp::Shr => format!("shr.{ty}"),
             BinaryOp::MulHigh => format!("mul.hi.{ty}"),
-            BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
+            BinaryOp::Rem | BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
         };
         self.line(format!("{instruction} {to}, {a}, {b};"));
         // The others stay in the range of their operands. (The minimum divided

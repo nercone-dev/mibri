@@ -106,7 +106,8 @@ Arrays are variables only: `let mut a = [0.0f32; 16];` makes one, and functions 
 `&mut a`. They are neither parameters of kernels nor fields of structures.
 
 A literal such as `0` or `1.5` takes the type its use asks for. Where nothing tells,
-as in `let mut count = 0u32;`, it needs a suffix.
+as in `let mut count = 0u32;`, it needs a suffix. For a half say `1.5 as f16`, except after
+`let x: f16 =`.
 
 Arithmetic means the same everywhere, and nothing is undefined:
 
@@ -122,7 +123,8 @@ Arithmetic on constants happens in Rust while the kernel is recorded, by Rust's 
 
 Accuracy of `sin`, `exp` and the like differs between devices, as does whether very
 small (subnormal) `f32` count as zero. Beyond some millions, `sin` and `cos` may be wrong
-altogether: bring angles into a few turns first.
+altogether: bring angles into a few turns first. `powf` is precise to some units in the last place for results near
+1, and to about 80 of them where the results leave the range of `f32`.
 
 ## Variables and control flow
 
@@ -160,7 +162,10 @@ assert_eq!(numbers.read()?, [0, 8, 111]);
 Not available, and refused by the compiler with a message: labels on loops,
 `let ... else`, `if let` on values of the kernel, `move` closures, copies of whole arrays, and a
 `match` that does not end with a `_` arm or tests more than literals. Kernels cannot allocate,
-and cannot index a `Vec` or an array of the host: pass a buffer. A variable that is declared without a value
+and cannot index a `Vec` or an array of the host: pass a buffer. Two more things differ from Rust: a
+variable that a function takes as `x: &mut T` is passed on as `&mut *x`, and the field of a structure of the
+host that has the name of a component (`x`, `r`, `xy`) is read with `host!(value.x)`, as is anything else of the
+host that the macros take for a value of the kernel. A variable that is declared without a value
 (`let x: f32;`) is zero until one is assigned.
 
 Kernels call functions marked `#[function]`, which are written like kernels and can
@@ -184,7 +189,8 @@ fn lengths(vectors: &[Float2], out: &mut [f32]) {
 
 Such a function can call itself only as far as `#[constant]` parameters decide when to stop.
 A recursion that the device would have to end panics while the kernel is recorded, as does
-one of more than 256 levels. Branches and loops can lie some 200 deep in each other.
+one of more than 256 levels. Branches and loops can lie some 200 deep in each other, and 70 with software drivers of
+Vulkan.
 
 ## Indices
 
@@ -256,7 +262,7 @@ safe on desktop devices.
 
 A subgroup is the set of invocations the hardware runs in step: 4 to 128, depending
 on the device. `Subgroup::add`, `min`, `max`, `and`, `or`, `xor`, `any`, `all`,
-`shuffle`, `inclusive_add` and `exclusive_add` combine the values of its lanes much
+`shuffle` (whose lane counts modulo the size), `inclusive_add` and `exclusive_add` combine the values of its lanes much
 faster than shared memory does. If the workgroup is no multiple of the subgroup, its last
 subgroup has fewer lanes, and only those count. All lanes of the subgroup have to reach them, so keep
 them out of branches that lanes take differently.

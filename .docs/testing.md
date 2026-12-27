@@ -21,6 +21,7 @@ then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is 
 | `tests/failures.rs` | Failures of the device reach the program |
 | `tests/engines.rs` | Which engine a device takes, and that it takes no other |
 | `tests/precompile.rs` | Build scripts find the kernels that devices ask for |
+| `tests/random.rs` | Random kernels, against a simple interpreter of the representation |
 | Documentation | Every example of `README.md` and `docs/` |
 
 Tests state what the documentation or a specification promises (Rust's `as`, IEEE 754, the
@@ -65,6 +66,9 @@ The version for x86-64 without AVX2 needs a processor without it: `qemu-x86_64 -
 `threads_that_end_can_wait` ends about every third run with ZLUDA: ZLUDA's own thread-local variables are gone when the
 test waits. Leave it out there (`--skip`).
 
+Without a GPU, Mesa's lavapipe runs the tests of Vulkan in any container for Linux that has it: `MIBRI_BACKEND=vulkan cargo test --tests`. It has four
+lanes, no `Fma` that rounds once and little shared memory, and found mistakes that graphics cards hide.
+
 ## Other processors and systems
 
 The CPU backend has to be tested where it is interpreted, too, above all with 32 bits, with the bytes of numbers
@@ -101,6 +105,14 @@ SSE2) gave the same results before compiled kernels were first released. Later 7
 interpreter of the representation found one difference, and 1,200 on Metal two faults of Apple's compiler. Take care with
 random kernels on a GPU that shows a desktop: one of some thousands, whose loops all had ends, stopped an RX 9060 XT with RADV, and
 the driver had to reset it. Which one, and why, is not known.
+
+`tests/random.rs` keeps such a comparison: the same kernels in every run, 200 of each kind on the CPU, and only 20 on a GPU for
+the reason above. A failure names its seed. More seeds are worth a run after a change of the optimizer or a translator: raise the
+numbers in `Trial::run_all`. Its interpreter must not use Mibri's arithmetic. To see that it notices mistakes, change one operation of
+the interpreter at a time, with a time limit for each run: a wrong subtraction makes loops that never end.
+
+It takes the remainder of floats from the kernel language: like `Pow` and `Exp`, `BinaryOp::Rem` of floats is no operation of
+Vulkan and CUDA, and `Format::write` refuses it there. This test found that Vulkan got the remainder of integers for it instead.
 
 ## What was learned
 

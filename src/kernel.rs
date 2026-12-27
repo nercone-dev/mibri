@@ -33,6 +33,6 @@ pub(crate) use shader::{FragmentContext, VertexContext};
 pub use tile::Tile;
 pub use types::{Argument, Element, Float, Integer, IntoValue, KernelType, Leaf, Number, Primitive, Real, Staged};
 pub use vector::{
-    Float2, Float3, Float4, Float4x4, Float4x4Value, Int2, Int3, Int4, UInt2, UInt3, UInt4, Vector, float2, float3,
-    float4, int2, int3, int4, uint2, uint3, uint4,
+    Float2, Float3, Float4, Float4x4, Float4x4Value, Int2, Int3, Int4, PerComponent, UInt2, UInt3, UInt4, Vector,
+    float2, float3, float4, int2, int3, int4, uint2, uint3, uint4,
 };

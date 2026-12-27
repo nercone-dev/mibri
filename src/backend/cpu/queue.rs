@@ -1,12 +1,13 @@
 //! Submissions, and who runs them.
 
-use super::float::FloatMode;
+use super::CPUProgram;
 use super::team::Team;
 use super::work::Worker;
 use crate::backend::{Command, Failures, QueueObject};
 use crate::commands::Fence;
 use crate::device::Lock;
 use crate::error::{Error, Result};
+use crate::float::FloatMode;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
@@ -18,6 +19,25 @@ struct Job {
     submission: u64,
     commands: Arc<Vec<Command>>,
     waits: Vec<Fence>,
+    /// Whether a thread of the program may not have the stack for it.
+    is_large: bool,
+}
+
+impl Job {
+    /// What is taken from the stack of a thread that waits. Threads of a program have
+    /// 512 KiB on some systems, of which it uses some itself.
+    const MOST_STACK: usize = 256 << 10;
+
+    fn new(submission: u64, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Self {
+        let is_large = commands.iter().any(|command| match command {
+            Command::Dispatch { program, .. } => {
+                let program = program.as_any().downcast_ref::<CPUProgram>();
+                program.is_some_and(|program| program.code.stack() > Self::MOST_STACK)
+            }
+            _ => false,
+        });
+        Self { submission, commands, waits: waits.to_vec(), is_large }
+    }
 }
 
 /// What was submitted, and how far it got.
@@ -48,9 +68,14 @@ struct Jobs {
 
 impl Jobs {
     /// Runs the first submission that is pending, unless there is none or
-    /// another one is running: then the progress comes back at once.
-    fn run_next<'a>(&'a self, mut progress: MutexGuard<'a, Progress>) -> (bool, MutexGuard<'a, Progress>) {
-        if progress.is_running {
+    /// another one is running: then the progress comes back at once. So it does if the
+    /// submission is large, and this thread `has_stack` for small ones only.
+    fn run_next<'a>(
+        &'a self,
+        mut progress: MutexGuard<'a, Progress>,
+        has_stack: bool,
+    ) -> (bool, MutexGuard<'a, Progress>) {
+        if progress.is_running || progress.pending.front().is_some_and(|job| job.is_large && !has_stack) {
             return (false, progress);
         }
         let Some(job) = progress.pending.pop_front() else { return (false, progress) };
@@ -87,7 +112,7 @@ impl Jobs {
         let mut progress = Lock::get(&self.progress);
         loop {
             let has_run;
-            (has_run, progress) = self.run_next(progress);
+            (has_run, progress) = self.run_next(progress, true);
             if has_run {
                 continue;
             }
@@ -134,14 +159,15 @@ impl QueueObject for CPUQueue {
         let mut progress = Lock::get(&self.jobs.progress);
         progress.last += 1;
         let submission = progress.last;
-        progress.pending.push_back(Job { submission, commands, waits: waits.to_vec() });
+        progress.pending.push_back(Job::new(submission, commands, waits));
         if self.worker.is_some() {
             drop(progress);
             self.jobs.arrived.notify_one();
         } else {
             let mut has_run = true;
             while has_run {
-                (has_run, progress) = self.jobs.run_next(progress);
+                // (Nobody else could.)
+                (has_run, progress) = self.jobs.run_next(progress, true);
             }
         }
         Ok(submission)
@@ -163,7 +189,7 @@ impl QueueObject for CPUQueue {
         while progress.done < submission {
             let Some(deadline) = deadline else {
                 let has_run;
-                (has_run, progress) = self.jobs.run_next(progress);
+                (has_run, progress) = self.jobs.run_next(progress, false);
                 if !has_run {
                     progress = self.jobs.changed.wait(progress).unwrap_or_else(PoisonError::into_inner);
                 }
@@ -176,6 +202,11 @@ impl QueueObject for CPUQueue {
             progress = self.jobs.changed.wait_timeout(progress, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         progress.failures.check(submission)
+    }
+
+    fn can_follow(&self, _other: &dyn QueueObject) -> bool {
+        // The thread that runs the work waits, if there is one.
+        self.worker.is_some()
     }
 
     fn as_any(&self) -> &dyn Any {

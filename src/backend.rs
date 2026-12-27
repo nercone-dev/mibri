@@ -25,8 +25,10 @@ use crate::ir::{Access, Kernel, Target};
 use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
 use crate::render::{PipelineState, RenderPass};
-use crate::texture::{SamplerDescriptor, SamplerStorage, TextureDescriptor, TextureMemory, TextureRegion};
+use crate::texture::{SamplerDescriptor, TextureDescriptor, TextureRegion};
+pub use crate::texture::{SamplerStorage, TextureMemory, TextureStorage};
 use std::any::Any;
+use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +41,12 @@ pub trait Allocation: Send + Sync {
     /// Where the host finds it, if it does.
     fn mapped(&self) -> Option<NonNull<u8>>;
     fn location(&self) -> MemoryLocation;
+    /// Whether the host reads it many times slower than its own memory, as it does
+    /// where writes are only collected and nothing is kept in a cache. Then the
+    /// device copies it before the host reads.
+    fn is_slow_to_read(&self) -> bool {
+        matches!(self.location(), MemoryLocation::HostWrite | MemoryLocation::DeviceWrite)
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -59,8 +67,32 @@ pub trait Program: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+impl fmt::Debug for dyn Allocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Allocation({} bytes at {:#x})", self.size(), self.address())
+    }
+}
+
+impl fmt::Debug for dyn TextureObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TextureObject")
+    }
+}
+
+impl fmt::Debug for dyn SamplerObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SamplerObject")
+    }
+}
+
+impl fmt::Debug for dyn Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Program")
+    }
+}
+
 /// Something a command works on.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Resource {
     /// `range` in bytes; `None` for all of it.
     Memory {
@@ -91,7 +123,7 @@ impl Resource {
 }
 
 /// How many workgroups run.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum GroupCount {
     Direct([u32; 3]),
     /// Three `u32` in memory, at this byte offset.
@@ -99,7 +131,7 @@ pub enum GroupCount {
 }
 
 /// One step of the work submitted to a queue.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Command {
     Dispatch {
         program: Arc<dyn Program>,
@@ -158,6 +190,12 @@ pub trait QueueObject: Send + Sync {
     /// Waits for a submission. Every error but [`Error::Timeout`] says that it
     /// is over and failed.
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()>;
+    /// Whether [`submit`](Self::submit) can take a fence of this other queue without
+    /// waiting for it. Otherwise the fence is waited for before, while others can still
+    /// submit.
+    fn can_follow(&self, _other: &dyn QueueObject) -> bool {
+        false
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -336,6 +374,13 @@ impl Backends {
     pub fn open(info: &DeviceInfo, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
         let entry = Self::ALL.iter().find(|entry| entry.kind == info.backend);
         let entry = entry.ok_or_else(|| Error::Unavailable(format!("this build has no {} backend", info.backend)))?;
-        (entry.open)(info.index, options, checked)
+        let backend = (entry.open)(info.index, options, checked)?;
+        // Devices come and go, and with them their numbers.
+        let opened = backend.info();
+        if (&opened.name, opened.kind) != (&info.name, info.kind) {
+            let message = format!("{} is not where it was: `Device::list` gives the devices there are now", info.name);
+            return Err(Error::Unavailable(message));
+        }
+        Ok(backend)
     }
 }

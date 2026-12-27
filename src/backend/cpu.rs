@@ -1,6 +1,5 @@
 //! The processor.
 
-mod float;
 mod queue;
 mod team;
 mod work;

@@ -217,3 +217,42 @@ fn broken_libraries_are_replaced() {
         assert!(matches!(&error, Error::Compile { kernel, .. } if kernel == "scale"), "{error}");
     }
 }
+
+/// A build script reads what it wrote, whatever way it took.
+#[test]
+fn what_is_written_is_read_without_the_device() {
+    let mut precompiler = Precompiler::new("written");
+    for location in [mibri::MemoryLocation::Device, mibri::MemoryLocation::HostWrite] {
+        precompiler
+            .record(Profile::metal(false), |device| {
+                let (values, copy) = (device.buffer_in::<u32>(4, location)?, device.buffer::<u32>(4)?);
+                values.write(&[5; 4])?;
+                let mut commands = device.commands();
+                commands.write(&values.slice(1..), &[6])?.copy(&values, &copy)?.fill(&values.slice(3..), 9)?;
+                commands.submit()?;
+                assert_eq!((values.read()?, copy.read()?), (vec![5, 6, 5, 9], vec![5, 6, 5, 5]));
+                let texture = device.texture(TextureDescriptor::new(TextureFormat::R8Unorm, 16, 1))?;
+                texture.write(0, &[7; 16])?;
+                assert_eq!(texture.read(0)?, [0; 16]);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+/// Without a compiler for a GPU its kernels are left to the device, and all others are there.
+#[test]
+#[cfg(not(all(feature = "hip", any(target_os = "linux", windows))))]
+fn missing_compilers_do_not_end_the_build() {
+    let directory = Directory::new("missing");
+    let mut precompiler = Precompiler::new(&directory.0);
+    let run = |device: &Device| device.run(scale(&device.buffer::<f32>(1)?, 2.0), 1).map(|_| ());
+    precompiler.record(Profile::hip("gfx1200").unwrap(), run).unwrap();
+    precompiler.record(Profile::cuda(80).unwrap(), run).unwrap();
+    precompiler.finish().unwrap();
+    let text = std::fs::read_to_string(directory.0.join("mibri.rs")).unwrap();
+    assert_eq!((precompiler.len(), text.matches("include_bytes!").count()), (2, 1));
+    // The second time nothing is left to try.
+    precompiler.finish().unwrap();
+    assert_eq!(std::fs::read_to_string(directory.0.join("mibri.rs")).unwrap(), text);
+}

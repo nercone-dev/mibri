@@ -20,6 +20,7 @@ use std::fmt;
 
 /// A way for kernels to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Engine {
     /// Compiled together with the program ([`Precompiler`](crate::Precompiler)).
     Precompiled,
@@ -48,13 +49,18 @@ impl fmt::Display for Engine {
 /// and refuses kernels that none of them can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Engines {
+    /// Whether [`Engine::Precompiled`] is allowed.
     pub precompiled: bool,
+    /// Whether [`Engine::JIT`] is allowed.
     pub jit: bool,
+    /// Whether [`Engine::Interpreter`] is allowed.
     pub interpreter: bool,
 }
 
 impl Engines {
+    /// Every engine.
     pub const ALL: Self = Self { precompiled: true, jit: true, interpreter: true };
+    /// No engine. A device that is opened with this runs nothing.
     pub const NONE: Self = Self { precompiled: false, jit: false, interpreter: false };
 
     /// One of them, and no other in its place: to find kernels that a build script
@@ -67,6 +73,7 @@ impl Engines {
         }
     }
 
+    /// Whether this one is allowed.
     pub const fn contains(self, engine: Engine) -> bool {
         match engine {
             Engine::Precompiled => self.precompiled,
@@ -106,6 +113,7 @@ pub enum DriverCode {
 }
 
 impl DriverCode {
+    /// What the driver gets.
     pub fn bytes(&self) -> &[u8] {
         match self {
             Self::Precompiled(bytes) => bytes,
@@ -113,6 +121,7 @@ impl DriverCode {
         }
     }
 
+    /// The same without a copy.
     pub fn into_bytes(self) -> Cow<'static, [u8]> {
         match self {
             Self::Precompiled(bytes) => bytes.into(),
@@ -130,14 +139,17 @@ pub struct Supply {
 }
 
 impl Supply {
+    /// Looks among the kernels and engines that the options name.
     pub fn new(format: Format, options: &DeviceOptions) -> Self {
         Self { format, precompiled: options.precompiled.clone(), engines: options.engines }
     }
 
+    /// What the device takes kernels as.
     pub fn format(&self) -> &Format {
         &self.format
     }
 
+    /// The engines that the device may use.
     pub fn engines(&self) -> Engines {
         self.engines
     }

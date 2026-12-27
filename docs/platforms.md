@@ -7,7 +7,7 @@
 | Metal | macOS 15, iOS 18, tvOS 18, visionOS 2 or Mac Catalyst 18, and a GPU of the Apple7 family (M1, A14) or newer |
 | Vulkan | Version 1.3, or 1.2 with the extensions below; buffer addresses, 64-bit integers, descriptor indexing and subgroup operations |
 | CUDA | A driver of NVIDIA, and a GPU of Volta (`sm_70`) or newer. CUDA's own toolkit is not needed |
-| HIP | `libamdhip64` and `libhiprtc` of ROCm 6 or newer |
+| HIP | `libamdhip64` and `libhiprtc` of ROCm 6 or newer. On Windows the same of the driver, such as `amdhip64_6.dll` with `hiprtc0602.dll` |
 | CPU | Rust's standard library |
 
 A backend whose driver is missing or too old lists no devices. On Apple systems Vulkan
@@ -34,10 +34,12 @@ notarize it, needs the entitlement `com.apple.security.cs.allow-jit` for the JIT
 Kernels that are compiled with the program use AVX2 with FMA and F16C on x86-64 where the processor has them, and what every
 processor of the architecture has elsewhere. The JIT keeps to vectors of 128 bits. It leaves kernels to the interpreter that would
 take long to compile (some thousands of operations with many barriers or branches) or need more than 64 KiB of stack. The results are the same, but for the
-last bits of `sin`, `exp` and the like, and of sums of products where not every engine has an instruction that rounds once.
+last bits of `sin`, `exp` and the like, of sums of products where not every engine has an instruction that rounds once, and of
+running sums of `f64` in subgroups.
 
 Where a program cannot start threads, as on `wasm32-unknown-unknown` and `wasm32-wasip1`, work is
-done when it is submitted, by the thread that does so.
+done when it is submitted, by the thread that does so. Kernels that were compiled with the program, but without optimization, may
+need megabytes of its stack then.
 
 With little stack or address space, make fewer threads (`DeviceOptions::threads`), and remember
 that a 32-bit program can hold a few GiB in all, whatever `Device::memory` says about the machine.
@@ -66,6 +68,7 @@ Every test ran on all of these, on the first five lines also with kernels that w
   through [ZLUDA](https://github.com/vosen/ZLUDA), and its programs were given to
   NVIDIA's own assembler. ZLUDA itself ends the program if a thread waits for a device while
   its thread-local variables are dropped.
+- HIP has not run on Windows. The names of its libraries there are those of AMD's build scripts.
 - Metal libraries that are compiled ahead (`Profile::metal` with Xcode's Metal Toolchain) were not tested yet.
 
 ## Differences
@@ -81,9 +84,10 @@ These remain although the source is the same:
 | `f64` to `f16` | Rounded twice on Vulkan devices without `shaderFloat16` |
 | Division of floats | Vulkan devices may be wrong in the last two bits |
 | `Subgroup::min` and `max` of nothing but NaN | NaN, but an infinity on some Vulkan devices |
-| Subnormal `f32` | Metal and Vulkan devices may take them for zero |
+| Subnormal `f32` | Metal and Vulkan devices may take them for zero, and so do atomic sums in buffers with CUDA |
 | `mul_add` | Vulkan devices without `VK_KHR_shader_fma` may round twice |
 | Accuracy of `sin`, `exp`, ... | Differs in the last bits |
+| Corners of cube textures | With linear filtering CPU, CUDA and HIP take the mean of the three faces, as Vulkan recommends. Metal and Vulkan do what the hardware does |
 | Rendering | In hardware on Metal and Vulkan, by kernels on CPU, CUDA and HIP. Pixels at the very edge of a triangle can differ |
 | Draws that a buffer describes | On Metal, and on Vulkan devices with `drawIndirectFirstInstance` (`DeviceInfo::indirect_draws`) |
 | Order of invocations | Undefined, and really different |

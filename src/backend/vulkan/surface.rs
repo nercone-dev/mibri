@@ -416,10 +416,14 @@ impl SurfaceObject for VulkanSurface {
         if self.images[index as usize].shown != vk::Fence::null() {
             self.settle(index as usize);
         }
-        let handed = queue.run(&[], texture.begun(), &drawn, &[&texture], |encoder| {
+        // Other queues may still draw to the image or read it, whose layout changes now.
+        let used = std::mem::take(&mut *Lock::get(&texture.uses));
+        let handed = queue.run(&[], &used, texture.begun(), &drawn, &[&texture], |encoder| {
             encoder.hand_over(&texture);
             Ok(())
         });
+        // (If that failed, the image is given up, which waits for all of them.)
+        Lock::get(&texture.uses).extend(used);
         let image = &mut self.images[index as usize];
         image.note(&texture);
         if let Err(error) = handed {

@@ -14,25 +14,53 @@ use std::sync::Arc;
 
 /// What a target holds when a pass starts.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Load<T> {
+    /// This colour or depth in every pixel.
     Clear(T),
     /// What it held before.
     Keep,
 }
 
 /// A level and layer of a texture that a pass draws to.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ColorTarget<'a> {
+    /// The texture.
     pub texture: &'a Texture,
+    /// The mip level.
     pub level: u32,
+    /// The layer, or the side of a cube.
     pub layer: u32,
+    /// What it holds when the pass starts.
     pub load: Load<[f32; 4]>,
     /// Gets the average of each pixel's samples after the pass.
     pub resolve: Option<&'a Texture>,
 }
 
+impl<'a> ColorTarget<'a> {
+    /// The first level and layer of a texture.
+    pub const fn new(texture: &'a Texture, load: Load<[f32; 4]>) -> Self {
+        Self { texture, level: 0, layer: 0, load, resolve: None }
+    }
+
+    /// Another mip level.
+    pub const fn level(self, level: u32) -> Self {
+        Self { level, ..self }
+    }
+
+    /// Another layer, or side of a cube.
+    pub const fn layer(self, layer: u32) -> Self {
+        Self { layer, ..self }
+    }
+
+    /// Averages the samples of each pixel into `texture` after the pass.
+    pub const fn resolve(self, texture: &'a Texture) -> Self {
+        Self { resolve: Some(texture), ..self }
+    }
+}
+
 /// What a pass draws to.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct Targets<'a> {
     colors: Vec<ColorTarget<'a>>,
     depth: Option<(&'a Texture, Load<f32>)>,
@@ -43,7 +71,7 @@ pub struct Targets<'a> {
 impl<'a> Targets<'a> {
     /// One texture.
     pub fn new(texture: &'a Texture, load: Load<[f32; 4]>) -> Self {
-        Self::default().color(ColorTarget { texture, level: 0, layer: 0, load, resolve: None })
+        Self::default().color(ColorTarget::new(texture, load))
     }
 
     /// Adds a target for the next colour the fragment shader gives.
@@ -52,6 +80,7 @@ impl<'a> Targets<'a> {
         self
     }
 
+    /// Sets the texture that holds the depth of each pixel.
     pub fn depth(mut self, texture: &'a Texture, load: Load<f32>) -> Self {
         self.depth = Some((texture, load));
         self
@@ -75,6 +104,7 @@ impl<'a> Targets<'a> {
 /// How a new colour meets the one that is there. Colours have premultiplied
 /// alpha.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Blend {
     /// The new colour replaces the old one.
     #[default]
@@ -88,23 +118,38 @@ pub enum Blend {
     /// `new * source + old * target`, for each channel. The two factors give all
     /// operators of Porter and Duff, `screen` (`One`, `OneMinusSourceColor`) and
     /// more.
-    Factors { source: BlendFactor, target: BlendFactor },
+    Factors {
+        /// What the new colour is multiplied with.
+        source: BlendFactor,
+        /// What the old colour is multiplied with.
+        target: BlendFactor,
+    },
 }
 
 /// What a colour is multiplied with when it is blended. "Source" is the new
 /// colour, "target" the one that is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BlendFactor {
+    /// 0
     Zero,
+    /// 1
     One,
     /// Each channel with the same channel, also alpha with alpha.
     SourceColor,
+    /// One less the same channel.
     OneMinusSourceColor,
+    /// The alpha of the new colour.
     SourceAlpha,
+    /// One less the alpha of the new colour.
     OneMinusSourceAlpha,
+    /// Each channel with the same channel of the old colour.
     TargetColor,
+    /// One less the same channel of the old colour.
     OneMinusTargetColor,
+    /// The alpha of the old colour.
     TargetAlpha,
+    /// One less the alpha of the old colour.
     OneMinusTargetAlpha,
 }
 
@@ -122,16 +167,25 @@ impl Blend {
     }
 }
 
+/// How the depth of a new pixel has to compare to the old one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DepthCompare {
+    /// Every pixel passes.
     Always,
+    /// The new depth is less.
     Less,
+    /// The new depth is less or the same.
     LessOrEqual,
+    /// The new depth is the same.
     Equal,
+    /// The new depth is greater or the same.
     GreaterOrEqual,
+    /// The new depth is greater.
     Greater,
 }
 
+/// How a pass tests the depth of pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DepthTest {
     /// What the new depth must be, compared to the old one.
@@ -140,16 +194,28 @@ pub struct DepthTest {
     pub write: bool,
 }
 
+impl DepthTest {
+    /// Compares in this way, and writes the depth of pixels that pass if `write` says so.
+    pub const fn new(compare: DepthCompare, write: bool) -> Self {
+        Self { compare, write }
+    }
+}
+
 /// Which triangles are left out, by the order of their vertices on the target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Cull {
+    /// No triangles.
     #[default]
     None,
+    /// Those whose vertices go around clockwise.
     Clockwise,
+    /// Those whose vertices go around counter-clockwise.
     CounterClockwise,
 }
 
+/// How vertices make triangles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Topology {
     /// Three vertices for each triangle.
     #[default]
@@ -161,13 +227,18 @@ pub enum Topology {
 /// How triangles become pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DrawState {
+    /// How a new colour meets the old one.
     pub blend: Blend,
+    /// How the depth is tested. `None` tests and writes no depth.
     pub depth: Option<DepthTest>,
+    /// Which triangles are left out.
     pub cull: Cull,
+    /// How vertices make triangles.
     pub topology: Topology,
 }
 
 impl DrawState {
+    /// The same with another way to blend.
     pub const fn blend(self, blend: Blend) -> Self {
         Self { blend, ..self }
     }
@@ -177,10 +248,12 @@ impl DrawState {
         Self { depth: Some(DepthTest { compare: DepthCompare::Less, write: true }), ..self }
     }
 
+    /// The same without the triangles of one side.
     pub const fn cull(self, cull: Cull) -> Self {
         Self { cull, ..self }
     }
 
+    /// The same with another way to make triangles.
     pub const fn topology(self, topology: Topology) -> Self {
         Self { topology, ..self }
     }
@@ -189,9 +262,13 @@ impl DrawState {
 /// Everything besides the shaders that a pipeline is compiled for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineState {
+    /// The formats of the colour targets.
     pub colors: Vec<TextureFormat>,
+    /// The format of the depth target, if there is one.
     pub depth: Option<TextureFormat>,
+    /// Samples per pixel.
     pub samples: u32,
+    /// How triangles become pixels.
     pub draw: DrawState,
 }
 
@@ -225,26 +302,37 @@ impl PipelineState {
 }
 
 /// Where the vertices of a draw come from.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Vertices {
+    /// These vertices, one after the other.
     Range(Range<u32>),
     /// The numbers in memory, from this byte offset on.
     Indexed {
+        /// Where the numbers are.
         memory: Arc<dyn Allocation>,
+        /// In bytes.
         offset: u64,
+        /// How many numbers there are.
         count: u32,
     },
     /// As [`DrawArguments`] in memory say, which are `draws` draws.
     Indirect {
+        /// Where the draws are.
         memory: Arc<dyn Allocation>,
+        /// In bytes.
         offset: u64,
+        /// How many draws there are.
         draws: u32,
     },
     /// As [`IndexedDrawArguments`] in memory say.
     IndexedIndirect {
+        /// The indices of the vertices, and a byte offset.
         indices: (Arc<dyn Allocation>, u64),
+        /// Where the draws are.
         memory: Arc<dyn Allocation>,
+        /// In bytes.
         offset: u64,
+        /// How many draws there are.
         draws: u32,
     },
 }
@@ -253,10 +341,13 @@ pub enum Vertices {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, mibri_macros::KernelType)]
 pub struct DrawArguments {
+    /// The number of vertices.
     pub vertices: u32,
     /// None if it is zero, which leaves out the draw.
     pub instances: u32,
+    /// The first vertex.
     pub first_vertex: u32,
+    /// The first instance.
     pub first_instance: u32,
 }
 
@@ -264,41 +355,62 @@ pub struct DrawArguments {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, mibri_macros::KernelType)]
 pub struct IndexedDrawArguments {
+    /// The number of indices.
     pub indices: u32,
+    /// None if it is zero, which leaves out the draw.
     pub instances: u32,
+    /// The first index.
     pub first_index: u32,
     /// Added to each index.
     pub vertex_offset: i32,
+    /// The first instance.
     pub first_instance: u32,
 }
 
 /// A draw, as backends get it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Draw {
+    /// The compiled shaders with their state.
     pub program: Arc<dyn Program>,
+    /// The argument block of the vertex shader.
     pub vertex_arguments: Vec<u8>,
+    /// The argument block of the fragment shader.
     pub fragment_arguments: Vec<u8>,
+    /// Where the vertices come from.
     pub vertices: Vertices,
+    /// The instances that are drawn.
     pub instances: Range<u32>,
+    /// The pixels that can change: x, y, width and height.
     pub scissor: [u32; 4],
 }
 
-#[derive(Clone)]
+/// A colour target, as backends get it.
+#[derive(Clone, Debug)]
 pub struct ColorAttachment {
+    /// The texture.
     pub texture: TextureMemory,
+    /// The mip level.
     pub level: u32,
+    /// The layer, or the side of a cube.
     pub layer: u32,
+    /// What it holds when the pass starts.
     pub load: Load<[f32; 4]>,
+    /// Gets the average of each pixel's samples after the pass.
     pub resolve: Option<TextureMemory>,
 }
 
 /// A render pass, as backends get it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RenderPass {
+    /// Width and height of the targets.
     pub size: [u32; 2],
+    /// The colour targets.
     pub colors: Vec<ColorAttachment>,
+    /// The depth target, and what it holds when the pass starts.
     pub depth: Option<(TextureMemory, Load<f32>)>,
+    /// The draws, in their order.
     pub draws: Vec<Draw>,
+    /// What the shaders of all draws reach.
     pub resources: Vec<(Resource, Access)>,
 }
 
@@ -323,6 +435,13 @@ pub struct Pass<'a> {
     draws: Vec<Recorded>,
     /// Kernels that check indirect draws before the pass, and how many each has.
     limits: Vec<(Invocation, u32)>,
+}
+
+impl std::fmt::Debug for Pass<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (targets, draws) = (&self.targets, self.draws.len());
+        f.debug_struct("Pass").field("targets", targets).field("draws", &draws).finish_non_exhaustive()
+    }
 }
 
 impl<'a> Pass<'a> {

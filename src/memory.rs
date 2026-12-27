@@ -4,6 +4,7 @@
 /// taken when it is needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryStatus {
+    /// All that is built in.
     pub total: u64,
     /// What can still be allocated without taking memory from other programs.
     /// Caches that the system gives up when memory is needed count as

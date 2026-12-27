@@ -21,8 +21,11 @@ use crate::kernel::{Element, Expr, Flow, Group, Local, Number, Subgroup, Variabl
 /// order of the elements is not kept, so sums and products of floats are
 /// rounded differently from device to device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Operation {
+    /// All added up. Without elements, zero.
     Sum,
+    /// All multiplied. Without elements, one.
     Product,
     /// NaN counts as nothing.
     Min,

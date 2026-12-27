@@ -6,6 +6,7 @@ use mibri_macros::function;
 /// functions are missing or too coarse. Relative errors are a few units in the
 /// last place, except near the zeros of the sine and cosine, where the
 /// absolute error is about 1e-7.
+#[derive(Debug)]
 pub struct Math;
 
 impl Math {
@@ -29,6 +30,7 @@ impl Math {
         (p * r).mul_add(r, r) + 1.0
     }
 
+    /// e to the power of `x`.
     #[function]
     pub fn exp(x: f32) -> f32 {
         let clamped = x.clamp(-104.0, 89.0);
@@ -39,6 +41,7 @@ impl Math {
         x.is_nan().select::<f32>(x, result)
     }
 
+    /// 2 to the power of `x`.
     #[function]
     pub fn exp2(x: f32) -> f32 {
         let clamped = x.clamp(-151.0, 129.0);
@@ -80,6 +83,7 @@ impl Math {
         (x >= 0.0).select::<f32>(result, f32::NAN)
     }
 
+    /// The natural logarithm of `x`.
     #[function]
     pub fn ln(x: f32) -> f32 {
         let (m, rest, e) = Math::split_logarithm(x);
@@ -87,6 +91,7 @@ impl Math {
         Math::logarithm_edges(x, e.mul_add(0.693_359_4, result))
     }
 
+    /// The logarithm of `x` to the base 2.
     #[function]
     pub fn log2(x: f32) -> f32 {
         let (m, rest, e) = Math::split_logarithm(x);
@@ -102,10 +107,18 @@ impl Math {
     #[function]
     fn quadrant(x: f32) -> (i32, f32) {
         let n = (x * std::f32::consts::FRAC_2_PI).round_ties_even();
-        let r = n.mul_add(-1.570_796_4, x);
+        let turns = n * 1.570_796_4;
+        let r = if host!(Builder::with(|b| b.target().exact_fma)) {
+            n.mul_add(-1.570_796_4, x)
+        } else {
+            // Nearly all of `x` goes away here, and what the product lost is a large part of
+            // what is left.
+            Language::precise(|| (x - turns) - Math::product_error(n, 1.570_796_4, turns))
+        };
         let r = n.mul_add(4.371_139e-8, r);
         let r = n.mul_add(1.715_124_4e-15, r);
-        (n as i32, (r.abs() > 1.0).select::<f32>(r * 0.0, r))
+        // (The error of a product is no number either where `x` is very large.)
+        (n as i32, (r.abs() <= 1.0).select::<f32>(r, x * 0.0))
     }
 
     /// Sine and cosine, up to sign and order, by the quadrant.
@@ -123,18 +136,22 @@ impl Math {
         ((n & 2) == 0).select::<f32>(value, -value)
     }
 
+    /// The sine of `x`.
     #[function]
     pub fn sin(x: f32) -> f32 {
         let (n, r) = Math::quadrant(x);
-        Math::turn(n, r)
+        // (The sums inside lose the sign of zero.)
+        (x == 0.0).select::<f32>(x, Math::turn(n, r))
     }
 
+    /// The cosine of `x`.
     #[function]
     pub fn cos(x: f32) -> f32 {
         let (n, r) = Math::quadrant(x);
         Math::turn(n + 1, r)
     }
 
+    /// The hyperbolic tangent of `x`.
     #[function]
     pub fn tanh(x: f32) -> f32 {
         let size = x.abs();
@@ -146,9 +163,11 @@ impl Math {
         let small = (p * square).mul_add(x, x);
         let large = 1.0 - 2.0 / (Math::exp(size * 2.0) + 1.0);
         let large = (x < 0.0).select::<f32>(-large, large);
-        (size < 0.625).select::<f32>(small, large)
+        let result = (size < 0.625).select::<f32>(small, large);
+        (x == 0.0).select::<f32>(x, result)
     }
 
+    /// The angle of the point `(x, y)`.
     #[function]
     pub fn atan2(y: f32, x: f32) -> f32 {
         let (ay, ax) = (y.abs(), x.abs());
@@ -194,7 +213,9 @@ impl Math {
         })
     }
 
-    /// `x^y`, also for negative `x` and integral `y`.
+    /// `x^y`, also for negative `x` and integral `y`. The logarithm has some 26 digits, so
+    /// the error grows with that of the result: from an ulp near 1 to about 80 where `f32`
+    /// ends.
     #[function]
     pub fn powf(x: f32, y: f32) -> f32 {
         let size = x.abs();
@@ -332,38 +353,47 @@ impl<T: Real> Expr<T> {
         result.cast::<T>()
     }
 
+    /// e to the power of `self`.
     pub fn exp(self) -> Self {
         self.real(UnaryOp::Exp, Math::exp)
     }
 
+    /// 2 to the power of `self`.
     pub fn exp2(self) -> Self {
         self.real(UnaryOp::Exp2, Math::exp2)
     }
 
+    /// The natural logarithm. NaN for numbers below zero.
     pub fn ln(self) -> Self {
         self.real(UnaryOp::Ln, Math::ln)
     }
 
+    /// The logarithm to the base 2. NaN for numbers below zero.
     pub fn log2(self) -> Self {
         self.real(UnaryOp::Log2, Math::log2)
     }
 
+    /// The logarithm to the base 10. NaN for numbers below zero.
     pub fn log10(self) -> Self {
         (self.cast::<f32>().ln() * std::f32::consts::LOG10_E).cast::<T>()
     }
 
+    /// The sine of an angle in radians, for angles of some turns.
     pub fn sin(self) -> Self {
         self.real(UnaryOp::Sin, Math::sin)
     }
 
+    /// The cosine of an angle in radians, for angles of some turns.
     pub fn cos(self) -> Self {
         self.real(UnaryOp::Cos, Math::cos)
     }
 
+    /// The tangent of an angle in radians, for angles of some turns.
     pub fn tan(self) -> Self {
         self.sin() / self.cos()
     }
 
+    /// The hyperbolic tangent.
     pub fn tanh(self) -> Self {
         self.real(UnaryOp::Tanh, Math::tanh)
     }
@@ -386,6 +416,7 @@ impl<T: Real> Expr<T> {
         result.cast::<T>()
     }
 
+    /// The angle in radians whose tangent this is, from -pi/2 to pi/2.
     pub fn atan(self) -> Self {
         self.atan2(T::from_f64(1.0))
     }
@@ -404,9 +435,11 @@ impl<T: Real> Expr<T> {
 }
 
 impl<T: Float> Expr<T> {
-    /// `self * (1 - t) + other * t`
+    /// `self * (1 - t) + other * t`, which is exactly one of them where `t` is 0 or 1. In
+    /// between it is rounded, also if both are the same.
     pub fn mix(self, other: impl IntoValue<T>, t: impl IntoValue<T>) -> Self {
-        (other.into_value() - self) * t.into_value() + self
+        let t = t.into_value();
+        self * (T::from_f64(1.0).constant() - t) + other.into_value() * t
     }
 
     /// 0 below `low`, 1 above `high`, smooth in between.

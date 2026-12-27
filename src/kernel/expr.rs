@@ -12,6 +12,12 @@ pub struct Expr<T> {
     of: PhantomData<fn() -> T>,
 }
 
+impl<T> std::fmt::Debug for Expr<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Expr").field(&self.id).finish()
+    }
+}
+
 impl<T> Clone for Expr<T> {
     fn clone(&self) -> Self {
         *self
@@ -26,6 +32,7 @@ impl<T: Primitive> Expr<T> {
         Self { id, of: PhantomData }
     }
 
+    /// The number of the value in the kernel that is being built.
     pub fn id(self) -> ValueID {
         self.id
     }
@@ -35,15 +42,18 @@ impl<T: Primitive> Expr<T> {
         Builder::with(|b| b.constant_of(self.id))
     }
 
+    /// One operation of the representation on the value.
     pub fn unary(self, op: UnaryOp) -> Self {
         Self::new(Builder::with(|b| b.unary(op, self.id)))
     }
 
+    /// One operation of the representation on two values.
     pub fn binary(self, op: BinaryOp, other: impl IntoValue<T>) -> Self {
         let other = other.into_value().id;
         Self::new(Builder::with(|b| b.binary(op, self.id, other)))
     }
 
+    /// Compares two values. Every comparison with NaN is false, except for "not equal".
     pub fn compare(self, op: CompareOp, other: impl IntoValue<T>) -> Expr<bool> {
         let other = other.into_value().id;
         Expr::new(Builder::with(|b| b.compare(op, self.id, other)))
@@ -111,6 +121,7 @@ impl<T: Number> Expr<T> {
 }
 
 impl<T: Integer> Expr<T> {
+    /// The number of bits that are one.
     pub fn count_ones(self) -> Self {
         self.unary(UnaryOp::CountOnes)
     }
@@ -125,6 +136,7 @@ impl<T: Integer> Expr<T> {
         self.unary(UnaryOp::TrailingZeros)
     }
 
+    /// The bits in the opposite order.
     pub fn reverse_bits(self) -> Self {
         self.unary(UnaryOp::ReverseBits)
     }
@@ -163,10 +175,12 @@ impl Expr<u32> {
 }
 
 impl<T: Float> Expr<T> {
+    /// The largest whole number that is not above it.
     pub fn floor(self) -> Self {
         self.unary(UnaryOp::Floor)
     }
 
+    /// The smallest whole number that is not below it.
     pub fn ceil(self) -> Self {
         self.unary(UnaryOp::Ceil)
     }
@@ -176,6 +190,7 @@ impl<T: Float> Expr<T> {
         self.unary(UnaryOp::Round)
     }
 
+    /// The whole number next to it in the direction of zero.
     pub fn trunc(self) -> Self {
         self.unary(UnaryOp::Trunc)
     }
@@ -185,6 +200,7 @@ impl<T: Float> Expr<T> {
         self - self.floor()
     }
 
+    /// The square root. NaN for numbers below zero.
     pub fn sqrt(self) -> Self {
         self.unary(UnaryOp::Sqrt)
     }
@@ -197,6 +213,7 @@ impl<T: Float> Expr<T> {
         Self::new(Builder::with(|builder| builder.emit(T::SCALAR, Op::Fma(self.id, a, b))))
     }
 
+    /// Whether it is NaN.
     pub fn is_nan(self) -> Expr<bool> {
         self.compare(CompareOp::Ne, self)
     }
@@ -305,8 +322,10 @@ macro_rules! constant_first {
 /// Two things `<`, `==` and the like compare: values of the kernel, constants
 /// or one of each. Two constants are compared while the kernel is built.
 pub trait Comparable<Other> {
+    /// `bool` for two constants, or a value of the kernel.
     type Output: Condition;
 
+    /// Compares both.
     fn compare_with(self, op: CompareOp, other: Other) -> Self::Output;
 }
 
@@ -367,8 +386,10 @@ compare_constant_first!(bool, i8, u8, i16, u16, i32, u32, i64, u64, f16, f32, f6
 
 /// Conversion with `as`.
 pub trait Cast<To> {
+    /// What the conversion gives.
     type Output;
 
+    /// Converts as Rust does: floats to integers saturate, and NaN becomes zero.
     fn cast_to(self) -> Self::Output;
 }
 
@@ -411,14 +432,6 @@ macro_rules! integers {
             constant_first!($type: Add add, Sub sub, Mul mul, Div div, Rem rem, BitAnd bitand, BitOr bitor,
                 BitXor bitxor, Shl shl, Shr shr);
             cast_constants! { $type => i8, u8, i16, u16, i32, u32, i64, u64, usize, isize, f32, f64; }
-
-            impl Cast<f16> for $type {
-                type Output = f16;
-
-                fn cast_to(self) -> f16 {
-                    f16::from_f64(self as f64)
-                }
-            }
         )*
     };
 }
@@ -433,6 +446,41 @@ cast_constants! {
     bool => i8, u8, i16, u16, i32, u32, i64, u64, usize, isize;
 }
 
+/// The same from and to halves, which are no type of the language itself.
+macro_rules! cast_halves {
+    ($($type:ty),*) => {
+        $(
+            impl Cast<f16> for $type {
+                type Output = f16;
+
+                #[allow(clippy::unnecessary_cast)]
+                fn cast_to(self) -> f16 {
+                    f16::from_f64(self as f64)
+                }
+            }
+
+            impl Cast<$type> for f16 {
+                type Output = $type;
+
+                #[allow(clippy::unnecessary_cast)]
+                fn cast_to(self) -> $type {
+                    self.to_f64() as $type
+                }
+            }
+        )*
+    };
+}
+
+cast_halves!(i8, u8, i16, u16, i32, u32, i64, u64, usize, isize, f32, f64);
+
+impl Cast<f16> for f16 {
+    type Output = f16;
+
+    fn cast_to(self) -> f16 {
+        self
+    }
+}
+
 all_numbers! {
     f16: ;
     f32: ;
@@ -445,10 +493,15 @@ pub trait Condition: Copy {
     /// The type of `self && other`.
     type And<B: Condition>: Condition;
 
+    /// A condition that is known already.
     fn from_bool(value: bool) -> Self;
+    /// Records the branch that is taken, or both if only the device knows.
     fn choose<R: Merge>(self, then: impl FnOnce() -> R, otherwise: impl FnOnce() -> R) -> R;
+    /// `self && other`. What `other` does only happens if `self` is true.
     fn and<B: Condition>(self, other: impl FnOnce() -> B) -> Self::And<B>;
+    /// `self || other`. What `other` does only happens if `self` is false.
     fn or<B: Condition>(self, other: impl FnOnce() -> B) -> Self::And<B>;
+    /// The condition as a value of the kernel.
     fn into_expr(self) -> Expr<bool>;
 }
 
@@ -549,7 +602,9 @@ pub trait Merge: Sized {
     /// see [`KernelType::PLAIN`].
     const PLAIN: bool = true;
 
+    /// Makes the variables.
     fn reserve() -> Self::Slot;
+    /// Writes a result to the variables.
     fn store(self, slot: &Self::Slot);
     /// # Safety
     ///
@@ -625,33 +680,41 @@ merge_tuples! {
 
 /// What the macros turn operators and literals into, where Rust's own
 /// operators cannot be used: Rust's comparisons always give a `bool`.
+#[derive(Debug)]
 pub struct Language;
 
 impl Language {
+    /// `a == b`
     pub fn eq<A: Comparable<B>, B>(a: A, b: B) -> A::Output {
         a.compare_with(CompareOp::Eq, b)
     }
 
+    /// `a != b`
     pub fn ne<A: Comparable<B>, B>(a: A, b: B) -> A::Output {
         a.compare_with(CompareOp::Ne, b)
     }
 
+    /// `a < b`
     pub fn lt<A: Comparable<B>, B>(a: A, b: B) -> A::Output {
         a.compare_with(CompareOp::Lt, b)
     }
 
+    /// `a <= b`
     pub fn le<A: Comparable<B>, B>(a: A, b: B) -> A::Output {
         a.compare_with(CompareOp::Le, b)
     }
 
+    /// `a > b`
     pub fn gt<A: Comparable<B>, B>(a: A, b: B) -> A::Output {
         a.compare_with(CompareOp::Gt, b)
     }
 
+    /// `a >= b`
     pub fn ge<A: Comparable<B>, B>(a: A, b: B) -> A::Output {
         a.compare_with(CompareOp::Ge, b)
     }
 
+    /// `from as To`
     pub fn cast<To, From: Cast<To>>(from: From) -> From::Output {
         from.cast_to()
     }
@@ -678,10 +741,7 @@ impl Language {
     /// Computes `body` without fusing its products and sums, so that it gives
     /// the same result on every target.
     pub fn precise<R>(body: impl FnOnce() -> R) -> R {
-        let before = Builder::with(|b| b.set_precise(true));
-        let result = body();
-        Builder::with(|b| b.set_precise(before));
-        result
+        Builder::precisely(body)
     }
 
     /// Computes `body` without checking that its indices are inside of buffers
@@ -691,10 +751,8 @@ impl Language {
     ///
     /// They must be.
     pub unsafe fn unchecked<R>(body: impl FnOnce() -> R) -> R {
-        let before = Builder::with(|b| b.set_checked(false));
-        let result = body();
-        Builder::with(|b| b.set_checked(before));
-        result
+        // SAFETY: passed on to the caller.
+        unsafe { Builder::unchecked(body) }
     }
 
     /// Bytes of an element in a buffer.

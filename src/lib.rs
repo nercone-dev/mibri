@@ -2,20 +2,26 @@
 // Clippy reports initializers that are `const` already on targets without native thread
 // locals: https://github.com/rust-lang/rust-clippy/issues/17566
 #![cfg_attr(any(target_os = "android", target_os = "solaris"), allow(clippy::missing_const_for_thread_local))]
+// What docs/stability.md calls stable is documented without a gap.
+#![warn(missing_docs, missing_debug_implementations)]
 
 // The macros name the crate; inside of it the name has to exist too.
 extern crate self as mibri;
 
 pub mod algorithm;
 mod atomic;
+#[allow(missing_docs, missing_debug_implementations)]
 pub mod backend;
 mod buffer;
 mod cache;
 mod commands;
+#[allow(missing_docs, missing_debug_implementations)]
 pub mod compile;
 mod device;
 pub mod engine;
 mod error;
+mod float;
+#[allow(missing_docs, missing_debug_implementations)]
 pub mod ir;
 pub mod kernel;
 #[cfg(any(
@@ -27,6 +33,7 @@ mod memory;
 pub mod precompile;
 mod program;
 mod raster;
+/// Render passes and how they draw.
 pub mod render;
 #[cfg(feature = "surface")]
 mod surface;
@@ -49,8 +56,8 @@ pub use program::{Invocation, ProgramKey, WorkgroupSize};
 #[cfg(feature = "surface")]
 pub use surface::{Frame, Surface};
 pub use texture::{
-    AddressMode, Filter, Sampler, SamplerDescriptor, SamplerStorage, Texture, TextureDescriptor, TextureFormat,
-    TextureKind, TextureMemory, TextureRegion, TextureStorage, TextureUsage,
+    AddressMode, Filter, Sampler, SamplerDescriptor, Texture, TextureDescriptor, TextureFormat, TextureKind,
+    TextureRegion, TextureUsage,
 };
 
 /// Everything a program that writes and runs kernels needs.
@@ -237,6 +244,15 @@ mod documentation {
     /// fn wrong(out: &mut [u32]) {
     ///     let last = host!(out.at(out.len() - 1));
     ///     host!(PairPlace { a: last, b: last, __base: last.base() }.set(PairValue { a: last.get(), b: last.get() }));
+    /// }
+    /// ```
+    ///
+    /// Nothing gets to a second arm for everything.
+    /// ```compile_fail
+    /// use mibri::prelude::*;
+    /// #[kernel]
+    /// fn wrong(out: &mut [u32]) {
+    ///     out[0] = match Global::id().x { 0 => 5u32, _ => 6u32, _ => 7u32 };
     /// }
     /// ```
     ///

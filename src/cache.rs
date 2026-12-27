@@ -30,6 +30,7 @@ impl FileCache {
         Ok(Self { directory })
     }
 
+    /// Where the files are.
     pub fn directory(&self) -> &Path {
         &self.directory
     }

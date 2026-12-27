@@ -17,7 +17,7 @@ use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
 use crate::render::{BlendFactor, DepthCompare, PipelineState};
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
-use context::{Context, MetalProgram};
+use context::{Context, MetalProgram, Pooled};
 use memory::{MetalAllocation, MetalSampler, MetalTexture, Table, TablePlace};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -116,7 +116,7 @@ impl MetalBackend {
                 tools: OnceLock::new(),
                 listener: MTLSharedEventListener::new(),
                 supply: Supply::new(format, options),
-                device,
+                device: Pooled::new(device),
             };
             Ok(Arc::new(Self { context: Arc::new(context), info, target }))
         })
@@ -240,14 +240,14 @@ impl Backend for MetalBackend {
             return Err(Error::Invalid(format!("imported memory must start and end at a multiple of {page} bytes")));
         }
         // SAFETY: the caller keeps the memory valid.
-        let buffer = unsafe {
+        let buffer = autoreleasepool(|_| unsafe {
             self.context.device.newBufferWithBytesNoCopy_length_options_deallocator(
                 pointer.cast(),
                 size as usize,
                 MTLResourceOptions::StorageModeShared,
                 None,
             )
-        };
+        });
         let buffer = buffer.ok_or_else(|| Context::failed("the memory cannot be imported"))?;
         Ok(Arc::new(MetalAllocation { buffer, location: MemoryLocation::HostRead, size }))
     }
@@ -283,17 +283,22 @@ impl Backend for MetalBackend {
             if needs_lanes && pipeline.threadExecutionWidth() != Self::LANES as usize {
                 return refuse(format!("its subgroups have {} lanes", pipeline.threadExecutionWidth()));
             }
-            Ok(Arc::new(MetalProgram::Compute(pipeline)) as Arc<dyn Program>)
+            Ok(Arc::new(MetalProgram::Compute(Pooled::new(pipeline))) as Arc<dyn Program>)
         })
     }
 
     fn queue(&self, _kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
-        // Submitting waits when there are as many. Metal's own limit is 64.
-        const SUBMISSIONS: usize = 1024;
-        let queue = self.context.device.newCommandQueueWithMaxCommandBufferCount(SUBMISSIONS);
-        let event = self.context.device.newSharedEvent();
-        let (Some(queue), Some(event)) = (queue, event) else { return Err(Context::failed("no queue could be made")) };
-        Ok(Arc::new(MetalQueue { context: self.context.clone(), queue, event, state: Mutex::default() }))
+        // Submitting waits when there are as many. Metal's own limit is 64. Each takes some
+        // 100 KB of the host's memory, which Metal keeps.
+        const SUBMISSIONS: usize = 256;
+        autoreleasepool(|_| {
+            let queue = self.context.device.newCommandQueueWithMaxCommandBufferCount(SUBMISSIONS);
+            let (Some(queue), Some(event)) = (queue, self.context.device.newSharedEvent()) else {
+                return Err(Context::failed("no queue could be made"));
+            };
+            let (context, state) = (self.context.clone(), Mutex::default());
+            Ok(Arc::new(MetalQueue { context, queue, event, state }) as Arc<dyn QueueObject>)
+        })
     }
 
     fn texture(&self, texture: &TextureDescriptor) -> Result<Arc<dyn TextureObject>> {
@@ -370,7 +375,7 @@ impl Backend for MetalBackend {
             let object = self.context.device.newSamplerStateWithDescriptor(&descriptor);
             let object = object.ok_or_else(|| Context::failed("no sampler could be made"))?;
             let place = TablePlace::new(&self.context, |context| &context.samplers, object.gpuResourceID())?;
-            Ok(Arc::new(MetalSampler { _sampler: object, place }) as Arc<dyn SamplerObject>)
+            Ok(Arc::new(MetalSampler { _sampler: Pooled::new(object), place }) as Arc<dyn SamplerObject>)
         })
     }
 
@@ -401,7 +406,7 @@ impl Backend for MetalBackend {
                 self.context.device.newRenderPipelineStateWithDescriptor_error(&descriptor).map_err(|error| {
                     Error::Compile { backend: BackendKind::Metal, kernel: name, message: Context::message(&error) }
                 })?;
-            let depth = self.depth_state(state)?;
+            let (pipeline, depth) = (Pooled::new(pipeline), Pooled::new(self.depth_state(state)?));
             Ok(Arc::new(MetalProgram::Render { pipeline, depth, state: state.clone() }) as Arc<dyn Program>)
         })
     }

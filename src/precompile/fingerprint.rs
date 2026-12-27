@@ -12,6 +12,7 @@ impl Fingerprint {
     /// Code of another version of Mibri may expect other arguments.
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
+    /// That of a kernel for devices of a format.
     pub fn of(format: &Format, kernel: &Kernel) -> Self {
         let mut hasher = Digest::new();
         (Self::VERSION, format, kernel).hash(&mut hasher);
@@ -40,6 +41,12 @@ pub struct Digest {
     length: u64,
 }
 
+impl std::fmt::Debug for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Digest").field("length", &self.length).finish_non_exhaustive()
+    }
+}
+
 impl Digest {
     const START: [u32; 8] =
         [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
@@ -54,6 +61,7 @@ impl Digest {
         0xc67178f2,
     ];
 
+    /// That of nothing so far.
     pub fn new() -> Self {
         Self { state: Self::START, block: [0; 64], length: 0 }
     }

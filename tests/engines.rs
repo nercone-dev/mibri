@@ -151,3 +151,73 @@ fn large_kernels_do_not_overflow_the_stack() {
         std::thread::Builder::new().stack_size(512 << 10).spawn(run).unwrap().join().unwrap();
     }
 }
+
+#[kernel(workgroup = 8)]
+fn sum_of(values: &[f32], out: &mut [f32], doubles: &mut [f64], halves: &mut [f16]) {
+    let i = Global::id().x;
+    out[i] = Subgroup::add(values[i]);
+    doubles[i] = Subgroup::add(values[i] as f64 * 1.0e9 + 0.1);
+    halves[i] = Subgroup::add((values[i] * 6.0e-5) as f16 + (0.1 as f16));
+}
+
+/// Sums of floats depend on their order, which is the same in each engine.
+#[test]
+fn engines_add_in_the_same_order() {
+    let values = [1.0e8f32, 1.0, -1.0e8, 1.0, 0.0, 0.0, 0.0, 0.0];
+    for lanes in [4, 8] {
+        let sums = [Engine::JIT, Engine::Interpreter].map(|engine| {
+            let engines = Engines::only(engine);
+            let options = DeviceOptions { engines, cpu_subgroup_size: Some(lanes), ..DeviceOptions::default() };
+            let device = Processors::open(options)?;
+            let (values, out) = (device.buffer_from(&values).unwrap(), device.buffer::<f32>(8).unwrap());
+            let (doubles, halves) = (device.buffer::<f64>(8).unwrap(), device.buffer::<f16>(8).unwrap());
+            // (Not every processor has the first.)
+            device.run(sum_of(&values, &out, &doubles, &halves), 8).ok()?;
+            Some((out.read().unwrap(), doubles.read().unwrap(), halves.read().unwrap()))
+        });
+        if let [Some(compiled), Some(interpreted)] = sums {
+            assert_eq!(compiled, interpreted, "{lanes} lanes");
+        }
+    }
+}
+
+/// What no engine can run is an error for each of them.
+#[test]
+fn kernels_that_processors_cannot_run_are_errors() {
+    use mibri::compile::processor::ProcessorProgram;
+    use mibri::compile::processor::precompiled::RustWriter;
+    use mibri::ir::{Kernel, Local, Op, Scalar, Shared, Statement, ValueID};
+    let kernel = Kernel {
+        name: "large".to_owned(),
+        stage: mibri::ir::Stage::Compute,
+        workgroup: [8, 1, 1],
+        parameters: Vec::new(),
+        argument_size: Kernel::HEADER,
+        values: Vec::new(),
+        locals: Vec::new(),
+        shared: Vec::new(),
+        tiles: Vec::new(),
+        interface: mibri::ir::Interface::default(),
+        collective: false,
+        body: Vec::new(),
+    };
+    let private = Kernel { locals: vec![Local { scalar: Scalar::U32, length: Some((1 << 27) + 1) }], ..kernel.clone() };
+    let shared = Kernel { shared: vec![Shared { scalar: Scalar::U32, length: (1 << 30) + 1 }], ..kernel.clone() };
+    let zero = mibri::ir::Constant::integer(Scalar::U64, 0);
+    let (place, value) = (ValueID(1), ValueID(2));
+    let texture = Kernel {
+        values: vec![Scalar::U64, Scalar::U32, Scalar::F32],
+        body: vec![
+            Statement::Let(ValueID(0), Op::Constant(zero)),
+            Statement::Let(place, Op::Constant(mibri::ir::Constant::u32(0))),
+            Statement::Let(value, Op::Constant(mibri::ir::Constant::float(Scalar::F32, 0.0))),
+            Statement::StoreTexture { texture: ValueID(0), at: [place; 2], value: [value; 4] },
+        ],
+        ..kernel
+    };
+    for kernel in [private, shared, texture] {
+        assert!(ProcessorProgram::jit(&kernel, 8).is_err());
+        assert!(ProcessorProgram::interpreted(&kernel, 8).is_err());
+        assert!(RustWriter::write(&kernel, 8, "kernel", "").is_err());
+    }
+}

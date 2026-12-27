@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 /// Where a buffer's memory is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MemoryLocation {
     /// Fastest for the device. The host reaches it by copies, which
     /// [`Buffer::read`] and [`Buffer::write`] do.
@@ -77,6 +78,7 @@ impl<T: Element> Buffer<T> {
         Self { device: device.clone(), memory, offset: 0, length, of: PhantomData }
     }
 
+    /// The device that the memory belongs to.
     pub fn device(&self) -> &Device {
         &self.device
     }
@@ -91,6 +93,7 @@ impl<T: Element> Buffer<T> {
         self.length == 0
     }
 
+    /// Its size in bytes.
     pub fn size(&self) -> u64 {
         (self.length * size_of::<T>()) as u64
     }
@@ -242,9 +245,7 @@ impl<T: Element> Buffer<T> {
         let copy = |from: NonNull<T>, start: usize, length: usize| unsafe {
             HostMemory::copy(from.as_ptr().cast(), out.add(start).cast(), length * size_of::<T>());
         };
-        // Memory of the device that is written to by the host is slow to read.
-        let is_slow = matches!(self.memory.location(), MemoryLocation::HostWrite | MemoryLocation::DeviceWrite);
-        let mapped = self.mapped().filter(|_| !is_slow);
+        let mapped = self.mapped().filter(|_| !self.memory.is_slow_to_read());
         let end = self.offset + (length * size_of::<T>()) as u64;
         if mapped.is_none() && length <= Self::PIECE_LENGTH {
             // After all work of this queue, so there is one thing to wait for.

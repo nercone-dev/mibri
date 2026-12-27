@@ -1,6 +1,6 @@
 //! What goes into the function and comes out of it.
 
-use super::grammar::{BuiltIn, Capability, Decoration, ExecutionMode, Op as Code, StorageClass};
+use super::grammar::{BuiltIn, Capability, Decoration, ExecutionMode, GlslStd450Op as GLOp, Op as Code, StorageClass};
 use super::{Arguments, ID, SPIRVWriter, TypeKey};
 use crate::ir::*;
 
@@ -239,6 +239,21 @@ impl<'a> SPIRVWriter<'a> {
                 this.decorate(id, Decoration::BuiltIn, &[BuiltIn::FragDepth as u32]);
             });
             let value = self.result(Code::Load, float, &[self.locals[local.0 as usize]]);
+            // What is no number is no depth: the pixel is left out, as elsewhere.
+            let bool = self.scalar_type(Scalar::Bool);
+            let is_nan = self.result(Code::FUnordNotEqual, bool, &[value, value]);
+            let (then, merge) = (self.id(), self.id());
+            self.act(Code::SelectionMerge, &[merge, 0]);
+            self.act(Code::BranchConditional, &[is_nan, then, merge]);
+            self.label(then);
+            self.demote();
+            self.jump(merge);
+            self.label(merge);
+            // Beyond these limits the depth would be undefined.
+            let (least, most) = (Constant::float(Scalar::F32, 0.0), Constant::float(Scalar::F32, 1.0));
+            let (least, most) = (self.constant(least), self.constant(most));
+            let value = self.library_call(GLOp::NMax, float, &[value, least]);
+            let value = self.library_call(GLOp::NMin, float, &[value, most]);
             self.act(Code::Store, &[id, value]);
         }
         self.act(Code::Return, &[]);

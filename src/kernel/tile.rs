@@ -14,6 +14,12 @@ pub struct Tile<T> {
     of: PhantomData<fn() -> T>,
 }
 
+impl<T> std::fmt::Debug for Tile<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Tile").field(&self.id).finish()
+    }
+}
+
 impl<T> Clone for Tile<T> {
     fn clone(&self) -> Self {
         *self
@@ -59,6 +65,7 @@ impl<T: Number> Tile<T> {
         }
     }
 
+    /// Sets all elements to zero.
     pub fn clear(self) {
         Builder::with(|b| b.push(Statement::TileZero(self.id)));
     }

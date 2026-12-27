@@ -1,6 +1,6 @@
-use super::float::FloatMode;
 use crate::atomic::AtomicU64;
 use crate::device::Lock;
+use crate::float::FloatMode;
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};

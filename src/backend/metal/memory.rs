@@ -2,7 +2,7 @@
 
 use super::super::{Allocation, SamplerObject, Slots, TextureObject};
 use super::Object;
-use super::context::Context;
+use super::context::{Context, Pooled};
 use crate::buffer::MemoryLocation;
 use crate::device::Lock;
 use crate::error::{Error, Result};
@@ -38,6 +38,11 @@ impl Allocation for MetalAllocation {
 
     fn location(&self) -> MemoryLocation {
         self.location
+    }
+
+    fn is_slow_to_read(&self) -> bool {
+        // (Shared memory is kept in the caches of the processor.)
+        false
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -113,7 +118,7 @@ impl TextureObject for MetalTexture {
 }
 
 pub(super) struct MetalSampler {
-    pub(super) _sampler: Object<dyn MTLSamplerState>,
+    pub(super) _sampler: Pooled<Object<dyn MTLSamplerState>>,
     pub(super) place: TablePlace,
 }
 

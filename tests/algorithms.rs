@@ -35,6 +35,7 @@ fn combine(operation: Operation, a: u32, b: u32) -> u32 {
         Operation::Product => a.wrapping_mul(b),
         Operation::Min => a.min(b),
         Operation::Max => a.max(b),
+        _ => unreachable!("not in the list"),
     }
 }
 
@@ -355,5 +356,19 @@ fn long_products_of_halves_are_precise() {
             commands.submit().unwrap();
             assert!(c.read().unwrap().iter().all(|sum| *sum == expected), "{inner} {value}");
         }
+    });
+}
+
+/// There is nothing to do for one element, but it still has to be of the device.
+#[test]
+fn single_keys_are_sorted() {
+    Devices::each(|device| {
+        let key = device.buffer_from(&[7u64]).unwrap();
+        let mut commands = device.commands();
+        Sort::ascending().record(&mut commands, &key).unwrap();
+        assert!(commands.is_empty());
+        let other = Device::open(device.info(), mibri::DeviceOptions::default()).unwrap();
+        assert!(Sort::ascending().record(&mut other.commands(), &key).is_err());
+        assert_eq!(key.read().unwrap(), [7]);
     });
 }

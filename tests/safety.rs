@@ -495,6 +495,49 @@ fn meaningless_operations_are_errors() {
     });
 }
 
+#[kernel]
+fn plain_remainder(pairs: &[Float2], out: &mut [f32]) {
+    let i = Global::id().x;
+    let pair = pairs[i];
+    out[i] = pair.x.binary(mibri::ir::BinaryOp::Rem, pair.y);
+}
+
+#[kernel]
+fn plain_power(pairs: &[Float2], out: &mut [f32]) {
+    let i = Global::id().x;
+    let pair = pairs[i];
+    out[i] = pair.x.binary(mibri::ir::BinaryOp::Pow, pair.y);
+}
+
+#[kernel]
+fn plain_exponential(pairs: &[Float2], out: &mut [f32]) {
+    let i = Global::id().x;
+    let pair = pairs[i];
+    out[i] = pair.x.unary(mibri::ir::UnaryOp::Exp);
+}
+
+/// Not every target has an instruction for each operation of the representation.
+#[test]
+fn operations_that_a_target_lacks_are_errors() {
+    const PAIRS: [(f32, f32); 6] = [(1.0, 0.75), (2.25, 1.0), (2.25, 9.75), (7.5, 2.0), (5.0, 3.0), (0.5, 0.375)];
+    Devices::each(|device| {
+        let pairs = device.buffer_from(&PAIRS.map(|(x, y)| Float2::new(x, y))).unwrap();
+        let check = |describe: fn(&Buffer<Float2>, &Buffer<f32>) -> Invocation, expected: fn(f32, f32) -> f32| {
+            let out = device.buffer_from(&[0f32; PAIRS.len()]).unwrap();
+            if device.run(describe(&pairs, &out), PAIRS.len() as u32).is_err() {
+                return;
+            }
+            for (result, (x, y)) in out.read().unwrap().into_iter().zip(PAIRS) {
+                let expected = expected(x, y);
+                assert!((result - expected).abs() <= expected.abs() * 1e-4, "{x} and {y}: {result}, not {expected}");
+            }
+        };
+        check(plain_remainder, |x, y| x % y);
+        check(plain_power, f32::powf);
+        check(plain_exponential, |x, _| x.exp());
+    });
+}
+
 /// Every step through a kernel is recursive, so its depth has a limit that a
 /// thread's stack has room for.
 #[test]
@@ -511,7 +554,9 @@ fn kernels_can_only_be_so_deep() {
     }
     Devices::each(|device| {
         let out = device.buffer_from(&[0u32; 1]).unwrap();
-        for (depth, location, works) in [(190, "shallow", true), (5000, "deep", false)] {
+        // (Some blocks are the test's own.)
+        let most = device.backend().target().deepest - 10;
+        for (depth, location, works) in [(most, "shallow", true), (5000, "deep", false)] {
             let mut invocation = Invocation::new(Stage::Compute, "nested", location);
             invocation.buffer(&out, Access::ReadWrite);
             invocation.body(move || nest(depth));
@@ -691,5 +736,130 @@ fn strides_are_checked_in_every_lane() {
             }
             assert_eq!(guarded.read().unwrap(), written, "from {start}");
         }
+    });
+}
+
+/// What a panic leaves behind does not take the checks from what comes after it.
+#[test]
+fn caught_panics_leave_the_checks() {
+    use mibri::ir::{Address, Op, Stage, Statement};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    Devices::each(|device| {
+        let build = |panics: bool| {
+            let mut invocation = Invocation::new(Stage::Compute, "caught", "tests/safety.rs caught");
+            invocation.body(move || {
+                let (values, out) =
+                    (View::<u32>::parameter(mibri::Access::Read), View::<u32>::parameter(mibri::Access::ReadWrite));
+                if panics {
+                    // SAFETY: nothing is accessed.
+                    let caught = catch_unwind(AssertUnwindSafe(|| unsafe { Language::unchecked(|| panic!("caught")) }));
+                    assert!(caught.is_err());
+                }
+                let i = Global::id().x();
+                Variable::set(&out.at(i), Variable::get(&values.at(i + 1000)));
+            });
+            let kernel = invocation.build(device.backend().target()).unwrap();
+            let is_checked = |statement: &Statement| {
+                matches!(statement, Statement::Let(_, Op::Load(Address { bound: Some(_), .. })))
+            };
+            kernel.contains(&is_checked)
+        };
+        assert!(build(false) && build(true));
+    });
+}
+
+/// A branch that a panic ended is not a kernel.
+#[test]
+fn caught_panics_in_branches_are_errors() {
+    use mibri::ir::Stage;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let device = &Devices::all()[0];
+    let mut invocation = Invocation::new(Stage::Compute, "half", "tests/safety.rs half");
+    invocation.body(|| {
+        let first = Global::id().x().compare(mibri::ir::CompareOp::Eq, 0);
+        let _ = catch_unwind(AssertUnwindSafe(|| Flow::if_then(first, || panic!("caught"))));
+    });
+    assert!(invocation.build(device.backend().target()).is_err());
+}
+
+struct Text(&'static str);
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Constants whose texts give the same when they are put together are not the same.
+#[test]
+fn constants_are_told_apart() {
+    use mibri::ir::Stage;
+    let key = |constants: [&'static str; 2]| {
+        let mut invocation = Invocation::new(Stage::Compute, "constants", "tests/safety.rs constants");
+        constants.into_iter().for_each(|text| invocation.constant(&Text(text)));
+        format!("{invocation:?}")
+    };
+    assert_eq!(key(["1", "2"]), key(["1", "2"]));
+    assert_ne!(key(["1;2", "3"]), key(["1", "2;3"]));
+    assert_ne!(key(["1;1;2", "3"]), key(["1", "2;1;3"]));
+}
+
+/// Devices may change their places after they were listed.
+#[test]
+fn a_device_is_the_one_that_was_asked_for() {
+    for device in Devices::all() {
+        let other = mibri::DeviceInfo { name: "Another".to_owned(), ..device.info().clone() };
+        let error = Device::open(&other, mibri::DeviceOptions::default()).unwrap_err();
+        assert!(matches!(error, Error::Unavailable(_)), "{error}");
+    }
+}
+
+/// While a queue is dropped and waits, its work still counts.
+#[test]
+fn the_host_waits_for_queues_that_go_away() {
+    Devices::each(|device| {
+        const LENGTH: usize = 1 << 14;
+        let values = device.buffer::<u32>(LENGTH).unwrap();
+        for round in 0..20 {
+            values.write(&[0; LENGTH]).unwrap();
+            let queue = device.queue(QueueKind::Compute).unwrap();
+            let mut commands = queue.commands();
+            for _ in 0..4 {
+                commands.dispatch(slowly(&values), LENGTH as u32).unwrap();
+            }
+            commands.submit().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || drop(queue));
+                values.write(&vec![round; LENGTH]).unwrap();
+            });
+            // Nobody said what comes first, but each element is one or the other number after
+            // some of the kernels, and never a mixture of both.
+            let step = |x: u32| (0..200).fold(x, |x, _| x.wrapping_mul(1664525).wrapping_add(1013904223));
+            let after = |first: u32| std::iter::successors(Some(first), |x| Some(step(*x))).take(5);
+            let possible: Vec<u32> = after(0).chain(after(round)).collect();
+            let found = values.read().unwrap();
+            assert!(found.iter().all(|value| possible.contains(value)), "round {round}");
+        }
+    });
+}
+
+#[kernel(workgroup = 4)]
+fn shares_bools(#[constant] length: u32, out: &mut [u32]) {
+    let shared = Group::shared::<bool>(length);
+    let i = Global::id().x;
+    shared[i] = true;
+    Group::barrier();
+    out[i] = shared[i] as u32;
+}
+
+/// Vulkan counts a `bool` in shared memory as four bytes.
+#[test]
+fn shared_bools_have_the_size_that_the_device_gives_them() {
+    Devices::each(|device| {
+        let (out, most) = (device.buffer::<u32>(4).unwrap(), device.info().max_shared_memory);
+        let size = if device.info().backend == mibri::BackendKind::Vulkan { 4 } else { 1 };
+        device.run(shares_bools(most / size, &out), 4).unwrap();
+        assert_eq!(out.read().unwrap(), [1; 4]);
+        assert!(device.run(shares_bools(most / size + 16, &out), 4).is_err());
     });
 }

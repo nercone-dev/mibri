@@ -10,7 +10,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{c_int, c_uint, c_void};
 use std::ptr::{NonNull, null_mut};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -90,7 +90,11 @@ impl Yard {
     /// Frees everything if no stream works, and tells whether it did. What
     /// another thread began to free is freed when this returns.
     pub(super) fn try_free(&self) -> bool {
-        let _one = Lock::get(&self.freeing);
+        self.free_alone(Lock::get(&self.freeing))
+    }
+
+    /// The same, for the one who frees.
+    fn free_alone(&self, _one: MutexGuard<'_, ()>) -> bool {
         let Ok(_alone) = self.gate.try_write() else { return false };
         if !self.is_idle() {
             return false;
@@ -163,9 +167,15 @@ impl Reclaimer {
         waste.push(freed);
         let is_much = waste.size > self.yard.most;
         drop(waste);
-        // At once if that keeps nobody waiting. The thread is for the rest only:
-        // a program that ended meanwhile would take the driver away under it.
-        if !self.yard.try_free() {
+        // At once if that keeps nobody waiting, not this thread either: another one that
+        // frees may have to wait for all work. The thread is for the rest only: a program
+        // that ended meanwhile would take the driver away under it.
+        let is_freed = match self.yard.freeing.try_lock() {
+            Ok(one) => self.yard.free_alone(one),
+            Err(TryLockError::Poisoned(one)) => self.yard.free_alone(one.into_inner()),
+            Err(TryLockError::WouldBlock) => false,
+        };
+        if !is_freed {
             if is_much {
                 self.yard.free_now();
             } else if is_first {

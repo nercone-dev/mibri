@@ -15,7 +15,9 @@ pub struct Profile {
     /// What kernels and algorithms ask the device for. Of the limits only the
     /// size of workgroups and of shared memory matter.
     pub info: DeviceInfo,
+    /// What kernels are built for.
     pub target: Target,
+    /// What the device takes kernels as.
     pub format: Format,
 }
 
@@ -87,6 +89,7 @@ impl Profile {
             tile_alignment: 1,
             max_groups: [u32::MAX; 3],
             max_invocations: None,
+            deepest: Target::DEEPEST,
         };
         Self { info, target, format: Format::Metal }
     }
@@ -146,6 +149,7 @@ impl Profile {
             tile_alignment: 4,
             max_groups: [i32::MAX as u32; 3],
             max_invocations: None,
+            deepest: Target::DEEPEST,
         };
         Ok(Self { info, target, format: Format::PTX { architecture } })
     }
@@ -188,6 +192,7 @@ impl Profile {
             max_groups: [i32::MAX as u32, 1 << 16, 1 << 16],
             // The driver multiplies with 32 bits, and starts what is left.
             max_invocations: Some(u32::MAX),
+            deepest: Target::DEEPEST,
         };
         Ok(Self {
             info: Self::info(BackendKind::HIP, architecture.to_owned(), lanes),

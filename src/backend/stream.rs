@@ -27,6 +27,8 @@ struct StreamProgram {
     device: StreamDevice,
     module: *mut c_void,
     function: *mut c_void,
+    /// What the module was loaded from. HIP makes no copy of it.
+    _code: Cow<'static, [u8]>,
 }
 
 // SAFETY: modules can be used from any thread.
@@ -171,19 +173,20 @@ impl Backend for StreamBackend {
         }
         let entry = CString::new(self.compiler.entry()).map_err(|e| Error::Kernel(e.to_string()))?;
         let functions = self.device.functions()?;
-        let load = |code: &[u8]| {
+        let load = |code: Cow<'static, [u8]>| {
             let mut module = null_mut();
-            // SAFETY: the code is complete and, if it is text, ends with a zero.
-            unsafe { self.device.driver.load_module(&mut module, code) }.map(|()| module)
+            // SAFETY: the code is complete and, if it is text, ends with a zero. The program
+            // keeps it until the module is unloaded.
+            unsafe { self.device.driver.load_module(&mut module, &code) }.map(|()| (module, code))
         };
         let code = self.compiler.compile(kernel, false)?;
-        let module = match load(&code.bytes) {
+        let (module, code) = match load(code.bytes) {
             // Code that was kept may no longer suit the driver.
-            Err(Error::Driver { .. }) if code.kept => load(&self.compiler.compile(kernel, true)?.bytes),
+            Err(Error::Driver { .. }) if code.kept => load(self.compiler.compile(kernel, true)?.bytes),
             loaded => loaded,
         }
         .map_err(failed)?;
-        let mut program = StreamProgram { device: self.device, module, function: null_mut() };
+        let mut program = StreamProgram { device: self.device, module, function: null_mut(), _code: code };
         // SAFETY: the module was just loaded.
         let code = unsafe { (functions.find_function)(&mut program.function, module, entry.as_ptr()) };
         self.device.check(code).map_err(failed)?;

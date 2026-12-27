@@ -22,8 +22,8 @@ pub struct Target {
     pub checked: bool,
     pub subgroup_size: u32,
     pub textures: TextureModel,
-    /// Whether `exp`, `sin` and the like are computed by Mibri's own
-    /// approximations instead of the target's.
+    /// Whether `exp`, `sin` and the like, and the remainder of floats, are computed by
+    /// Mibri's own functions instead of the target's.
     pub own_math: bool,
     /// Whether a fused multiply-add is one instruction, so that products and
     /// sums are fused where the kernel does not ask for precision.
@@ -51,9 +51,15 @@ pub struct Target {
     /// Most invocations along an axis that the device starts at once, if it
     /// matters how large the workgroups are.
     pub max_invocations: Option<u32>,
+    /// Most blocks inside of each other.
+    pub deepest: u32,
 }
 
 impl Target {
+    /// Most blocks inside of each other on any target. Whatever goes through a kernel does
+    /// so recursively, and a thread has only so much stack. Metal's own compiler ends at 256.
+    pub const DEEPEST: u32 = 200;
+
     /// The types of 32 bits, which most GPUs have [`reductions`](Self::reductions)
     /// for.
     pub const WORDS: &[Scalar] = &[Scalar::I32, Scalar::U32, Scalar::F32];

@@ -714,7 +714,9 @@ impl Translator {
         let mut plain = true;
         for arm in &matched.arms {
             let mut values = Vec::new();
-            if matches!(arm.pat, Pat::Wild(_)) {
+            if matches!(arm.pat, Pat::Wild(_)) && fallback.is_some() {
+                return Err(Error::new(arm.span(), "a `_` arm before this one takes everything"));
+            } else if matches!(arm.pat, Pat::Wild(_)) {
                 fallback = Some(&arm.body);
             } else if literals(&arm.pat, &mut values) && fallback.is_none() {
                 cases.push((values, &arm.body));

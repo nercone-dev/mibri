@@ -8,6 +8,7 @@ use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
 use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
+use crate::library::Library;
 use crate::precompile::{Format, PrecompiledCode, Profile};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
@@ -35,7 +36,7 @@ struct RuntimeCompiler {
 impl RuntimeCompiler {
     fn load() -> Result<Self> {
         let missing = |error: String| Error::Unavailable(format!("no HIPRTC: {error}"));
-        let library = StreamDriver::library("HIPRTC", &HIPBackend::COMPILERS)?;
+        let library = HIPBackend::compiler()?;
         // SAFETY: the declarations follow `hiprtc.h`.
         unsafe {
             Ok(Self {
@@ -171,12 +172,31 @@ impl HIPBackend {
     #[cfg(not(windows))]
     const DRIVERS: [&'static CStr; 2] = [c"libamdhip64.so.7", c"libamdhip64.so.6"];
     #[cfg(not(windows))]
-    const COMPILERS: [&'static CStr; 2] = [c"libhiprtc.so.7", c"libhiprtc.so.6"];
+    fn compiler() -> Result<Library> {
+        StreamDriver::library("HIPRTC", &[c"libhiprtc.so.7", c"libhiprtc.so.6"])
+    }
+
+    /// There, its name has both numbers of the driver's version: `hiprtc0602.dll` belongs
+    /// to `amdhip64_6.dll` of HIP 6.2.
+    #[cfg(windows)]
+    fn compiler() -> Result<Library> {
+        let version = Self::version(Self::driver()?);
+        let version =
+            version.ok_or_else(|| Error::Unavailable("the HIP driver does not tell its version".to_owned()))?;
+        let name = Self::compiler_name(version);
+        let name = CString::new(name).map_err(|error| Error::Unavailable(error.to_string()))?;
+        StreamDriver::library("HIPRTC", &[&name])
+    }
+
+    /// As HIP's build scripts put it together. (The version is ten million times the first
+    /// number, a hundred thousand times the second, and the build.)
+    #[cfg(any(windows, test))]
+    fn compiler_name(version: c_int) -> String {
+        let (major, minor) = (version / 10_000_000, version / 100_000 % 100);
+        format!("hiprtc{major:02}0{minor}.dll")
+    }
     #[cfg(windows)]
     const DRIVERS: [&'static CStr; 2] = [c"amdhip64_7.dll", c"amdhip64_6.dll"];
-    /// The driver contains the compiler.
-    #[cfg(windows)]
-    const COMPILERS: [&'static CStr; 2] = Self::DRIVERS;
 
     fn driver() -> Result<&'static StreamDriver> {
         static DRIVER: OnceLock<Result<StreamDriver>> = OnceLock::new();
@@ -271,5 +291,16 @@ impl HIPBackend {
         let target = Target { checked, max_groups: properties.numbers(Properties::MAX_GROUPS), ..target };
         let compiler = HIPCompiler { supply: Supply::new(format, options), cache };
         Ok(Arc::new(StreamBackend::new(driver, null_mut(), Box::new(compiler), info, target, max_workgroup)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HIPBackend;
+
+    #[test]
+    fn compilers_have_the_names_of_amd() {
+        assert_eq!(HIPBackend::compiler_name(60_241_512), "hiprtc0602.dll");
+        assert_eq!(HIPBackend::compiler_name(70_051_831), "hiprtc0700.dll");
     }
 }

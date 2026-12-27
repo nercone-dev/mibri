@@ -295,7 +295,7 @@ impl<'a> SPIRVWriter<'a> {
                 let product = self.result(Code::IMul, ty, &[quotient, b]);
                 return self.result(Code::ISub, ty, &[a, product]);
             }
-            BinaryOp::Rem => Code::UMod,
+            BinaryOp::Rem if !float => Code::UMod,
             BinaryOp::Min if float => return self.library_call(GLOp::NMin, ty, &[a, b]),
             BinaryOp::Max if float => return self.library_call(GLOp::NMax, ty, &[a, b]),
             BinaryOp::Min | BinaryOp::Max => {
@@ -318,7 +318,7 @@ impl<'a> SPIRVWriter<'a> {
                 let product = self.result(code, pair, &[a, b]);
                 return self.result(Code::CompositeExtract, ty, &[product, 1]);
             }
-            BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
+            BinaryOp::Rem | BinaryOp::Pow | BinaryOp::Atan2 => unreachable!("this target uses Mibri's own functions"),
         };
         let result = self.result(code, ty, &[a, b]);
         if float {

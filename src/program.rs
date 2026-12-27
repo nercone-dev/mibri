@@ -23,6 +23,7 @@ pub struct ProgramKey {
 
 /// The size of a workgroup: a number or one per axis.
 pub trait WorkgroupSize {
+    /// Invocations per axis.
     fn size(self) -> [u32; 3];
 }
 
@@ -99,6 +100,7 @@ impl Invocation {
         }
     }
 
+    /// The name of the function that the kernel is written as.
     pub fn name(&self) -> &'static str {
         self.name
     }
@@ -112,8 +114,12 @@ impl Invocation {
     /// constants are different programs. Values with the same `Debug` text
     /// count as the same constant.
     pub fn constant(&mut self, value: &dyn fmt::Debug) {
-        // Writing to a string cannot fail.
-        let _ = write!(self.key.constants, "{value:?};");
+        // With its length, so that no text can look like those of two constants.
+        // (Writing to a string cannot fail.)
+        let start = self.key.constants.len();
+        let _ = write!(self.key.constants, "{value:?}");
+        let length = self.key.constants.len() - start;
+        let _ = write!(self.key.constants, ";{length};");
     }
 
     /// The function that describes the kernel in the kernel language. It must
@@ -144,17 +150,20 @@ impl Invocation {
         self.argument(Parameter::Handle { offset: 0, kind }, &bits.to_ne_bytes());
     }
 
+    /// Adds a buffer as the next argument, for a parameter that the kernel uses as `access` says.
     pub fn buffer<T: Element>(&mut self, buffer: &Buffer<T>, access: Access) {
         let length = buffer.length.try_into().unwrap_or(u32::MAX);
         self.elements::<T>(buffer.pointer().address(), length, access);
         self.uses(buffer, access);
     }
 
+    /// Adds a value as the next argument.
     pub fn data<T: KernelType + bytemuck::Pod>(&mut self, value: &T) {
         let (size, align) = (size_of::<T>() as u32, T::ALIGN);
         self.argument(Parameter::Data { offset: 0, size, align }, bytemuck::bytes_of(value));
     }
 
+    /// Adds a texture as the next argument.
     pub fn texture<T: TextureParameter>(&mut self, texture: &Texture) {
         match texture.handle::<T>() {
             Ok(handle) => self.handle(bytemuck::cast::<Handle<T>, u64>(handle), T::KIND),
@@ -164,6 +173,7 @@ impl Invocation {
         self.uses_texture(texture, access);
     }
 
+    /// Adds a sampler as the next argument.
     pub fn sampler(&mut self, sampler: &Sampler) {
         self.handle(bytemuck::cast(sampler.handle()), HandleKind::Sampler);
         self.uses_sampler(sampler);

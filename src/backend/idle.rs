@@ -1,4 +1,4 @@
-//! A device that does nothing, but looks like another one: programs can go
+//! A device that runs no kernels, but looks like another one: programs can go
 //! through their work on it, for what they ask of a device to be seen.
 
 use super::host::HostAllocation;
@@ -6,7 +6,7 @@ use super::{Allocation, Backend, Command, Program, QueueObject, SamplerObject, T
 use crate::atomic::AtomicU64;
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
-use crate::device::{DeviceInfo, QueueKind};
+use crate::device::{DeviceInfo, Lock, QueueKind};
 use crate::error::Result;
 use crate::ir::{Kernel, Target};
 use crate::memory::MemoryStatus;
@@ -15,17 +15,20 @@ use crate::render::PipelineState;
 use crate::texture::{SamplerDescriptor, TextureDescriptor};
 use std::any::Any;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub struct IdleBackend {
     profile: Profile,
+    /// Held by the queue that copies: others may do so at the same time, and nothing
+    /// else keeps them apart.
+    turn: Arc<Mutex<()>>,
 }
 
 impl IdleBackend {
     pub fn new(profile: Profile) -> Self {
-        Self { profile }
+        Self { profile, turn: Arc::default() }
     }
 }
 
@@ -61,11 +64,56 @@ impl SamplerObject for IdleObject {
 }
 
 /// Everything is done as soon as it is submitted.
-struct IdleQueue(AtomicU64);
+struct IdleQueue {
+    last: AtomicU64,
+    turn: Arc<Mutex<()>>,
+}
+
+impl IdleQueue {
+    /// Where the host finds these bytes. (All memory here is the host's.)
+    fn place((memory, offset): &(Arc<dyn Allocation>, u64)) -> Option<*mut u8> {
+        memory.mapped().map(|start| start.as_ptr().wrapping_add(*offset as usize))
+    }
+
+    /// Does what needs no kernel, so that programs read what they wrote.
+    ///
+    /// # Safety
+    ///
+    /// The ranges of the command lie in their memory, which nobody else uses.
+    unsafe fn run(command: &Command) {
+        match command {
+            Command::Copy { from, to, size } => {
+                if let (Some(from), Some(to)) = (Self::place(from), Self::place(to)) {
+                    // SAFETY: passed on to the caller. (They may be parts of the same memory.)
+                    unsafe { std::ptr::copy(from, to, *size as usize) };
+                }
+            }
+            Command::Fill { memory, offset, size, value } => {
+                if let Some(start) = Self::place(&(memory.clone(), *offset)) {
+                    for word in 0..*size as usize / 4 {
+                        // SAFETY: as above.
+                        unsafe { start.cast::<u32>().add(word).write_unaligned(*value) };
+                    }
+                }
+            }
+            // There are no texels, and the memory may hold what was read before.
+            Command::CopyFromTexture { texture, region, to } => {
+                if let Some(to) = Self::place(to) {
+                    // SAFETY: as above.
+                    unsafe { to.write_bytes(0, texture.descriptor.region_size(region) as usize) };
+                }
+            }
+            Command::Dispatch { .. } | Command::CopyToTexture { .. } | Command::Render(_) | Command::Barrier => {}
+        }
+    }
+}
 
 impl QueueObject for IdleQueue {
-    unsafe fn submit(&self, _commands: Arc<Vec<Command>>, _waits: &[Fence]) -> Result<u64> {
-        Ok(self.0.fetch_add(1, Ordering::Relaxed) + 1)
+    unsafe fn submit(&self, commands: Arc<Vec<Command>>, _waits: &[Fence]) -> Result<u64> {
+        let _alone = Lock::get(&self.turn);
+        // SAFETY: the ranges are right, as the caller promises, and only one queue runs.
+        commands.iter().for_each(|command| unsafe { Self::run(command) });
+        Ok(self.last.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
     fn is_done(&self, _submission: u64) -> Result<bool> {
@@ -113,7 +161,7 @@ impl Backend for IdleBackend {
     }
 
     fn queue(&self, _kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
-        Ok(Arc::new(IdleQueue(AtomicU64::new(0))))
+        Ok(Arc::new(IdleQueue { last: AtomicU64::new(0), turn: self.turn.clone() }))
     }
 
     fn texture(&self, _descriptor: &TextureDescriptor) -> Result<Arc<dyn TextureObject>> {

@@ -55,7 +55,7 @@ Every operation has one meaning, which translators have to reach on their target
 | Subgroup operations | All lanes that exist take part |
 | `Discard` | The pixel is not written, but the invocation goes on, so that derivatives of its neighbours stay right |
 
-Blocks can lie 200 deep. Every step goes through them recursively, and a thread's stack is small,
+Blocks can lie 200 deep (`Target::deepest`). Every step goes through them recursively, and a thread's stack is small,
 above all in a program built without optimization.
 
 The PTX translator forms subgroup operations over the lanes that exist and not over
@@ -63,7 +63,8 @@ The PTX translator forms subgroup operations over the lanes that exist and not o
 have to reach them.
 
 Where a target's `sin`, `exp` or `pow` is missing or differs too much, `Math` has
-polynomials written in the kernel language (`Target::own_math`).
+polynomials written in the kernel language (`Target::own_math`). The remainder of
+floats is such a function, too. The operation of the representation that they replace is an error on Vulkan and CUDA (`Format::write`).
 
 ### Builder
 
@@ -74,9 +75,14 @@ upper limits of indices to leave out bounds checks.
 
 It does what the targets' own compilers do not do or do late: equal computations are
 done once, computations leave loops they do not depend on, variables whose value is
-known are not read, writes nobody reads are dropped. It never moves a computation out
+known are not read, writes nobody reads are dropped. A variable counts as read only if something that can be seen from
+outside depends on it (`Uses`): a sum that is only read to add to it is no result. Before, one that was left over in a
+loop took nine tenths of the time. It never moves a computation out
 of an `if` alone. The CPU gains most: unrolled polynomials became three times as fast when variables
 stopped going through a blend with the mask of active lanes.
+
+At the end values and variables get new numbers without gaps. Tables that are indexed by them get smaller, and a kernel is not
+refused by a device without `f64` for a constant that was folded away.
 
 A computation inside of an `if` inside of a loop may leave both. It may then run once although
 no lane needed it, instead of in many rounds.
@@ -84,7 +90,8 @@ no lane needed it, instead of in many rounds.
 ### Validator
 
 It checks types and whether operations mean something for them (`UnaryOp::accepts`), visibility,
-placement, stages, that arrays, arguments and tiles exist, and that nothing is written to buffers that are read. It
+placement, stages, that arrays, arguments and tiles exist, and that nothing is written to buffers that are read. The match over
+`Op` names every operation, so that a new one cannot be forgotten. It
 cannot check addresses: a pointer without a bound may lead anywhere. This is why reaching
 the builder from outside of the crate (`Builder::access`) is `unsafe`.
 

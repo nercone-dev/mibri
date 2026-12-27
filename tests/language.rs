@@ -711,3 +711,44 @@ fn literals_are_rounded_once() {
         assert_eq!(out.read().unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), expected.map(f32::to_bits));
     });
 }
+
+#[kernel]
+fn unused_sum(#[constant] steps: u32, values: &[f32], out: &mut [f32]) {
+    let i = Global::id().x;
+    let (mut kept, mut lost, mut others) = (0.0f32, 0.0f32, 1.0f32);
+    for step in 0..steps {
+        let value = values[i] + step as f32;
+        kept += value;
+        lost += value.sin() * others;
+        others += lost;
+    }
+    out[i] = kept;
+}
+
+/// Sums that are only read to add to them change nothing.
+#[test]
+fn what_nobody_reads_changes_nothing() {
+    Devices::each(|device| {
+        let values = device.buffer_from(&[1.0f32, 2.0]).unwrap();
+        let out = device.buffer::<f32>(2).unwrap();
+        device.run(unused_sum(4, &values, &out), 2).unwrap();
+        assert_eq!(out.read().unwrap(), [10.0, 14.0]);
+    });
+}
+
+#[kernel]
+fn folded_double(values: &mut [f32]) {
+    let third: f64 = 0.25;
+    let i = Global::id().x;
+    values[i] = values[i] * (third as f32);
+}
+
+/// Types that only constants had are no reason to refuse a kernel.
+#[test]
+fn constants_of_doubles_need_no_doubles() {
+    Devices::each(|device| {
+        let values = device.buffer_from(&[8.0f32]).unwrap();
+        device.run(folded_double(&values), 1).unwrap();
+        assert_eq!(values.read().unwrap(), [2.0]);
+    });
+}

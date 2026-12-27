@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 /// How many invocations of a kernel run.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Dispatch {
     /// So many, per axis. A kernel whose invocations work together (it has a
     /// barrier, shared memory or subgroup operations) needs multiples of its
@@ -196,6 +197,15 @@ pub struct Commands {
     counts: Room,
 }
 
+impl std::fmt::Debug for Commands {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Commands")
+            .field("device", &self.device)
+            .field("length", &self.list.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Commands {
     /// Most parts a dispatch is divided into. All invocations that an axis can
     /// have need half as many, on devices that start 2^16 workgroups at once.
@@ -213,6 +223,7 @@ impl Commands {
         }
     }
 
+    /// The device that the commands are for.
     pub fn device(&self) -> &Device {
         &self.device
     }
@@ -241,6 +252,9 @@ impl Commands {
     }
 
     /// Starts this list only after the work of another queue is done.
+    ///
+    /// The fence can be one of another device. If neither driver can wait for the other,
+    /// as with two different backends, [`submit`](Self::submit) waits.
     pub fn wait_for(&mut self, fence: &Fence) -> &mut Self {
         if !Arc::ptr_eq(&fence.queue, self.queue.object()) {
             self.waits.push(fence.clone());
@@ -376,7 +390,7 @@ impl Commands {
         limited[2] = counts[2].min(most.z);
     }
 
-    fn check_device(&self, device: &Device) -> Result<()> {
+    pub(crate) fn check_device(&self, device: &Device) -> Result<()> {
         if device.is(&self.device) { Ok(()) } else { Err(Error::Invalid("a resource of another device".to_owned())) }
     }
 
@@ -475,16 +489,22 @@ impl Commands {
     ) -> Result<&mut Self> {
         self.check_device(&texture.device)?;
         Self::check_region(texture.descriptor(), &region, texels.len() as u64)?;
+        let is_depth = |texel: &[u8; 4]| (0.0..=1.0).contains(&f32::from_ne_bytes(*texel));
+        if texture.descriptor().format.is_depth() && !texels.as_chunks::<4>().0.iter().all(is_depth) {
+            return Err(Error::Invalid("a depth lies from 0 to 1".to_owned()));
+        }
         let from = self.stage(texels)?;
         self.texture_from(from, texture, region)?;
         Ok(self)
     }
 
+    /// Fills a whole level of a texture with packed texels.
     pub fn copy_buffer_to_texture(&mut self, from: &Buffer<u8>, texture: &Texture, level: u32) -> Result<&mut Self> {
         self.copy_buffer_to_region(from, texture, texture.descriptor().level(level))
     }
 
-    /// Copies packed texels to a part of a level.
+    /// Copies packed texels to a part of a level. Depths must lie from 0 to 1: others are
+    /// undefined.
     pub fn copy_buffer_to_region(
         &mut self,
         from: &Buffer<u8>,
@@ -520,6 +540,7 @@ impl Commands {
         Ok(())
     }
 
+    /// Copies a whole level of a texture to a buffer, as packed texels.
     pub fn copy_texture_to_buffer(&mut self, texture: &Texture, level: u32, to: &Buffer<u8>) -> Result<&mut Self> {
         self.copy_region_to_buffer(texture, texture.descriptor().level(level), to)
     }
@@ -631,6 +652,10 @@ impl Commands {
                 *last = Some(upload);
             }
         }
+        // While nobody has a turn: others can submit until then. (If the work failed,
+        // those who read what it wrote get to know.)
+        let queue = self.queue.object();
+        self.waits.iter().filter(|fence| !queue.can_follow(&*fence.queue)).for_each(|fence| drop(fence.wait()));
         self.queue.turn().submit(self.list, &self.waits)
     }
 

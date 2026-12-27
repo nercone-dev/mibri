@@ -27,6 +27,7 @@ use std::fmt;
 /// Code of one kernel for one format.
 #[derive(Clone, Copy, Debug)]
 pub enum PrecompiledCode {
+    /// A function of the program.
     Processor(ProcessorCode),
     /// What the driver takes.
     Bytes(&'static [u8]),
@@ -35,7 +36,9 @@ pub enum PrecompiledCode {
 /// A kernel in a program.
 #[derive(Clone, Copy, Debug)]
 pub struct PrecompiledKernel {
+    /// What the kernel is found by.
     pub fingerprint: Fingerprint,
+    /// What it was compiled to.
     pub code: PrecompiledCode,
 }
 
@@ -61,14 +64,17 @@ impl Precompiled {
         Self { processors, kernels }
     }
 
+    /// All kernels in it.
     pub const fn kernels(&self) -> &'static [PrecompiledKernel] {
         self.kernels
     }
 
+    /// The processors that kernels were compiled for, with the lanes of a subgroup.
     pub const fn processors(&self) -> &'static [(Instructions, u32)] {
         self.processors
     }
 
+    /// The code of the kernel with this fingerprint.
     pub fn find(&self, fingerprint: &Fingerprint) -> Option<PrecompiledCode> {
         self.kernels.iter().find(|kernel| kernel.fingerprint == *fingerprint).map(|kernel| kernel.code)
     }

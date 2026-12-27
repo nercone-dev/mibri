@@ -10,9 +10,11 @@ fn per_axis(axis: impl Fn(u8) -> Builtin) -> <UInt3 as KernelType>::Value {
 }
 
 /// The position of an invocation among all invocations of the dispatch.
+#[derive(Debug)]
 pub struct Global;
 
 impl Global {
+    /// The position, per axis.
     pub fn id() -> <UInt3 as KernelType>::Value {
         let size = Builder::with(|b| b.kernel().workgroup);
         let (group, local) = (Group::id(), Local::id());
@@ -30,9 +32,11 @@ impl Global {
 }
 
 /// The position of an invocation in its workgroup.
+#[derive(Debug)]
 pub struct Local;
 
 impl Local {
+    /// The position, per axis.
     pub fn id() -> <UInt3 as KernelType>::Value {
         let size = Builder::with(|b| b.kernel().workgroup);
         let id = per_axis(Builtin::LocalID);
@@ -53,13 +57,16 @@ impl Local {
 }
 
 /// The workgroup: invocations that share memory and can wait for each other.
+#[derive(Debug)]
 pub struct Group;
 
 impl Group {
+    /// The position of the workgroup among all of the dispatch, per axis.
     pub fn id() -> <UInt3 as KernelType>::Value {
         Vector([0, 1, 2].map(|axis| Expr::new(Builder::with(|b| b.group_id(axis)))))
     }
 
+    /// The number of workgroups in the dispatch, per axis.
     pub fn count() -> <UInt3 as KernelType>::Value {
         Vector([0, 1, 2].map(|axis| Expr::new(Builder::with(|b| b.group_count(axis)))))
     }
@@ -84,9 +91,11 @@ impl Group {
 /// only some lanes meet, their results are undefined. Lanes follow
 /// [`Local::index`]: lane `n` of subgroup `s` is invocation
 /// `s * size + n`. The workgroup size should be a multiple of the subgroup's.
+#[derive(Debug)]
 pub struct Subgroup;
 
 impl Subgroup {
+    /// The lane that the invocation runs in, from zero on.
     pub fn lane() -> Expr<u32> {
         builtin(Builtin::Lane)
     }
@@ -96,10 +105,12 @@ impl Subgroup {
         Builder::with(|b| b.target().subgroup_size)
     }
 
+    /// The position of the subgroup in its workgroup.
     pub fn id() -> Expr<u32> {
         builtin(Builtin::SubgroupID)
     }
 
+    /// The number of subgroups in a workgroup.
     pub fn count() -> Expr<u32> {
         builtin(Builtin::SubgroupCount)
     }
@@ -108,6 +119,11 @@ impl Subgroup {
         let (has_it, size) = Builder::with(|b| (b.target().reductions.contains(&T::SCALAR), b.target().subgroup_size));
         if has_it {
             return Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::Subgroup(op, value.id()))));
+        }
+        // Such targets keep more digits of a half than others see of it (`Shuffle` rounds), so
+        // that each lane would get another sum. As `f32` it is the same for all.
+        if T::SCALAR == Scalar::F16 && Builder::with(|b| b.target().reductions.contains(&Scalar::F32)) {
+            return Self::reduce(op, value.cast::<f32>()).cast::<T>();
         }
         let combine = match op {
             SubgroupOp::Add | SubgroupOp::InclusiveAdd | SubgroupOp::ExclusiveAdd => BinaryOp::Add,
@@ -137,7 +153,8 @@ impl Subgroup {
                     all.binary(combine, exists.select::<T>(Self::shuffle(value, lane), nothing))
                 });
             }
-            return steps.fold(value, |v, distance| v.binary(combine, Self::shuffle(v, lane ^ distance)));
+            // The upper half first, as targets do it that have such an operation.
+            return steps.rev().fold(value, |v, distance| v.binary(combine, Self::shuffle(v, lane ^ distance)));
         }
         let zero = T::from_f64(0.0);
         let below = |v: Expr<T>, distance: u32| {
@@ -148,30 +165,37 @@ impl Subgroup {
         steps.fold(first, |v, distance| v + below(v, distance))
     }
 
+    /// The sum over all lanes.
     pub fn add<T: Number>(value: Expr<T>) -> Expr<T> {
         Self::reduce(SubgroupOp::Add, value)
     }
 
+    /// The product over all lanes.
     pub fn mul<T: Number>(value: Expr<T>) -> Expr<T> {
         Self::reduce(SubgroupOp::Mul, value)
     }
 
+    /// The smallest value of all lanes. NaN counts as nothing.
     pub fn min<T: Number>(value: Expr<T>) -> Expr<T> {
         Self::reduce(SubgroupOp::Min, value)
     }
 
+    /// The largest value of all lanes. NaN counts as nothing.
     pub fn max<T: Number>(value: Expr<T>) -> Expr<T> {
         Self::reduce(SubgroupOp::Max, value)
     }
 
+    /// The bits that are one in all lanes.
     pub fn and<T: super::Integer>(value: Expr<T>) -> Expr<T> {
         Self::reduce(SubgroupOp::And, value)
     }
 
+    /// The bits that are one in any lane.
     pub fn or<T: super::Integer>(value: Expr<T>) -> Expr<T> {
         Self::reduce(SubgroupOp::Or, value)
     }
 
+    /// The bits that are one in an odd number of lanes.
     pub fn xor<T: super::Integer>(value: Expr<T>) -> Expr<T> {
         Self::reduce(SubgroupOp::Xor, value)
     }
@@ -186,10 +210,12 @@ impl Subgroup {
         Self::reduce(SubgroupOp::ExclusiveAdd, value)
     }
 
-    /// The value of the lane `lane`, which must be below the subgroup size.
+    /// The value of the lane `lane`, which counts modulo the subgroup size. That of a lane
+    /// that does not exist, in the last subgroup of a workgroup, is undefined.
     pub fn shuffle<T: Number>(value: Expr<T>, lane: impl super::IntoValue<u32>) -> Expr<T> {
-        let lane = lane.into_value().id();
-        Expr::new(Builder::with(|b| b.shuffle(value.id(), lane)))
+        let (lane, last) = (lane.into_value(), Self::size() - 1);
+        let lane = if Builder::with(|b| b.maximum(lane.id())) > last { lane & last } else { lane };
+        Expr::new(Builder::with(|b| b.shuffle(value.id(), lane.id())))
     }
 
     /// Whether any lane has true.

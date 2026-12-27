@@ -17,6 +17,7 @@ use mibri_macros::kernel;
 /// promises to finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scan {
+    /// How two elements become one.
     pub operation: Operation,
     /// Whether an element counts for its own result.
     pub inclusive: bool,
@@ -28,10 +29,12 @@ impl Scan {
     /// Elements a processor adds up before it adds them to the others.
     const RUN: u32 = 64;
 
+    /// Each result includes the element at its own place.
     pub const fn inclusive(operation: Operation) -> Self {
         Self { operation, inclusive: true }
     }
 
+    /// Each result is made of the elements before its place only.
     pub const fn exclusive(operation: Operation) -> Self {
         Self { operation, inclusive: false }
     }

@@ -232,6 +232,7 @@ fn factors_say_what_blending_takes() {
         OneMinusTargetColor => 1.0 - old[i],
         TargetAlpha => old[3],
         OneMinusTargetAlpha => 1.0 - old[3],
+        _ => unreachable!("not in the list"),
     };
     Devices::each(|device| {
         let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
@@ -424,7 +425,7 @@ fn colours_are_blended_in_order() {
                 Blend::Over => new[i] + old[i] * (1.0 - new[3]),
                 Blend::Add => new[i] + old[i],
                 Blend::Multiply => new[i] * old[i],
-                Blend::Factors { .. } => unreachable!("not in the list"),
+                _ => unreachable!("not in the list"),
             });
             Picture::read(&target).expect(|_, _| expected, 1e-6);
         }
@@ -495,7 +496,7 @@ fn values_are_interpolated_with_perspective() {
         let targets = [(); 3].map(|()| Picture::target(device, size[0], size[1]));
         let mut all = Targets::default();
         for texture in &targets {
-            all = all.color(ColorTarget { texture, level: 0, layer: 0, load: BLACK, resolve: None });
+            all = all.color(ColorTarget::new(texture, BLACK));
         }
         let mut commands = device.commands();
         commands
@@ -828,7 +829,7 @@ fn passes_draw_to_levels_layers_and_formats() {
             let mut commands = device.commands();
             for layer in 0..3 {
                 for level in 0..2 {
-                    let target = ColorTarget { texture: &texture, level, layer, load: BLACK, resolve: None };
+                    let target = ColorTarget::new(&texture, BLACK).level(level).layer(layer);
                     commands
                         .render(&Targets::default().color(target), |pass| {
                             let color = Vector([(layer + 1) as f32 / 5.0, 1.0, level as f32, 1.0]);
@@ -1503,6 +1504,103 @@ fn small_draws_keep_to_their_own_arguments() {
             commands.render(&Targets::new(&target, BLACK), record).unwrap();
             commands.submit().unwrap();
             Picture::read(&target).expect(|x, y| expected[(y * SIZE[0] + x) as usize], 1.0e-4);
+        }
+    });
+}
+
+/// Adding small numbers to halves gives the same in one pass and in many.
+#[test]
+fn small_halves_blend_alike_in_any_number_of_passes() {
+    Devices::each(|device| {
+        let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+        let buffer = device.buffer_from(&whole).unwrap();
+        for amount in [2e-8f32, 4e-8, 1e-7, 3e-5, -4e-8] {
+            let sum = |passes: u32, draws: u32| {
+                let target = TextureDescriptor::new(TextureFormat::R16Float, 4, 4).target();
+                let target = device.texture(target).unwrap();
+                for _ in 0..passes {
+                    let mut commands = device.commands();
+                    let state = DrawState::default().blend(Blend::Add);
+                    let color = fill(Vector([amount; 4]));
+                    commands
+                        .render(&Targets::new(&target, Load::Keep), |pass| {
+                            (0..draws).try_for_each(|_| pass.draw(plain(&buffer), color.clone(), state, 0..3, 0..1))
+                        })
+                        .unwrap();
+                    commands.submit().unwrap();
+                }
+                Picture::numbers::<half::f16>(&target.read(0).unwrap())
+            };
+            assert_eq!(sum(1, 40), sum(40, 1), "{amount}");
+        }
+    });
+}
+
+#[vertex]
+fn stretched(corners: &[Float4]) -> (Float4, f32) {
+    let corner = corners[Vertex::index()];
+    (corner, corner.z / corner.w * 2.0)
+}
+
+#[fragment]
+fn counted(#[input] value: f32) -> Float4 {
+    let mut n = 0u32;
+    while (n as f32) < value && n < u32::MAX {
+        n += 1;
+    }
+    float4(n as f32, value, 0.0, 1.0)
+}
+
+/// Pixels beside a triangle do not get values far beyond those of its corners: a loop up
+/// to one might not end.
+#[test]
+fn shaders_see_no_values_far_from_the_triangle() {
+    Devices::each(|device| {
+        // Hardware decides by itself what it runs.
+        if device.info().indirect_draws || device.backend().target().textures == mibri::ir::TextureModel::Hardware {
+            return;
+        }
+        let target = Picture::target(device, 40, 40);
+        let place = |x: f32| x / 40.0 * 2.0 - 1.0;
+        for step in 0..100u32 {
+            let w = f32::from_bits(69.0f32.to_bits() - 50 + step);
+            let far = |y: f32| Vector([place(34.0) * w, y * w, 0.5 * w, w]);
+            let corners = [Vector([place(0.0), 0.0, 0.0, 1.0]), far(1.0), far(-1.0)];
+            let buffer = device.buffer_from(&corners).unwrap();
+            let mut commands = device.commands();
+            commands
+                .render(&Targets::new(&target, BLACK), |pass| {
+                    pass.draw(stretched(&buffer), counted(), DrawState::default(), 0..3, 0..1)
+                })
+                .unwrap();
+            let work = commands.submit().unwrap();
+            assert_eq!(work.wait_for(std::time::Duration::from_secs(60)), Ok(()), "w = {w}");
+        }
+    });
+}
+
+/// A depth is held to its limits, and what is no number is no depth.
+#[test]
+fn depths_of_shaders_have_limits() {
+    Devices::each(|device| {
+        let target = Picture::target(device, 4, 4);
+        let depth = device.texture(TextureDescriptor::new(TextureFormat::Depth32Float, 4, 4).target()).unwrap();
+        let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+        let buffer = device.buffer_from(&whole).unwrap();
+        for (given, expected) in [(2.0f32, 1.0f32), (-1.0, 0.0), (0.25, 0.25), (f32::NAN, 0.75)] {
+            let state = DrawState { depth: Some(DepthTest::new(DepthCompare::Always, true)), ..DrawState::default() };
+            let mut commands = device.commands();
+            let targets = Targets::new(&target, BLACK).depth(&depth, Load::Clear(0.75));
+            commands
+                .render(&targets, |pass| {
+                    pass.draw(plain(&buffer), replace_depth(Vector([1.0; 4]), given), state, 0..3, 0..1)
+                })
+                .unwrap();
+            commands.submit().unwrap();
+            let found: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
+            assert!(found.iter().all(|found| *found == expected), "{given}: {found:?}");
+            let is_drawn = Picture::read(&target).at(1, 1)[0] == 1.0;
+            assert_eq!(is_drawn, !given.is_nan(), "{given}");
         }
     });
 }

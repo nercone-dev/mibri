@@ -10,18 +10,20 @@ use crate::error::{Error, Result};
 use crate::ir::Kernel;
 use crate::render::PipelineState;
 use dispatch2::DispatchData;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use std::any::Any;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::sync::OnceLock;
 
 pub(super) enum MetalProgram {
-    Compute(Object<dyn MTLComputePipelineState>),
+    Compute(Pooled<Object<dyn MTLComputePipelineState>>),
     Render {
-        pipeline: Object<dyn MTLRenderPipelineState>,
-        depth: Object<dyn MTLDepthStencilState>,
+        pipeline: Pooled<Object<dyn MTLRenderPipelineState>>,
+        depth: Pooled<Object<dyn MTLDepthStencilState>>,
         state: PipelineState,
     },
 }
@@ -43,11 +45,38 @@ pub(super) struct Tools {
     pub(super) fill: Object<dyn MTLComputePipelineState>,
     /// Copies words.
     pub(super) copy: Object<dyn MTLComputePipelineState>,
+    pub(super) copy_bytes: Object<dyn MTLComputePipelineState>,
+}
+
+/// An object that is dropped with a pool of its own. Some of Metal's leave others to the
+/// pool of the thread when they go, and a thread of the program may have none: these would
+/// stay, and with them the device, until the thread ends.
+pub(super) struct Pooled<T>(ManuallyDrop<T>);
+
+impl<T> Pooled<T> {
+    pub(super) fn new(object: T) -> Self {
+        Self(ManuallyDrop::new(object))
+    }
+}
+
+impl<T> Deref for Pooled<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> Drop for Pooled<T> {
+    fn drop(&mut self) {
+        // SAFETY: nobody uses it after this.
+        autoreleasepool(|_| unsafe { ManuallyDrop::drop(&mut self.0) });
+    }
 }
 
 /// What the parts of the backend share.
 pub(super) struct Context {
-    pub(super) device: Object<dyn MTLDevice>,
+    pub(super) device: Pooled<Object<dyn MTLDevice>>,
     pub(super) textures: Table,
     pub(super) samplers: Table,
     pub(super) tools: OnceLock<Tools>,
@@ -72,7 +101,9 @@ impl Context {
 kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buffer(3)]],
                        uint i [[thread_position_in_grid]]) { to[i] = value; }
 kernel void mibri_copy(device uint* to [[buffer(0)]], const device uint* from [[buffer(3)]],
-                       uint i [[thread_position_in_grid]]) { to[i] = from[i]; }";
+                       uint i [[thread_position_in_grid]]) { to[i] = from[i]; }
+kernel void mibri_copy_bytes(device uchar* to [[buffer(0)]], const device uchar* from [[buffer(3)]],
+                             uint i [[thread_position_in_grid]]) { to[i] = from[i]; }";
 
     pub(super) fn message(error: &NSError) -> String {
         error.localizedDescription().to_string()
@@ -137,7 +168,8 @@ kernel void mibri_copy(device uint* to [[buffer(0)]], const device uint* from [[
         // A failure is not kept: there may be room for it the next time.
         let library = self.library("tools", Self::TOOLS, Self::VERSION)?;
         let make = |entry: &str| self.compute(entry, &library, entry);
-        let tools = Tools { fill: make("mibri_fill")?, copy: make("mibri_copy")? };
+        let [fill, copy, copy_bytes] = [make("mibri_fill")?, make("mibri_copy")?, make("mibri_copy_bytes")?];
+        let tools = Tools { fill, copy, copy_bytes };
         Ok(self.tools.get_or_init(|| tools))
     }
 

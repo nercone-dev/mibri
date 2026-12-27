@@ -93,7 +93,10 @@ impl VulkanAllocation {
                 location,
                 size,
             };
-            let requirements = device.get_buffer_memory_requirements(buffer);
+            let mut requirements = device.get_buffer_memory_requirements(buffer);
+            // Kernels are told that addresses are multiples of this, which not every driver
+            // asks for by itself.
+            requirements.alignment = requirements.alignment.max(Self::WORDS);
             let memory = context.allocate(requirements, purpose, Resident::Buffer(buffer))?;
             // Memory of a discrete GPU may be mapped, but reading it is slow.
             let coherent = memory.properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
@@ -212,6 +215,16 @@ impl Allocation for VulkanAllocation {
 
     fn location(&self) -> MemoryLocation {
         self.location
+    }
+
+    fn is_slow_to_read(&self) -> bool {
+        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
+        match &self.memory {
+            // (Where there is no such memory, that for results is as slow, and nothing gained.)
+            Memory::Own(Some(part)) => self.location != MemoryLocation::HostRead && !part.properties.contains(cached),
+            // (It is the host's own.)
+            Memory::Own(None) | Memory::Host(_) => false,
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

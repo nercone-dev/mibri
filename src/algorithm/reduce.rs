@@ -25,6 +25,7 @@ use mibri_macros::kernel;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reduce {
+    /// How two elements become one.
     pub operation: Operation,
 }
 
@@ -33,6 +34,7 @@ impl Reduce {
     /// Elements each invocation takes.
     const ITEMS: u32 = 16;
 
+    /// A reduction with this operation.
     pub const fn new(operation: Operation) -> Self {
         Self { operation }
     }

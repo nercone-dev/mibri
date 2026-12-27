@@ -50,18 +50,21 @@ impl<'a, 'b> Emitter<'a, 'b> {
     pub(super) fn reduce(&mut self, op: SubgroupOp, scalar: Scalar, parts: &[Value]) -> Value {
         let combination = Self::combination(op);
         let mut parts = self.contributions(op, scalar, parts);
+        // The upper half goes to the lower one until one lane is left. Sums of floats depend
+        // on the order, and the other engines have the same (`Lanes::reduce`).
         while parts.len() > 1 {
-            parts = parts
-                .chunks(2)
-                .map(|pair| self.binary_part(Width::Vector, scalar, combination, pair[0], pair[1]))
-                .collect();
+            let upper = parts.split_off(parts.len() / 2);
+            let pairs = parts.into_iter().zip(upper);
+            parts = pairs.map(|(a, b)| self.binary_part(Width::Vector, scalar, combination, a, b)).collect();
         }
-        let mut total = self.b.ins().extractlane(parts[0], 0);
-        for lane in 1..Self::per_part(scalar) {
-            let value = self.b.ins().extractlane(parts[0], lane as u8);
-            total = self.binary_part(Width::Scalar, scalar, combination, total, value);
+        let mut lanes: Vec<_> =
+            (0..Self::per_part(scalar)).map(|lane| self.b.ins().extractlane(parts[0], lane as u8)).collect();
+        while lanes.len() > 1 {
+            let upper = lanes.split_off(lanes.len() / 2);
+            let pairs = lanes.into_iter().zip(upper);
+            lanes = pairs.map(|(a, b)| self.binary_part(Width::Scalar, scalar, combination, a, b)).collect();
         }
-        total
+        lanes[0]
     }
 
     pub(super) fn scan(&mut self, op: SubgroupOp, scalar: Scalar, parts: &[Value]) -> Vec<Value> {

@@ -1,3 +1,4 @@
+use crate::backend::host::HostMemory;
 use crate::backend::{Allocation, Resource, SamplerObject, TextureObject};
 use crate::buffer::Buffer;
 use crate::device::Device;
@@ -12,25 +13,38 @@ use std::sync::Arc;
 /// How a texel is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum TextureFormat {
+    /// One channel, a byte from 0 to 1.
     R8Unorm,
+    /// Two channels, each a byte from 0 to 1.
     RG8Unorm,
+    /// Four channels, each a byte from 0 to 1.
     RGBA8Unorm,
     /// Kernels see linear values.
     RGBA8UnormSRGB,
+    /// As `RGBA8Unorm`, with blue first in memory. Kernels see the usual order.
     BGRA8Unorm,
+    /// As `RGBA8UnormSRGB`, with blue first in memory. Kernels see the usual order.
     BGRA8UnormSRGB,
+    /// One channel of 16 bits.
     R16Float,
+    /// Two channels of 16 bits.
     RG16Float,
+    /// Four channels of 16 bits.
     RGBA16Float,
+    /// One channel of 32 bits.
     R32Float,
+    /// Two channels of 32 bits.
     RG32Float,
+    /// Four channels of 32 bits.
     RGBA32Float,
     /// Depth from 0 to 1.
     Depth32Float,
 }
 
 impl TextureFormat {
+    /// All of them.
     pub const ALL: [Self; 13] = [
         Self::R8Unorm,
         Self::RG8Unorm,
@@ -64,6 +78,7 @@ impl TextureFormat {
         }
     }
 
+    /// Whether texels are depths, not colours.
     pub const fn is_depth(self) -> bool {
         matches!(self, Self::Depth32Float)
     }
@@ -86,6 +101,7 @@ impl TextureFormat {
         matches!(self, Self::R32Float | Self::RG32Float | Self::RGBA32Float | Self::Depth32Float)
     }
 
+    /// Whether texels are stored with the curve of sRGB.
     pub const fn is_srgb(self) -> bool {
         matches!(self, Self::RGBA8UnormSRGB | Self::BGRA8UnormSRGB)
     }
@@ -98,10 +114,13 @@ impl TextureFormat {
 
 /// What a texture is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TextureKind {
+    /// One layer.
     D2,
     /// `depth` layers.
     D2Array,
+    /// Texels along three axes.
     D3,
     /// Six layers: +x, -x, +y, -y, +z, -z.
     Cube,
@@ -116,11 +135,16 @@ pub struct TextureUsage {
     pub storage: bool,
 }
 
+/// What a texture is like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureDescriptor {
+    /// What it is made of.
     pub kind: TextureKind,
+    /// How a texel is stored.
     pub format: TextureFormat,
+    /// Texels along x in the first level.
     pub width: u32,
+    /// Texels along y in the first level.
     pub height: u32,
     /// Depth of a 3D texture, layers of an array, 6 for a cube, otherwise 1.
     pub depth: u32,
@@ -129,10 +153,12 @@ pub struct TextureDescriptor {
     /// Samples per pixel of a render target: 1 or 4. A target with 4 can only
     /// be drawn to and resolved.
     pub samples: u32,
+    /// What it is for, beyond being sampled and copied.
     pub usage: TextureUsage,
 }
 
 impl TextureDescriptor {
+    /// A 2D texture with one level and one sample per pixel.
     pub const fn new(format: TextureFormat, width: u32, height: u32) -> Self {
         Self {
             kind: TextureKind::D2,
@@ -146,22 +172,27 @@ impl TextureDescriptor {
         }
     }
 
+    /// The same with `layers` layers.
     pub const fn array(self, layers: u32) -> Self {
         Self { kind: TextureKind::D2Array, depth: layers, ..self }
     }
 
+    /// The same with a third axis.
     pub const fn volume(self, depth: u32) -> Self {
         Self { kind: TextureKind::D3, depth, ..self }
     }
 
+    /// The same as a cube, whose width and height have to be equal.
     pub const fn cube(self) -> Self {
         Self { kind: TextureKind::Cube, depth: 6, ..self }
     }
 
+    /// The same with so many mip levels.
     pub const fn levels(self, levels: u32) -> Self {
         Self { levels, ..self }
     }
 
+    /// The same with so many samples per pixel, 1 or 4.
     pub const fn samples(self, samples: u32) -> Self {
         Self { samples, ..self }
     }
@@ -268,6 +299,7 @@ impl TextureDescriptor {
 /// A box of texels in a level of a texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureRegion {
+    /// The mip level.
     pub level: u32,
     /// The first texel: x, y, and z or the layer.
     pub origin: [u32; 3],
@@ -293,28 +325,39 @@ impl TextureRegion {
     }
 }
 
+/// How a value is made of the texels around a place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Filter {
+    /// The texel that is nearest.
     Nearest,
+    /// A mean of the texels around, by their distance.
     Linear,
 }
 
 /// What lies beyond the edge of a texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum AddressMode {
     /// The texel at the edge.
     Clamp,
+    /// The texture again.
     Repeat,
+    /// The texture again, turned around every other time.
     Mirror,
 }
 
+/// How a sampler filters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerDescriptor {
+    /// Where a texel takes less than a pixel.
     pub minify: Filter,
+    /// Where a texel takes more than a pixel.
     pub magnify: Filter,
     /// Between mip levels.
     pub mipmap: Filter,
+    /// What lies beyond the edges, for each axis.
     pub address: [AddressMode; 3],
     /// The lowest and highest mip level used, in this order.
     pub levels: (f32, f32),
@@ -334,26 +377,32 @@ impl SamplerDescriptor {
     pub const NEAREST: Self =
         Self { minify: Filter::Nearest, magnify: Filter::Nearest, mipmap: Filter::Nearest, ..Self::LINEAR };
 
+    /// The same with another way beyond the edges.
     pub const fn address(self, mode: AddressMode) -> Self {
         Self { address: [mode; 3], ..self }
     }
 }
 
 /// Where a texture lives.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum TextureStorage {
+    /// The driver made it.
     Object(Arc<dyn TextureObject>),
     /// Texels and descriptor, for backends whose kernels read them as memory.
     Memory {
+        /// The texels, packed.
         texels: Arc<dyn Allocation>,
+        /// Their format and sizes, as kernels read them.
         descriptor: Arc<dyn Allocation>,
     },
 }
 
 /// A texture as commands hold it: it keeps the memory alive, not the device.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TextureMemory {
+    /// What it is like.
     pub descriptor: TextureDescriptor,
+    /// Where it is.
     pub storage: TextureStorage,
 }
 
@@ -414,10 +463,12 @@ impl Texture {
         Ok(Self { device: device.clone(), memory: TextureMemory { descriptor, storage } })
     }
 
+    /// What the texture is like.
     pub fn descriptor(&self) -> &TextureDescriptor {
         &self.memory.descriptor
     }
 
+    /// The device that the texture belongs to.
     pub fn device(&self) -> &Device {
         &self.device
     }
@@ -490,7 +541,17 @@ impl Texture {
             return Err(lost);
         }
         copied?;
-        buffer.read()
+        let mapped = buffer.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))?;
+        let mut texels: Vec<u8> = Vec::new();
+        texels.try_reserve_exact(size).map_err(|_| Error::OutOfMemory { bytes })?;
+        HostMemory::expect(texels.as_mut_ptr(), size);
+        // SAFETY: both have room for that many bytes. The copy is done, and nobody
+        // else knows its memory, so that later work need not be waited for.
+        unsafe {
+            HostMemory::copy(mapped.as_ptr(), texels.as_mut_ptr(), size);
+            texels.set_len(size);
+        }
+        Ok(texels)
     }
 }
 
@@ -502,9 +563,11 @@ pub struct Sampler {
 }
 
 /// Where a sampler lives.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum SamplerStorage {
+    /// The driver made it.
     Object(Arc<dyn SamplerObject>),
+    /// What it does, as kernels read it.
     Memory(Arc<dyn Allocation>),
 }
 
@@ -536,6 +599,7 @@ impl Sampler {
         Ok(Self { device: device.clone(), storage })
     }
 
+    /// The device that the sampler belongs to.
     pub fn device(&self) -> &Device {
         &self.device
     }

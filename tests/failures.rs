@@ -475,3 +475,85 @@ fn algorithms_share_no_more_memory_than_there_is() {
         }
     });
 }
+
+/// A backend whose `Fma` may round twice, as with many drivers of Vulkan.
+struct Careless {
+    backend: Arc<dyn Backend>,
+    target: Target,
+}
+
+impl Backend for Careless {
+    fn info(&self) -> &DeviceInfo {
+        self.backend.info()
+    }
+
+    fn target(&self) -> &Target {
+        &self.target
+    }
+
+    fn allocate(&self, size: u64, location: MemoryLocation) -> Result<Arc<dyn Allocation>> {
+        self.backend.allocate(size, location)
+    }
+
+    fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
+        self.backend.compile(kernel)
+    }
+
+    fn queue(&self, kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
+        self.backend.queue(kind)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[kernel]
+fn waves(x: &[f32], out: &mut [Float2]) {
+    let i = Global::id().x;
+    out[i] = float2(x[i].sin(), x[i].cos());
+}
+
+/// Sines need no exact `Fma`, and are numbers for every number.
+#[test]
+fn waves_need_no_exact_products() {
+    Devices::each(|device| {
+        let options = DeviceOptions::default();
+        let backend = Backends::open(device.info(), &options, true).unwrap();
+        let target = Target { exact_fma: false, own_math: true, ..backend.target().clone() };
+        // SAFETY: it does what Mibri's own backend does.
+        let device = unsafe { Device::from_backend(Arc::new(Careless { backend, target }), &options) }.unwrap();
+        let small = [0.5f32, -3.0, 100.0, 31_415.0, -1.0e5];
+        let large = [1.0e10f32, 1.0e34, 2.0e35, 1.0e36, -3.0e38];
+        let numbers = [small, large, [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -0.0]].concat();
+        let (x, out) = (device.buffer_from(&numbers).unwrap(), device.buffer::<Float2>(15).unwrap());
+        device.run(waves(&x, &out), 15).unwrap();
+        let out = out.read().unwrap();
+        for (x, found) in small.iter().zip(&out) {
+            let (sine, cosine) = ((*x as f64).sin(), (*x as f64).cos());
+            let error = (found.0[0] as f64 - sine).abs().max((found.0[1] as f64 - cosine).abs());
+            assert!(error < 1.0e-6, "{x}: {found:?}, not {sine} and {cosine}");
+        }
+        assert!(out[5..10].iter().all(|wave| wave.0.iter().all(|value| value.abs() <= 1.0)), "{out:?}");
+        assert!(out[10..13].iter().all(|wave| wave.0.iter().all(|value| value.is_nan())), "{out:?}");
+    });
+}
+
+/// Who waits for the work of another device does not take its failures away.
+#[test]
+fn failures_stay_with_their_device() {
+    Devices::each(|device| {
+        let ((first, fail), (second, _)) = (Faulty::device(device), Faulty::device(device));
+        let (lost, whole) = (first.buffer::<u32>(8).unwrap(), second.buffer::<u32>(8).unwrap());
+        fail();
+        let failed = first.run(ones(&lost), 8).unwrap();
+        let mut commands = second.commands();
+        commands.wait_for(&failed).dispatch(ones(&whole), 8).unwrap();
+        commands.submit().unwrap().wait().unwrap();
+        // (Looks at all that is over.)
+        assert_eq!(whole.read().unwrap(), [1; 8]);
+        assert!(second.wait().is_ok());
+        assert!(lost.read().is_err());
+        assert!(first.wait().is_err());
+    });
+}

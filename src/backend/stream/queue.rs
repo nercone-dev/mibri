@@ -289,6 +289,11 @@ impl QueueObject for StreamQueue {
         Ok(())
     }
 
+    fn can_follow(&self, other: &dyn QueueObject) -> bool {
+        // Events mean nothing to the driver of another vendor.
+        other.as_any().downcast_ref::<Self>().is_some_and(|other| std::ptr::eq(other.device.driver, self.device.driver))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

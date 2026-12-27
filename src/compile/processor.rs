@@ -50,7 +50,7 @@ pub use precompiled::ProcessorCode;
 use crate::device::BackendKind;
 use crate::engine::Engine;
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Target, TextureModel};
+use crate::ir::{Block, Kernel, Statement, Target, TextureModel};
 use interpreter::Interpreter;
 use jit::JITCode;
 use tile::ProcessorTile;
@@ -178,6 +178,7 @@ impl Processor {
             tile_alignment: 1,
             max_groups: [u32::MAX; 3],
             max_invocations: None,
+            deepest: Target::DEEPEST,
         }
     }
 
@@ -214,11 +215,14 @@ pub struct ProcessorProgram {
     context_size: usize,
     shared_size: usize,
     subgroups: u32,
+    stack: usize,
 }
 
 impl ProcessorProgram {
     /// Bytes read or written beyond the end of an array by whole vectors.
     const PADDING: usize = 256;
+    /// Bytes of stack that kernels take at most if they were not compiled with the program.
+    const USUAL_STACK: usize = 64 << 10;
     /// Lanes that a subgroup can have.
     pub const LANES: [u32; 4] = [4, 8, 16, 32];
 
@@ -253,21 +257,57 @@ impl ProcessorProgram {
         })
     }
 
+    /// Refuses what no engine runs.
+    fn check(kernel: &Kernel, lanes: u32) -> std::result::Result<(), String> {
+        if !Self::LANES.contains(&lanes) {
+            return Err(format!("a subgroup cannot have {lanes} lanes"));
+        }
+        let is_foreign =
+            |s: &Statement| matches!(s, Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard);
+        if kernel.contains(&is_foreign) {
+            return Err("textures are memory for processors, and shaders are parts of kernels".to_owned());
+        }
+        // Offsets have 32 bits, and memory that is given for one of these has to be there.
+        // (An element takes eight bytes at most.)
+        let elements = kernel.locals.iter().filter_map(|local| local.length);
+        let private = elements.fold(0u64, |sum, length| sum.saturating_add(length as u64 * 8 * lanes as u64));
+        if private.max(kernel.shared_size()) > 1 << 30 {
+            return Err("its arrays need more than 1 GiB".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Bytes of stack that a kernel may take that was compiled with the program, but
+    /// without optimization: then each value has a place, and so has each that lies between
+    /// the functions which it is made of. That was some 400 bytes with eight lanes.
+    fn stack_of(kernel: &Kernel, lanes: u32) -> usize {
+        const COPIES: usize = 16;
+        fn count(block: &Block) -> usize {
+            let of = |s: &Statement| 1 + s.blocks().into_iter().flatten().map(count).sum::<usize>();
+            block.iter().map(of).sum()
+        }
+        count(&kernel.body) * lanes as usize * 4 * COPIES
+    }
+
     fn prepared(
         kernel: &Kernel,
         lanes: u32,
         make: impl FnOnce() -> std::result::Result<(Code, u32), String>,
     ) -> Result<Self> {
-        let known = Self::LANES.contains(&lanes);
-        let made = if known { make() } else { Err(format!("a subgroup cannot have {lanes} lanes")) };
+        let made = Self::check(kernel, lanes).and_then(|()| make());
         let (code, context_size) =
             made.map_err(|message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message })?;
         Ok(Self::new(kernel, lanes, code, context_size))
     }
 
     fn new(kernel: &Kernel, lanes: u32, code: Code, context_size: u32) -> Self {
+        let stack = match code {
+            Code::Precompiled(_) => Self::stack_of(kernel, lanes),
+            Code::JIT(_) | Code::Interpreted(_) => Self::USUAL_STACK,
+        };
         Self {
             code,
+            stack,
             context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
             shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
             subgroups: kernel.workgroup.iter().product::<u32>().div_ceil(lanes),
@@ -289,6 +329,11 @@ impl ProcessorProgram {
 
     pub fn shared_size(&self) -> usize {
         self.shared_size
+    }
+
+    /// Bytes of stack that [`run`](Self::run) may take.
+    pub fn stack(&self) -> usize {
+        self.stack
     }
 
     /// Subgroups in a workgroup.

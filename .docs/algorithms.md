@@ -32,7 +32,7 @@ do not promise.
 
 ## Sort
 
-A radix sort with four bits for each pass, lowest first: count, scan, scatter. It is
+A radix sort with four bits for each pass (eight on processors, see above), lowest first: count, scan, scatter. It is
 stable. Keys are mapped to unsigned numbers of the same order; floats by the order of
 `total_cmp`.
 

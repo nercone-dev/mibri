@@ -121,6 +121,10 @@ Hashes are equal between the machine that builds and the one that runs: numbers 
 bits (`Digest`). Where the constant folding of the host differs from that of the target, as in the last bit of `sin`,
 the kernel is not found, which costs speed but never gives wrong results.
 
+`IdleBackend` copies and fills, but runs nothing. What a program reads there is what it wrote. (A copy did nothing once, and a build script
+that wrote through `Commands` read what had been there before.) A GPU whose compiler is not installed gets no code, with one warning for all
+kernels, instead of ending the build.
+
 Considered and not chosen:
 
 - **The macro writes Rust for processors directly.** It knows no types and no other functions, only syntax. It would also
@@ -153,6 +157,19 @@ There are no binding slots, sets or layouts, pointers can be stored in memory, a
 all backends share one layout. The price is that Vulkan needs `bufferDeviceAddress`,
 which Vulkan 1.3 guarantees.
 
+### What stays the same between versions
+
+[`docs/stability.md`](../docs/stability.md) says what 1.x promises. Decisions behind it:
+
+- `ir`, `compile` and `backend` are public, but not stable. They follow the hardware, and a promise about them would keep new
+  kinds of it out. To hide them was considered: tests, build scripts and backends from outside use them.
+- Enumerations that users match on and that can grow are `#[non_exhaustive]`. Structures of options are not: a program could not
+  write `DeviceOptions { threads: Some(4), ..DeviceOptions::default() }` then, which is how they are meant. That they may get fields is written down instead.
+- What is stable has documentation without a gap (`missing_docs` in `lib.rs`) and `Debug`. The structures that
+  `#[derive(KernelType)]` makes do without, and are silent about it in crates that ask for the same.
+- The code that macros write calls parts of `mibri::kernel` that are no interface for people. So `mibri-macros` has to be of the
+  same version as `mibri`.
+
 ### Checked by default
 
 `Device::open` compiles bounds checks into kernels: loads outside give zero, stores do
@@ -166,6 +183,10 @@ zero used in its place. With a branch around each load, drivers wait for one bef
 start the next. Kernels that read much became up to twice as fast without. Stores and
 atomic operations need the branch. Clamping their index was considered: it is cheaper on
 some GPUs, but hides the mistake by changing another element.
+
+What turns the checks off, or changes something else of the builder for a while, puts it back when it is dropped (`Reset`). It
+was a statement after the body at first. A kernel that caught a panic inside of `Language::unchecked` went on without any checks,
+in code without `unsafe`.
 
 A variable or private array can only be used in the block it was declared in, or in blocks inside of
 that (`Builder::expect_open`). Carried out of an `if` through a `Cell`, it held zero where the block did not
@@ -220,6 +241,26 @@ can take long where a queue is full or an indirect dispatch has to be read.
 SPIR-V and PTX say cannot be. A structure whose fields the host puts where no device could read them does not
 compile. Moving the fields for the device alone was considered, but then buffers could not be written to by
 copying structures.
+
+The key of a program holds each `#[constant]` as its `Debug` text with the length. Without the length, the texts `1;2` and `3` were
+the same as `1` and `2;3`, and a kernel ran that was compiled for the other constants.
+
+`Activity` holds the work of queues (`Load`) and not only the queues. While the last handle of a queue is dropped, and waits,
+nobody can get at the queue any more, but its work still runs: the host copied into memory that it used.
+
+### Where the host reads itself
+
+An allocation says whether the host reads it slowly (`Allocation::is_slow_to_read`). It was concluded from `MemoryLocation`,
+but shared memory of Metal and that of the CPU backend are as fast as any: reading 64 bytes of a `HostWrite` buffer went through
+the device, which took 300 microseconds instead of 0.1.
+
+`Texture::read` takes the result from its own staging memory when its copy is done. By way of `Buffer::read` it waited for all
+that others had submitted meanwhile, also if that never ended.
+
+### Fences of other backends
+
+No driver waits for a fence of another one, so the host has to. `Commands::submit` does that before it takes its turn
+(`QueueObject::can_follow`): the wait was inside of the backend at first, where it kept all other threads from submitting.
 
 ### Failures stay where they belong
 

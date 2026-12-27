@@ -16,6 +16,7 @@ type Value<T> = <T as KernelType>::Value;
 /// A type that stands for a resource of the device: a kind of texture or a
 /// sampler.
 pub trait Resource: KernelType {
+    /// What an argument of this type is.
     const KIND: HandleKind;
 
     /// The value a kernel uses the resource by.
@@ -106,6 +107,12 @@ pub struct HandleValue<T> {
     of: PhantomData<fn() -> T>,
 }
 
+impl<T> std::fmt::Debug for HandleValue<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HandleValue").field(&self.bits).finish()
+    }
+}
+
 impl<T> Clone for HandleValue<T> {
     fn clone(&self) -> Self {
         *self
@@ -152,7 +159,7 @@ macro_rules! resource {
         pub enum $name {}
 
         /// The same inside a kernel.
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Debug)]
         pub struct $value {
             bits: Expr<u64>,
             /// The kernel it belongs to, see [`Builder::serial`].
@@ -384,11 +391,13 @@ impl Texture2DValue {
         Emit::load(self.handle(), TextureShape::D2, [at.x(), at.y(), zero()], level.into_value())
     }
 
+    /// Width and height of the first mip level.
     pub fn size(self) -> Value<UInt2> {
         let [width, height, ..] = Emit::size(self.handle(), TextureShape::D2);
         Vector([width, height])
     }
 
+    /// The number of mip levels.
     pub fn levels(self) -> Expr<u32> {
         Emit::size(self.handle(), TextureShape::D2)[3]
     }
@@ -402,6 +411,7 @@ impl Texture2DArrayValue {
         Emit::sample(self.handle(), sampler, TextureShape::D2Array, [at.x(), at.y(), zero()], layer, None)
     }
 
+    /// Like [`sample`](Self::sample), from the mip level `level`.
     pub fn sample_level(
         self,
         sampler: SamplerValue,
@@ -417,33 +427,41 @@ impl Texture2DArrayValue {
         layer.min(self.layers() - 1)
     }
 
+    /// One texel; zero outside of the texture and its layers.
     pub fn load(self, at: Value<UInt2>, layer: impl IntoValue<u32>, level: impl IntoValue<u32>) -> Value<Float4> {
         Emit::load(self.handle(), TextureShape::D2Array, [at.x(), at.y(), layer.into_value()], level.into_value())
     }
 
+    /// Width and height of the first mip level.
     pub fn size(self) -> Value<UInt2> {
         let [width, height, ..] = Emit::size(self.handle(), TextureShape::D2Array);
         Vector([width, height])
     }
 
+    /// The number of layers.
     pub fn layers(self) -> Expr<u32> {
         Emit::size(self.handle(), TextureShape::D2Array)[2]
     }
 }
 
 impl Texture3DValue {
+    /// The colour at `at`, from (0, 0, 0) to (1, 1, 1). The mip level follows from the neighbouring pixels, so
+    /// this only works in fragment shaders.
     pub fn sample(self, sampler: SamplerValue, at: Value<Float3>) -> Value<Float4> {
         Emit::sample(self.handle(), sampler, TextureShape::D3, at.0, zero(), None)
     }
 
+    /// Like [`sample`](Self::sample), from the mip level `level`.
     pub fn sample_level(self, sampler: SamplerValue, at: Value<Float3>, level: impl IntoValue<f32>) -> Value<Float4> {
         Emit::sample(self.handle(), sampler, TextureShape::D3, at.0, zero(), Some(level.into_value()))
     }
 
+    /// One texel; zero outside of the texture.
     pub fn load(self, at: Value<UInt3>, level: impl IntoValue<u32>) -> Value<Float4> {
         Emit::load(self.handle(), TextureShape::D3, at.0, level.into_value())
     }
 
+    /// Width, height and depth of the first mip level.
     pub fn size(self) -> Value<UInt3> {
         let [width, height, depth, _] = Emit::size(self.handle(), TextureShape::D3);
         Vector([width, height, depth])
@@ -456,6 +474,7 @@ impl TextureCubeValue {
         Emit::sample(self.handle(), sampler, TextureShape::Cube, toward.0, zero(), None)
     }
 
+    /// Like [`sample`](Self::sample), from the mip level `level`.
     pub fn sample_level(
         self,
         sampler: SamplerValue,
@@ -467,6 +486,7 @@ impl TextureCubeValue {
 }
 
 impl StorageTexture2DValue {
+    /// Width and height.
     pub fn size(self) -> Value<UInt2> {
         if Emit::in_memory() {
             let [width, height, ..] = Texels::size(self.handle());

@@ -143,6 +143,15 @@ pub struct Interface {
     pub depth: Option<LocalID>,
 }
 
+impl Interface {
+    /// Every variable of it.
+    pub fn locals(&mut self) -> impl Iterator<Item = &mut LocalID> {
+        let Self { position, varyings, fragment_position, front_facing, colors, depth } = self;
+        let places = position.iter_mut().chain(fragment_position).chain(colors).flatten();
+        places.chain(varyings.iter_mut().map(|(id, _)| id)).chain(front_facing).chain(depth)
+    }
+}
+
 /// A compiled-to-be function: a compute kernel or a shader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kernel {
@@ -223,8 +232,8 @@ impl Kernel {
         out
     }
 
-    /// Whether the body assigns a value, by value index. Values that were found
-    /// to be of no use are still numbered.
+    /// Whether the body assigns a value, by value index. (The optimizer leaves no numbers
+    /// without a value.)
     pub fn assigned(&self) -> Vec<bool> {
         fn collect(block: &Block, out: &mut Vec<bool>) {
             for statement in block {
@@ -243,7 +252,12 @@ impl Kernel {
 
     /// Bytes of shared memory a workgroup needs.
     pub fn shared_size(&self) -> u64 {
-        self.shared.iter().map(|s| (s.length as u64 * s.scalar.size() as u64).next_multiple_of(16)).sum()
+        self.shared_size_with(&Scalar::size)
+    }
+
+    /// The same where elements take as many bytes as `size` says.
+    pub fn shared_size_with(&self, size: &dyn Fn(Scalar) -> u32) -> u64 {
+        self.shared.iter().map(|s| (s.length as u64 * size(s.scalar) as u64).next_multiple_of(16)).sum()
     }
 
     /// Bytes of the private arrays of an invocation.

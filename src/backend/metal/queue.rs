@@ -193,6 +193,10 @@ impl QueueObject for MetalQueue {
         Self::outcome(&buffer)
     }
 
+    fn can_follow(&self, other: &dyn QueueObject) -> bool {
+        other.as_any().is::<Self>()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -331,17 +335,26 @@ impl Encoder<'_> {
                 };
                 self.dispatch(pipeline, arguments, *workgroup, groups, resources)
             }
-            Command::Copy { from, to, size } if self.suits_kernels(*size) && (from.1 | to.1 | size) % 4 == 0 => {
+            Command::Copy { from, to, size }
+                if self.has_tools() && (self.suits_kernels(*size) || (from.1 | to.1 | size) % 4 != 0) =>
+            {
+                // (On macOS, copies of Metal itself are for multiples of four. Others were
+                // right on every GPU that was tried, which is what is left without tools.)
+                let unit = if (from.1 | to.1 | size) % 4 == 0 { 4 } else { 1 };
                 let (source, target) = (Self::memory(&from.0)?, Self::memory(&to.0)?);
-                let pipeline = &self.context.tools()?.copy;
+                let tools = self.context.tools()?;
                 let encoder = self.compute()?;
-                encoder.setComputePipelineState(pipeline);
-                // SAFETY: the frontend checked both ranges.
-                unsafe {
-                    encoder.setBuffer_offset_atIndex(Some(target), to.1 as usize, 0);
-                    encoder.setBuffer_offset_atIndex(Some(source), from.1 as usize, 3);
+                encoder.setComputePipelineState(if unit == 4 { &tools.copy } else { &tools.copy_bytes });
+                // The shader counts with 32 bits.
+                let most = unit << 30;
+                for start in (0..size.div_ceil(most)).map(|part| part * most) {
+                    // SAFETY: the frontend checked both ranges.
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(Some(target), (to.1 + start) as usize, 0);
+                        encoder.setBuffer_offset_atIndex(Some(source), (from.1 + start) as usize, 3);
+                    }
+                    Self::threads(&encoder, (size - start).min(most) / unit);
                 }
-                Self::words(&encoder, *size);
                 Ok(())
             }
             Command::Copy { from, to, size } => {
@@ -469,21 +482,26 @@ impl Encoder<'_> {
         Ok(())
     }
 
+    /// Whether the device may compile kernels of Mibri's own.
+    fn has_tools(&self) -> bool {
+        self.context.supply.engines().jit
+    }
+
     /// Whether so few bytes come right after kernels.
     fn suits_kernels(&self, size: u64) -> bool {
         matches!(self.current, Current::Compute(..)) && (1..=Self::SMALL).contains(&size)
     }
 
-    /// Starts the kernel that is set for each word of so many bytes.
-    fn words(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, size: u64) {
-        let threads = MTLSize { width: size as usize / 4, height: 1, depth: 1 };
+    /// Starts the kernel that is set so many times.
+    fn threads(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, count: u64) {
+        let threads = MTLSize { width: count as usize, height: 1, depth: 1 };
         encoder.dispatchThreads_threadsPerThreadgroup(threads, Self::size([256, 1, 1]));
     }
 
     fn fill(&mut self, memory: &Arc<dyn Allocation>, offset: u64, size: u64, value: u32) -> Result<()> {
         let buffer = Self::memory(memory)?;
         let byte = value as u8;
-        if value == u32::from_ne_bytes([byte; 4]) && !self.suits_kernels(size) {
+        if value == u32::from_ne_bytes([byte; 4]) && !(self.has_tools() && self.suits_kernels(size)) {
             self.blit()?.fillBuffer_range_value(buffer, NSRange::new(offset as usize, size as usize), byte);
             return Ok(());
         }
@@ -496,7 +514,7 @@ impl Encoder<'_> {
         for start in (0..size.div_ceil(Self::FILLED)).map(|part| part * Self::FILLED) {
             // SAFETY: the range was checked by the frontend.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), (offset + start) as usize, 0) };
-            Self::words(&encoder, (size - start).min(Self::FILLED));
+            Self::threads(&encoder, (size - start).min(Self::FILLED) / 4);
         }
         Ok(())
     }
@@ -564,7 +582,8 @@ impl Encoder<'_> {
                 encoder.setFragmentBuffer_offset_atIndex(Some(&*table.buffer), 0, index);
             }
         }
-        let (mut last, mut area) = (None, None);
+        encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
+        let (mut last, mut area, mut cull) = (None, None, Cull::None);
         for draw in &pass.draws {
             let Some(MetalProgram::Render { pipeline, depth, state }) =
                 draw.program.as_any().downcast_ref::<MetalProgram>()
@@ -576,12 +595,13 @@ impl Encoder<'_> {
             if !last.replace(&draw.program).is_some_and(|last| Arc::ptr_eq(last, &draw.program)) {
                 encoder.setRenderPipelineState(pipeline);
                 encoder.setDepthStencilState(Some(depth));
-                encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
-                encoder.setCullMode(match state.draw.cull {
-                    Cull::None => MTLCullMode::None,
-                    Cull::Clockwise => MTLCullMode::Back,
-                    Cull::CounterClockwise => MTLCullMode::Front,
-                });
+                if std::mem::replace(&mut cull, state.draw.cull) != state.draw.cull {
+                    encoder.setCullMode(match state.draw.cull {
+                        Cull::None => MTLCullMode::None,
+                        Cull::Clockwise => MTLCullMode::Back,
+                        Cull::CounterClockwise => MTLCullMode::Front,
+                    });
+                }
             }
             if area.replace(draw.scissor) != Some(draw.scissor) {
                 let [x, y, width, height] = draw.scissor.map(|v| v as usize);

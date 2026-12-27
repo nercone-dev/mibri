@@ -112,13 +112,13 @@ pub struct FrameUse {
     submission: u64,
 }
 
-#[cfg(feature = "surface")]
 impl FrameUse {
     pub fn is_over(&self) -> bool {
         // If the device is lost the work is over, too.
         self.timeline.is_over(self.submission).unwrap_or(true)
     }
 
+    #[cfg(feature = "surface")]
     pub fn wait(&self) {
         // (As above.)
         let _ = self.timeline.wait(self.submission, None);
@@ -195,7 +195,7 @@ impl VulkanQueue {
     /// use different parts of a texture in any order.
     pub fn begin(&self, texture: &VulkanTexture) -> Result<u64> {
         let frames: &[_] = if texture.owned { &[] } else { &[texture] };
-        self.run(&[], 0, &[], frames, |encoder| {
+        self.run(&[], &[], 0, &[], frames, |encoder| {
             let (from, home) = (ImageUse::any(vk::ImageLayout::UNDEFINED), Encoder::home(texture));
             if texture.owned {
                 encoder.transition(&[(texture, texture.range(), from, ImageUse::COPY_TO)]);
@@ -297,10 +297,12 @@ impl VulkanQueue {
 
     /// Records with `record` and submits. `begun` is the last submission that
     /// gave a texture in use its first layout, `signals` are done with it, and
-    /// `frames` are the images of windows that it uses.
+    /// `frames` are the images of windows that it uses, and `before` is work that has to be
+    /// over, too.
     pub fn run(
         &self,
         waits: &[Fence],
+        before: &[FrameUse],
         begun: u64,
         signals: &[vk::Semaphore],
         frames: &[&VulkanTexture],
@@ -324,6 +326,14 @@ impl VulkanQueue {
                 // (If it failed, those who read what it wrote get to know.)
                 _ => drop(fence.wait()),
             }
+        }
+        for usage in before.iter().filter(|usage| !usage.is_over() && !Arc::ptr_eq(&usage.timeline, &self.timeline)) {
+            let info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(usage.timeline.semaphore)
+                .value(usage.submission)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            wait_infos.push(info);
+            timelines.push(usage.timeline.clone());
         }
         // Not for the last texture that was made: that may have to wait for
         // work this has nothing to do with.
@@ -350,8 +360,13 @@ impl VulkanQueue {
             unsafe {
                 let info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                 device.begin_command_buffer(recorder.buffer, &info).map_err(Context::error)?;
-                let mut encoder =
-                    Encoder { context: &self.context, family: self.family, recorder: &mut recorder, bound: None };
+                let mut encoder = Encoder {
+                    context: &self.context,
+                    family: self.family,
+                    recorder: &mut recorder,
+                    bound: None,
+                    pipeline: vk::Pipeline::null(),
+                };
                 encoder.barrier(vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_READ);
                 record(&mut encoder)?;
                 // The proof comes after all of the work.
@@ -411,7 +426,9 @@ impl QueueObject for VulkanQueue {
                 }
             });
         }
-        self.run(waits, begun, &[], &frames, |encoder| commands.iter().try_for_each(|command| encoder.encode(command)))
+        self.run(waits, &[], begun, &[], &frames, |encoder| {
+            commands.iter().try_for_each(|command| encoder.encode(command))
+        })
     }
 
     fn is_done(&self, submission: u64) -> Result<bool> {
@@ -420,6 +437,10 @@ impl QueueObject for VulkanQueue {
 
     fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
         self.timeline.wait(submission, timeout)
+    }
+
+    fn can_follow(&self, other: &dyn QueueObject) -> bool {
+        other.as_any().downcast_ref::<Self>().is_some_and(|other| Arc::ptr_eq(&other.context, &self.context))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -441,6 +462,9 @@ pub struct Encoder<'a> {
     recorder: &'a mut Recorder,
     /// Where the descriptors are bound.
     bound: Option<vk::PipelineBindPoint>,
+    /// The kernel that runs next, unless another one is asked for: a large dispatch is
+    /// many small ones.
+    pipeline: vk::Pipeline,
 }
 
 /// A use of an image: its layout, and where in the pipeline it is.
@@ -751,8 +775,10 @@ impl Encoder<'_> {
             let address = self.long_arguments(arguments)?;
             self.push(0, &address.to_ne_bytes());
         }
-        // SAFETY: the pipeline is alive: the commands keep it.
-        unsafe { self.device().cmd_bind_pipeline(buffer, vk::PipelineBindPoint::COMPUTE, program.pipeline) };
+        if std::mem::replace(&mut self.pipeline, program.pipeline) != program.pipeline {
+            // SAFETY: the pipeline is alive: the commands keep it.
+            unsafe { self.device().cmd_bind_pipeline(buffer, vk::PipelineBindPoint::COMPUTE, program.pipeline) };
+        }
         match *groups {
             // SAFETY: the frontend splits what is more than the device allows.
             GroupCount::Direct([x, y, z]) => unsafe { self.device().cmd_dispatch(buffer, x, y, z) },

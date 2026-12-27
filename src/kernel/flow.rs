@@ -3,6 +3,7 @@ use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Scalar, Statement, Value
 use std::cell::Cell;
 
 /// Statements of the kernel language.
+#[derive(Debug)]
 pub struct Flow;
 
 impl Flow {
@@ -246,7 +247,7 @@ impl Flow {
 }
 
 /// The numbers a loop of the kernel goes through.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct KernelRange<T> {
     start: Expr<T>,
     end: Expr<T>,
@@ -267,6 +268,7 @@ impl<T: Integer> KernelRange<T> {
         Self { step: Some(step), ..self }
     }
 
+    /// The same numbers from the last to the first.
     pub fn rev(self) -> Self {
         Self { reversed: !self.reversed, ..self }
     }

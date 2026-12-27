@@ -43,7 +43,8 @@ assert_eq!(c.read()?, [19.0, 22.0, 43.0, 50.0]);
 
 If one of them fails while it is recorded, nothing of it stays in the list.
 
-Reductions, scans and sorts take up to 2^31 elements.
+Reductions, scans and sorts take up to 2^31 elements. On GPUs they need workgroups of 256 invocations
+(`DeviceInfo::max_workgroup_invocations`), which all but a few small ones allow.
 
 Layers of neural networks often store the weights of each output in a row, which is a transposed
 second factor: `MatMul::new(tokens, inputs, outputs).transposed(false, true)`. Products with a single

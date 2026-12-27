@@ -12,6 +12,7 @@ use mibri_macros::kernel;
 
 /// A type [`Sort`] can order.
 pub trait SortKey: Number {
+    /// The bits of a key.
     const BITS: u32;
 
     /// Four bits, from `shift` on, of a number that has the order of the keys.
@@ -75,10 +76,11 @@ float_keys! {
 /// Sorts keys, and values along with them if wanted. Equal keys stay in their
 /// order. Floats are ordered as by `total_cmp`.
 ///
-/// A radix sort with digits of four bits: the digits of each block are
-/// counted, the counts scanned, and then the elements scattered.
+/// A radix sort with digits of four bits, or eight on processors: the digits of
+/// each block are counted, the counts scanned, and then the elements scattered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sort {
+    /// Whether the largest key comes first.
     pub descending: bool,
 }
 
@@ -88,14 +90,17 @@ impl Sort {
     pub(super) const ITEMS: u32 = 4;
     pub(super) const BLOCK: u32 = Reduce::WORKGROUP * Self::ITEMS;
 
+    /// The smallest key comes first.
     pub const fn ascending() -> Self {
         Self { descending: false }
     }
 
+    /// The largest key comes first.
     pub const fn descending() -> Self {
         Self { descending: true }
     }
 
+    /// Sorts `keys` in place.
     pub fn record<K: SortKey>(&self, commands: &mut Commands, keys: &Buffer<K>) -> Result<()> {
         commands.together(|commands| self.passes::<K, u32>(commands, keys, None))
     }
@@ -124,6 +129,11 @@ impl Sort {
     ) -> Result<()> {
         let length = Length::of(keys)?;
         let device = commands.device().clone();
+        commands.check_device(&keys.device)?;
+        values.map_or(Ok(()), |values| commands.check_device(&values.device))?;
+        if length == 1 {
+            return Ok(());
+        }
         let is_long = Long::suits(&device);
         // An even number of passes has to come out.
         let bits = if is_long && K::BITS > 8 { 8 } else { 4 };

@@ -42,6 +42,7 @@ itself, with `Vertex::index()` and `Vertex::instance()`.
 They are the same on every backend:
 
 - Clip space: x to the right, y **up**, depth from 0 (near) to 1 (far), all divided by w.
+- Devices without rendering hardware leave out triangles with coordinates beyond some 10^19.
 - Pixels and textures: (0, 0) is the top left corner.
 - Pixel centres lie at one half. `FragmentInput::position()` gives them, the depth,
   and `1 / w`.
@@ -66,7 +67,8 @@ says whether the device has it.
 Draws take effect in order, also where they overlap in a pixel.
 
 `Shader::discard()` keeps a pixel from being written, and `Shader::set_depth` replaces
-its depth, which needs a depth target. Shaders read buffers and sample textures, but cannot write to them.
+its depth, which needs a depth target and is held to 0 to 1. A pixel whose depth
+is NaN is left out. Shaders read buffers and sample textures, but cannot write to them.
 
 Integers passed from the vertex to the fragment shader are not interpolated: the
 first vertex of the triangle decides. `f32` values are interpolated with perspective.
@@ -170,7 +172,7 @@ if let Some(frame) = surface.frame()? {
 }
 ```
 
-Call `resize` when the window changes its size. [examples/window.rs](../examples/window.rs)
+Call `resize` when the window changes its size. [examples/window](../examples/window)
 is a complete program.
 
 CPU, CUDA and HIP devices have no way to a window. Their frames are copied to a Metal

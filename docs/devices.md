@@ -3,7 +3,7 @@
 ## Opening a device
 
 `Device::new` opens the best device of the machine: a GPU before the CPU. The
-environment variable `MIBRI_BACKEND` (`metal`, `vulkan`, `cuda`, `hip` or `cpu`)
+environment variable `MIBRI_BACKEND` (`metal`, `vulkan`, `cuda`, `hip` or `cpu`), if it is not empty,
 lets the person who runs the program choose another backend.
 
 `Device::list` describes every device without opening it, and `Device::open` takes
@@ -56,12 +56,13 @@ let strict = Device::with_options(DeviceOptions { engines, ..DeviceOptions::defa
 
 A kernel that no allowed engine can run is an `Error::Compile`. With `jit: false` the drivers of GPUs get
 nothing but kernels that were compiled with the program. (Metal makes one exception: a small kernel of Mibri's own, for
-`Commands::fill` with values whose bytes differ.)
+`Commands::fill` with values whose bytes differ. Without `jit` it also leaves copies that do not begin and end at a multiple of
+four bytes to the driver, which Apple only promises for such multiples on macOS; they were right on every GPU that was tried.)
 
 A `Device` is a handle: clones share the device, threads can use it at the same
 time, and it closes when the last handle, buffer and texture is gone, after its work is
-done. A `Device` in a `static` is never dropped: call `Device::wait` before the program ends,
-because some drivers crash when a process exits with work still running.
+done. A `Device` in a `static` is never dropped: call `Device::wait`, and `DeviceQueue::wait` for each queue that
+you opened, before the program ends, because some drivers crash when a process exits with work still running.
 
 ## Buffers
 
@@ -205,7 +206,8 @@ workgroups (`Dispatch::Groups`), or in a buffer that the device itself wrote
 (`Dispatch::Indirect`). The latter cannot be divided: groups beyond `Target::max_groups` along
 an axis, 65535 with some devices, are left out.
 
-`submit` returns at once (but see `Dispatch::Indirect` in [platforms.md](platforms.md#differences)).
+`submit` returns at once (but see `Dispatch::Indirect` in [platforms.md](platforms.md#differences)), unless the list
+waits for the fence of a device of another backend: then it waits for that work first.
 Its `Fence` tells when the work is done, and gives the error if it failed. `Buffer::read` waits by
 itself.
 

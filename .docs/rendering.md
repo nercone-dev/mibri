@@ -63,6 +63,12 @@ Decisions:
 - **Depth and varyings are measured from one corner.** As weighted sums of all three, a flat triangle
   had depths that differed in the last digit, and a layer drawn over another one at the same depth
   lost a quarter of its pixels.
+- **Squares that are not hit get the values of a corner.** A subgroup runs the shader for all of its squares of four pixels if one is
+  hit. Beside a triangle that reaches to the horizon interpolated values grow without a limit, so a loop that counts up to
+  one of them ran for a third of a second, or for ever, where hardware would not have started it. Pixels in a square that is hit keep their own,
+  as with hardware: derivatives need them.
+- **Blending in halves rounds small numbers to steps of 2^-24** (`Texels::round`), and not only to eleven digits. Otherwise
+  the sum of many depended on how they were divided into batches.
 - **Bit masks instead of lists**: their size is known before, so a batch never overflows. Lists
   would need a second try when they do not fit.
 - **Masks of columns and rows instead of tiles.** What a triangle may touch is a rectangle of tiles,
@@ -94,7 +100,8 @@ second, one order of magnitude below the hardware.
 ## Textures without hardware
 
 `TextureModel::Memory` devices keep texels in packed rows. `texels.rs` holds the code for
-formats, addressing, filtering and mip levels, in the kernel language. The tests compare
+formats, addressing, filtering and mip levels, in the kernel language. At the corner of a cube three faces meet, and the three texels there share the
+weight of the missing one, which is the mean that Vulkan recommends. The tests compare
 all backends with a reference on the host.
 
 ## Windows

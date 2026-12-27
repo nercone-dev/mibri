@@ -86,6 +86,12 @@ pub struct BaseOf<T> {
     of: PhantomData<fn() -> T>,
 }
 
+impl<T> std::fmt::Debug for BaseOf<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BaseOf").field(&self.base).finish()
+    }
+}
+
 impl<T> Clone for BaseOf<T> {
     fn clone(&self) -> Self {
         *self
@@ -105,6 +111,7 @@ impl<T: KernelType> BaseOf<T> {
         Self { base, of: PhantomData }
     }
 
+    /// The base itself.
     pub fn get(self) -> PlaceBase {
         self.base
     }
@@ -116,10 +123,13 @@ impl<T: KernelType> BaseOf<T> {
 ///
 /// All leaves of the type must exist at the base.
 pub unsafe trait Variable: Copy + 'static {
+    /// The type of the values.
     type Type: KernelType;
 
+    /// Where the leaves of the value are.
     fn base(&self) -> PlaceBase;
 
+    /// Reads the value.
     fn get(&self) -> <Self::Type as KernelType>::Value {
         let leaves: Vec<_> =
             Self::Type::leaf_list().into_iter().enumerate().map(|(i, leaf)| self.base().load(i, leaf)).collect();
@@ -127,6 +137,7 @@ pub unsafe trait Variable: Copy + 'static {
         unsafe { Self::Type::from_leaves(&leaves) }
     }
 
+    /// Writes a value.
     fn set(&self, value: impl IntoValue<Self::Type>) {
         let mut leaves = Vec::new();
         Self::Type::to_leaves(&value.into_value(), &mut leaves);
@@ -140,6 +151,12 @@ pub unsafe trait Variable: Copy + 'static {
 pub struct Place<T> {
     base: PlaceBase,
     of: PhantomData<fn() -> T>,
+}
+
+impl<T> std::fmt::Debug for Place<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Place").field(&self.base).finish()
+    }
 }
 
 impl<T> Clone for Place<T> {
@@ -189,12 +206,14 @@ macro_rules! place_components {
         }
     };
     (@ $name:ident $first:literal 1) => {
+        /// One component.
         pub fn $name(self) -> Place<T> {
             // SAFETY: a component has the type `T`.
             unsafe { self.components::<$first, T>() }
         }
     };
     (@ $name:ident $first:literal $n:literal) => {
+        /// Some of the components.
         pub fn $name(self) -> Place<Vector<T, $n>> {
             const { assert!($first + $n - 1 < N) };
             // SAFETY: there are enough components, as checked above.
@@ -291,42 +310,52 @@ impl<T: AtomicNumber> Place<T> {
         old.get()
     }
 
+    /// Reads the element.
     pub fn atomic_load(self) -> Expr<T> {
         self.atomic(AtomicOp::Load, T::from_f64(0.0))
     }
 
+    /// Writes the element.
     pub fn atomic_store(self, value: impl IntoValue<T>) {
         self.atomic(AtomicOp::Store, value);
     }
 
+    /// Writes the element, and gives what it held before.
     pub fn atomic_exchange(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Exchange, value)
     }
 
+    /// Adds to the element, and gives what it held before. Integers wrap.
     pub fn atomic_add(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Add, value)
     }
 
+    /// Subtracts from the element, and gives what it held before. Integers wrap.
     pub fn atomic_sub(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Sub, value)
     }
 
+    /// Keeps the smaller value, and gives what the element held before.
     pub fn atomic_min(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Min, value)
     }
 
+    /// Keeps the larger value, and gives what the element held before.
     pub fn atomic_max(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Max, value)
     }
 
+    /// Keeps the bits that both have, and gives what the element held before.
     pub fn atomic_and(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::And, value)
     }
 
+    /// Keeps the bits that either has, and gives what the element held before.
     pub fn atomic_or(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Or, value)
     }
 
+    /// Keeps the bits that one of them has, and gives what the element held before.
     pub fn atomic_xor(self, value: impl IntoValue<T>) -> Expr<T> {
         self.atomic(AtomicOp::Xor, value)
     }
@@ -351,6 +380,7 @@ impl<T: AtomicNumber> Expr<T> {
 
 /// What can index a buffer or array: a `u32` of the kernel or a constant.
 pub trait IntoIndex {
+    /// The index as a value of the kernel.
     fn into_index(self) -> Expr<u32>;
 }
 
@@ -396,7 +426,13 @@ pub struct View<T> {
     of: PhantomData<fn() -> T>,
 }
 
-#[derive(Clone, Copy)]
+impl<T> std::fmt::Debug for View<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("View").field("root", &self.root).field("length", &self.length).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum ViewRoot {
     Buffer(Root),
     Shared(SharedID),
@@ -472,10 +508,13 @@ impl<T: KernelType> View<T> {
         Expr::new(self.length)
     }
 
+    /// Whether there are no elements.
     pub fn is_empty(self) -> Expr<bool> {
         self.len().compare(crate::ir::CompareOp::Eq, 0)
     }
 
+    /// The element at `index`: what `view[index]` means in a kernel. Outside of a buffer it reads as zero and is
+    /// not written; in other arrays the index is held to the last element.
     pub fn at(self, index: impl IntoIndex) -> T::Place {
         let index = index.into_index().id();
         let root = Builder::with(|b| {
@@ -551,6 +590,12 @@ pub struct Pointer<T> {
     of: PhantomData<fn() -> T>,
 }
 
+impl<T> std::fmt::Debug for Pointer<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pointer({:#x})", self.address)
+    }
+}
+
 impl<T> Clone for Pointer<T> {
     fn clone(&self) -> Self {
         *self
@@ -565,10 +610,12 @@ unsafe impl<T: 'static> Zeroable for Pointer<T> {}
 unsafe impl<T: 'static> Pod for Pointer<T> {}
 
 impl<T> Pointer<T> {
+    /// The pointer with this device address.
     pub fn from_address(address: u64) -> Self {
         Self { address, of: PhantomData }
     }
 
+    /// The address in the memory of the device.
     pub fn address(self) -> u64 {
         self.address
     }
@@ -616,6 +663,12 @@ pub struct PointerValue<T> {
     of: PhantomData<fn() -> T>,
 }
 
+impl<T> std::fmt::Debug for PointerValue<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PointerValue").field(&self.address).finish()
+    }
+}
+
 impl<T> Clone for PointerValue<T> {
     fn clone(&self) -> Self {
         *self
@@ -644,6 +697,7 @@ impl<T: Element> PointerValue<T> {
         Self { address, of: PhantomData }
     }
 
+    /// The address in the memory of the device.
     pub fn address(self) -> Expr<u64> {
         self.address
     }

@@ -23,7 +23,9 @@ struct Presence {
 /// itself.
 #[derive(Default)]
 pub(crate) struct Activity {
-    queues: Mutex<Vec<Weak<Queue>>>,
+    /// The work of all queues. Also that of one which is being dropped and waits for it,
+    /// when nobody can get at the queue itself any more.
+    loads: Mutex<Vec<Arc<Load>>>,
     presence: Mutex<Presence>,
     /// Somebody in `presence` is gone.
     changed: Condvar,
@@ -44,18 +46,11 @@ impl Drop for Copying<'_> {
 }
 
 impl Activity {
-    fn queues(&self) -> Vec<Arc<Queue>> {
-        let mut queues = Lock::get(&self.queues);
-        queues.retain(|queue| queue.strong_count() > 0);
-        queues.iter().filter_map(Weak::upgrade).collect()
-    }
-
     /// Runs `copy`, which touches this memory, if no work runs. Work that is
     /// submitted meanwhile waits for it only if it uses the same memory.
     /// `None` if something runs, or is about to: who submits may take long.
     pub fn while_idle<R>(&self, memory: &Arc<dyn Allocation>, copy: impl FnOnce() -> R) -> Option<R> {
         let id = Place::address(memory);
-        let queues;
         let _copying = {
             let mut presence = Lock::get(&self.presence);
             while presence.copying.contains(&id) {
@@ -64,10 +59,7 @@ impl Activity {
             if presence.submitting > 0 {
                 return None;
             }
-            // (Dropped after the lock: with the last hold on a queue goes all of
-            // its work, and nobody could submit until that is done.)
-            queues = self.queues();
-            if !queues.iter().all(|queue| queue.is_idle()) {
+            if !Lock::get(&self.loads).iter().all(|load| load.is_idle()) {
                 return None;
             }
             presence.copying.push(id);
@@ -92,7 +84,9 @@ impl Activity {
 
     /// Lets go of what finished work used.
     pub fn release_finished(&self) {
-        self.queues().iter().for_each(|queue| queue.release_finished());
+        // (Without the lock: what is let go may take long to free.)
+        let loads = Lock::get(&self.loads).clone();
+        loads.iter().for_each(|load| load.release_until(u64::MAX));
     }
 
     /// The error of the work that should have written these bytes, if it failed
@@ -124,38 +118,85 @@ pub(super) struct Running {
     waits: Vec<Fence>,
 }
 
+/// The unfinished work of a queue.
+pub(super) struct Load {
+    /// That of its device, which holds this. (A fence can belong to another device.)
+    activity: Weak<Activity>,
+    object: Arc<dyn QueueObject>,
+    running: Mutex<VecDeque<Running>>,
+    /// The first failure of submitted work that [`Queue::wait_all`] has not reported.
+    failure: Mutex<Option<Error>>,
+}
+
+impl Load {
+    fn is_idle(&self) -> bool {
+        let last = Lock::get(&self.running).back().map(|last| last.submission);
+        // An error says that it is over, too.
+        last.is_none_or(|submission| self.object.is_done(submission).unwrap_or(true))
+    }
+
+    /// Lets go of what finished work used, up to a submission, and remembers if any of it
+    /// failed.
+    fn release_until(&self, last: u64) {
+        let Some(activity) = self.activity.upgrade() else { return };
+        while let Some((submission, waits)) = self.first_finished(last) {
+            // Their failures come first. Not with the lock: the queue of a fence
+            // may look at this one at the same time. It cannot go on for ever, as
+            // each looks only at what began earlier.
+            for fence in waits {
+                if let Some(load) = fence.owner.upgrade() {
+                    load.release_until(fence.submission);
+                }
+            }
+            let finished = self.finish(&activity, submission);
+            // Resources are freed here, without the lock.
+            drop(finished);
+        }
+    }
+
+    /// The oldest work, if it is over, and what it waited for.
+    fn first_finished(&self, last: u64) -> Option<(u64, Vec<Fence>)> {
+        let running = Lock::get(&self.running);
+        let first = running.front().filter(|first| first.submission <= last)?;
+        // An error says that it is over, too.
+        self.object.is_done(first.submission).unwrap_or(true).then(|| (first.submission, first.waits.clone()))
+    }
+
+    /// Takes out the oldest work, unless another thread was faster.
+    fn finish(&self, activity: &Activity, submission: u64) -> Option<Running> {
+        let mut running = Lock::get(&self.running);
+        let first = running.pop_front_if(|first| first.submission == submission)?;
+        let failure = self.object.is_done(submission).err();
+        Lock::get(&activity.losses).settle(&first.commands, failure.as_ref());
+        if let Some(failure) = failure {
+            Lock::get(&self.failure).get_or_insert(failure);
+        }
+        Some(first)
+    }
+}
+
 /// A queue and what its unfinished work uses.
 pub(crate) struct Queue {
     activity: Arc<Activity>,
-    pub(super) kind: QueueKind,
+    pub(crate) kind: QueueKind,
     /// Held while something is submitted, or several things that nothing may
     /// come between.
     turn: Mutex<()>,
     object: Arc<dyn QueueObject>,
-    running: Mutex<VecDeque<Running>>,
-    /// For fences.
-    this: Weak<Queue>,
-    /// The first failure of submitted work that `wait_all` has not reported.
-    failure: Mutex<Option<Error>>,
+    load: Arc<Load>,
 }
 
 impl Queue {
     pub fn new(object: Arc<dyn QueueObject>, kind: QueueKind, activity: &Arc<Activity>) -> Arc<Self> {
         let activity = activity.clone();
-        let queue = Arc::new_cyclic(|this| Self {
-            this: this.clone(),
-            activity,
-            kind,
-            turn: Mutex::default(),
-            object,
+        let load = Arc::new(Load {
+            activity: Arc::downgrade(&activity),
+            object: object.clone(),
             running: Mutex::default(),
             failure: Mutex::default(),
         });
-        let mut queues = Lock::get(&queue.activity.queues);
-        queues.retain(|queue| queue.strong_count() > 0);
-        queues.push(Arc::downgrade(&queue));
-        drop(queues);
-        queue
+        Lock::get(&activity.loads).push(load.clone());
+        Arc::new(Self { activity, kind, turn: Mutex::default(), object, load })
     }
 
     pub fn object(&self) -> &Arc<dyn QueueObject> {
@@ -171,56 +212,17 @@ impl Queue {
 
     /// Lets go of what finished work used, and remembers if any of it failed.
     pub fn release_finished(&self) {
-        self.release_until(u64::MAX);
-    }
-
-    /// The same for the work up to a submission.
-    fn release_until(&self, last: u64) {
-        while let Some((submission, waits)) = self.first_finished(last) {
-            // Their failures come first. Not with the lock: the queue of a fence
-            // may look at this one at the same time. It cannot go on for ever, as
-            // each looks only at what began earlier.
-            for fence in waits {
-                if let Some(queue) = fence.owner.upgrade() {
-                    queue.release_until(fence.submission);
-                }
-            }
-            let finished = self.finish(submission);
-            // Resources are freed here, without the lock.
-            drop(finished);
-        }
-    }
-
-    /// The oldest work, if it is over, and what it waited for.
-    fn first_finished(&self, last: u64) -> Option<(u64, Vec<Fence>)> {
-        let running = Lock::get(&self.running);
-        let first = running.front().filter(|first| first.submission <= last)?;
-        // An error says that it is over, too.
-        self.object.is_done(first.submission).unwrap_or(true).then(|| (first.submission, first.waits.clone()))
-    }
-
-    /// Takes out the oldest work, unless another thread was faster.
-    fn finish(&self, submission: u64) -> Option<Running> {
-        let mut running = Lock::get(&self.running);
-        let first = running.pop_front_if(|first| first.submission == submission)?;
-        let failure = self.object.is_done(submission).err();
-        Lock::get(&self.activity.losses).settle(&first.commands, failure.as_ref());
-        if let Some(failure) = failure {
-            Lock::get(&self.failure).get_or_insert(failure);
-        }
-        Some(first)
+        self.load.release_until(u64::MAX);
     }
 
     pub fn is_idle(&self) -> bool {
-        let last = Lock::get(&self.running).back().map(|last| last.submission);
-        // An error says that it is over, too.
-        last.is_none_or(|submission| self.object.is_done(submission).unwrap_or(true))
+        self.load.is_idle()
     }
 
     /// Waits for everything submitted so far, and gives the result of the last
     /// work. Failures stay for those they concern.
     pub fn settle(&self) -> Result<()> {
-        let last = Lock::get(&self.running).back().map(|last| last.submission);
+        let last = Lock::get(&self.load.running).back().map(|last| last.submission);
         let waited = last.map_or(Ok(()), |last| self.object.wait(last, None));
         self.release_finished();
         waited
@@ -230,7 +232,7 @@ impl Queue {
     /// since the last call.
     pub fn wait_all(&self) -> Result<()> {
         let waited = self.settle();
-        match Lock::get(&self.failure).take() {
+        match Lock::get(&self.load.failure).take() {
             Some(failure) => Err(failure),
             None => waited,
         }
@@ -263,9 +265,9 @@ impl Turn<'_> {
         // are kept until they are done.
         let submission = unsafe { queue.object.submit(commands.clone(), waits) }?;
         let waits = waits.to_vec();
-        Lock::get(&queue.running).push_back(Running { submission, commands, waits });
+        Lock::get(&queue.load.running).push_back(Running { submission, commands, waits });
         queue.release_finished();
-        Ok(Fence { queue: queue.object.clone(), owner: queue.this.clone(), submission })
+        Ok(Fence { queue: queue.object.clone(), owner: Arc::downgrade(&queue.load), submission })
     }
 }
 
@@ -273,6 +275,7 @@ impl Drop for Queue {
     fn drop(&mut self) {
         // The work uses memory that is about to be freed.
         let _ = self.wait_all();
+        Lock::get(&self.activity.loads).retain(|load| !Arc::ptr_eq(load, &self.load));
     }
 }
 
@@ -280,7 +283,7 @@ impl Drop for Queue {
 #[derive(Clone)]
 pub struct Fence {
     pub(crate) queue: Arc<dyn QueueObject>,
-    pub(super) owner: Weak<Queue>,
+    pub(super) owner: Weak<Load>,
     pub(crate) submission: u64,
 }
 
@@ -296,10 +299,12 @@ impl Fence {
         self.queue.wait(self.submission, None)
     }
 
+    /// The same, but gives [`Error::Timeout`] if the work takes longer than that.
     pub fn wait_for(&self, timeout: Duration) -> Result<()> {
         self.queue.wait(self.submission, Some(timeout))
     }
 
+    /// Whether the work is over, without waiting. An error says that it failed.
     pub fn is_done(&self) -> Result<bool> {
         self.queue.is_done(self.submission)
     }

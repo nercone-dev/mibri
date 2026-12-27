@@ -1,11 +1,13 @@
 use super::{
-    Argument, Expr, Float4, Flow, KernelType, Merge, Number, Place, PlaceRoot, Real, Staged, Variable, Vector,
+    Argument, Expr, Float4, Flow, IntoValue, KernelType, Merge, Number, Place, PlaceRoot, Real, Staged, Variable,
+    Vector,
 };
 use crate::ir::{Builder, Builtin, LocalID, Op, Scalar, Stage, Statement, UnaryOp, Varying};
 
 type Value<T> = <T as KernelType>::Value;
 
 /// What vertex shaders know about the vertex.
+#[derive(Debug)]
 pub struct Vertex;
 
 impl Vertex {
@@ -22,6 +24,7 @@ impl Vertex {
 }
 
 /// What fragment shaders know about the pixel.
+#[derive(Debug)]
 pub struct FragmentInput;
 
 impl FragmentInput {
@@ -58,6 +61,7 @@ impl FragmentInput {
 }
 
 /// Operations of shaders.
+#[derive(Debug)]
 pub struct Shader;
 
 impl Shader {
@@ -120,7 +124,7 @@ impl Shader {
     /// of a compute kernel.
     fn expect_fragment(message: &str) {
         Builder::with(|b| {
-            if b.kernel().stage != Stage::Fragment && !FragmentContext::is_active() {
+            if b.kernel().stage != Stage::Fragment && !FragmentContext::is_active(b.serial()) {
                 b.error(message);
             }
         });
@@ -134,7 +138,8 @@ impl Shader {
 
     /// Replaces the depth of the pixel. Where the shader does not get here the
     /// pixel keeps the depth of the triangle.
-    pub fn set_depth(depth: Expr<f32>) {
+    pub fn set_depth(depth: impl IntoValue<f32>) {
+        let depth = depth.into_value();
         Self::expect_fragment("only a fragment shader sets a depth");
         Builder::with(|b| {
             let id = match b.interface().depth {
@@ -165,24 +170,26 @@ impl Shader {
 pub(crate) struct VertexContext;
 
 thread_local! {
-    static VERTEX: std::cell::Cell<Option<[LocalID; 2]>> = const { std::cell::Cell::new(None) };
+    /// With the number of the kernel, as its body may build another one.
+    static VERTEX: std::cell::Cell<Option<(u64, [LocalID; 2])>> = const { std::cell::Cell::new(None) };
 }
 
 impl VertexContext {
     fn local(builtin: Builtin) -> Option<LocalID> {
-        VERTEX.get().map(|[vertex, instance]| if builtin == Builtin::VertexIndex { vertex } else { instance })
+        let (kernel, [vertex, instance]) = VERTEX.get()?;
+        let is_here = kernel == Builder::with(|b| b.serial());
+        is_here.then_some(if builtin == Builtin::VertexIndex { vertex } else { instance })
     }
 
     /// Runs `body` with the vertex and instance in these variables.
     pub fn with(vertex: LocalID, instance: LocalID, body: impl FnOnce()) {
-        struct Reset;
+        struct Reset(Option<(u64, [LocalID; 2])>);
         impl Drop for Reset {
             fn drop(&mut self) {
-                VERTEX.set(None);
+                VERTEX.set(self.0);
             }
         }
-        VERTEX.set(Some([vertex, instance]));
-        let _reset = Reset;
+        let _reset = Reset(VERTEX.replace(Some((Builder::with(|b| b.serial()), [vertex, instance]))));
         body();
     }
 }
@@ -192,29 +199,31 @@ impl VertexContext {
 pub(crate) struct FragmentContext;
 
 thread_local! {
-    static FRAGMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The number of that kernel.
+    static FRAGMENT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 impl FragmentContext {
-    pub fn is_active() -> bool {
-        FRAGMENT.get()
+    /// Whether the kernel with this number is the one around the shader.
+    pub fn is_active(serial: u64) -> bool {
+        FRAGMENT.get() == Some(serial)
     }
 
     pub fn with(body: impl FnOnce()) {
-        struct Reset;
+        struct Reset(Option<u64>);
         impl Drop for Reset {
             fn drop(&mut self) {
-                FRAGMENT.set(false);
+                FRAGMENT.set(self.0);
             }
         }
-        FRAGMENT.set(true);
-        let _reset = Reset;
+        let _reset = Reset(FRAGMENT.replace(Some(Builder::with(|b| b.serial()))));
         body();
     }
 }
 
 /// What a vertex shader can give.
 pub trait VertexOutput {
+    /// Records the value as the result of the shader.
     fn finish(self);
 }
 
@@ -242,6 +251,7 @@ impl<V: Staged> VertexOutput for (Vector<Expr<f32>, 4>, V) {
 
 /// What a fragment shader can give: a colour, or a tuple of one per target.
 pub trait Colors {
+    /// Records the value as the result of the shader.
     fn finish(self);
 }
 

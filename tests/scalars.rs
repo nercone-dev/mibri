@@ -1137,3 +1137,56 @@ fn subgroups_of_every_type() {
         }
     });
 }
+
+#[kernel]
+fn signs_of_zero(x: &[f32], out: &mut [f32]) {
+    let i = Global::id().x;
+    out[i * 3] = x[i].sin();
+    out[i * 3 + 1] = x[i].tan();
+    out[i * 3 + 2] = x[i].tanh();
+}
+
+/// As in IEEE 754: these functions are odd.
+#[test]
+fn odd_functions_keep_the_sign_of_zero() {
+    Devices::each(|device| {
+        let x = device.buffer_from(&[0.0f32, -0.0]).unwrap();
+        let out = device.buffer::<f32>(6).unwrap();
+        device.run(signs_of_zero(&x, &out), 2).unwrap();
+        let expected = [0.0f32, 0.0, 0.0, -0.0, -0.0, -0.0].map(f32::to_bits);
+        let found: Vec<_> = out.read().unwrap().into_iter().map(f32::to_bits).collect();
+        assert!(found == expected || !Devices::is_exact(device), "{found:x?}");
+    });
+}
+
+#[kernel]
+fn mixtures(from: &[Float3], out: &mut [f32]) {
+    let i = Global::id().x;
+    out[i] = from[i].x.mix(from[i].y, from[i].z);
+}
+
+/// `self * (1 - t) + other * t`, which is `other` itself for 1.
+#[test]
+fn mixtures_end_at_both_values() {
+    Devices::each(|device| {
+        let from = [[1.0e8f32, 1.0, 1.0], [1.0e8, 1.0, 0.0], [2.0, 4.0, 0.5]].map(Vector);
+        let (from, out) = (device.buffer_from(&from).unwrap(), device.buffer::<f32>(3).unwrap());
+        device.run(mixtures(&from, &out), 3).unwrap();
+        assert_eq!(out.read().unwrap(), [1.0, 1.0e8, 3.0]);
+    });
+}
+
+#[kernel]
+fn halves(out: &mut [f16]) {
+    let i = Global::id().x;
+    out[i] = out[i] * (1.5 as f16) + (0.25f32 as f16);
+}
+
+#[test]
+fn constants_of_halves() {
+    Devices::each(|device| {
+        let out = device.buffer_from(&[f16::from_f32(2.0)]).unwrap();
+        device.run(halves(&out), 1).unwrap();
+        assert_eq!(out.read().unwrap(), [f16::from_f32(3.25)]);
+    });
+}

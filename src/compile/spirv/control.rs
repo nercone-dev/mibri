@@ -68,11 +68,7 @@ impl<'a> SPIRVWriter<'a> {
                 self.leave();
                 return false;
             }
-            Statement::Discard => {
-                self.capability(Capability::DemoteToHelperInvocation);
-                self.before_1_6("SPV_EXT_demote_to_helper_invocation");
-                self.act(Code::DemoteToHelperInvocation, &[]);
-            }
+            Statement::Discard => self.demote(),
             Statement::Barrier => self.barrier(),
             Statement::TileZero(tile) => self.clear_tile(*tile),
             Statement::TileLoad { tile, place, stride, transposed } => {
@@ -84,6 +80,13 @@ impl<'a> SPIRVWriter<'a> {
             Statement::TileMultiply { accumulator, a, b } => self.multiply_tiles(*accumulator, *a, *b),
         }
         true
+    }
+
+    /// Keeps the pixel from being written.
+    pub(super) fn demote(&mut self) {
+        self.capability(Capability::DemoteToHelperInvocation);
+        self.before_1_6("SPV_EXT_demote_to_helper_invocation");
+        self.act(Code::DemoteToHelperInvocation, &[]);
     }
 
     /// Writes both ways of a branch, and tells whether its end is reached.

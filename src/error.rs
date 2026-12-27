@@ -1,6 +1,7 @@
 use crate::device::BackendKind;
 use std::fmt;
 
+/// What Mibri's functions return.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// What can go wrong.
@@ -13,20 +14,40 @@ pub enum Error {
     Kernel(String),
     /// The backend's own compiler refused a kernel. This is a bug of Mibri or
     /// of the driver.
-    Compile { backend: BackendKind, kernel: String, message: String },
+    Compile {
+        /// The backend.
+        backend: BackendKind,
+        /// The name of the kernel.
+        kernel: String,
+        /// What the compiler said.
+        message: String,
+    },
     /// The device has no room for so many bytes. Zero if it does not say for how
     /// many, or if it is the number of textures or samplers that is too large.
-    OutOfMemory { bytes: u64 },
+    OutOfMemory {
+        /// What was asked for.
+        bytes: u64,
+    },
     /// A function was used in a way it does not support.
     Invalid(String),
     /// The driver reported a failure.
-    Driver { backend: BackendKind, message: String },
+    Driver {
+        /// The backend.
+        backend: BackendKind,
+        /// What the driver said.
+        message: String,
+    },
     /// The device stopped working, for example because a kernel took too long
     /// or it was removed. Nothing works with this [`Device`] any more; what is
     /// needed has to be made anew with another one.
     ///
     /// [`Device`]: crate::Device
-    DeviceLost { backend: BackendKind, message: String },
+    DeviceLost {
+        /// The backend.
+        backend: BackendKind,
+        /// What the driver said.
+        message: String,
+    },
     /// Waiting took longer than allowed.
     Timeout,
 }

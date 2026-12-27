@@ -1,7 +1,7 @@
 /// How the processor computes with floats, while this exists: rounding to the
 /// nearest, with subnormal numbers, as Rust and kernels expect. Programs that
 /// work with sound, for example, may have told their threads otherwise.
-pub(super) struct FloatMode {
+pub(crate) struct FloatMode {
     before: Control,
 }
 

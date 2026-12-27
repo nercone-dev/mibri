@@ -367,6 +367,8 @@ impl Builder {
                 BinaryOp::Mul => of(a).saturating_mul(of(b)),
                 BinaryOp::Min | BinaryOp::And => of(a).min(of(b)),
                 BinaryOp::Max => of(a).max(of(b)),
+                // Every bit up to the highest one of both.
+                BinaryOp::Or | BinaryOp::Xor => u32::MAX.checked_shr(of(a).max(of(b)).leading_zeros()).unwrap_or(0),
                 BinaryOp::Shr | BinaryOp::Div => match self.constant_of(b) {
                     Some(c) if op == BinaryOp::Shr => of(a).wrapping_shr(c.bits as u32),
                     Some(c) => of(a).checked_div(c.bits as u32).unwrap_or(0),
