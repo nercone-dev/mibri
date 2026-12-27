@@ -179,7 +179,9 @@ known, so optimized kernels are taken for as large. That costs them up to a hund
 
 The lanes of a whole subgroup are added up in one order by all engines, and by `Subgroup::reduce` where it is made of shuffles: the upper half to the
 lower one, until one is left. The JIT had another one once, and sums of floats depended on whether there was a build script. Running sums, and sums in
-subgroups that miss lanes, still differ for `f64`. Halves are added as `f32`. Made of shuffles, which round them, the lanes of one subgroup got different sums.
+subgroups that miss lanes, still differ for `f64`. Halves are added as `f32`, and
+nothing is fused with a product (`Builder::precisely`): made of shuffles, a lane had more digits of its own value than the others saw, and the lanes of
+one subgroup got different sums. That showed only with CUDA and HIP. Derivatives in squares of four lanes had the same mistake.
 
 Kernels are built with the usual float mode, too (`FloatMode` in `Builder::build`). A thread that takes subnormal numbers for zero, as those for
 sound do, folded constants wrongly, and all other threads got them with the kernel.
@@ -363,6 +365,10 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
   module is unloaded.
 - On Windows HIPRTC is a library of its own whose name has the version in it (`HIPBackend::compiler_name`). Until 1.0 it
   was looked for inside of `amdhip64_6.dll`, and no device was ever found there.
+- `hipEventQuery` and `hipEventDestroy` read the stream that the event was recorded in, also after `hipStreamDestroy`: with
+  ROCm 7.2 this ended programs now and then, by a signal or by an exception of C++ that Rust cannot catch. CUDA allows it. So a queue
+  that is dropped lets go of its events before its stream, those of `Yard::ends` too. How often it crashed depended on what else ran.
+  What showed it for certain was a library before the driver's functions that counts such calls.
 - `hipFree` waits for all streams, and stops other threads that allocate meanwhile; `cuMemFree` may
   do so, too. Freeing on another thread was tried: with work always under way, one frame still took
   as long as all of the work. So a `Reclaimer` frees when nothing runs, and gives the memory to new

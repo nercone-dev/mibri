@@ -120,11 +120,16 @@ impl Subgroup {
         if has_it {
             return Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::Subgroup(op, value.id()))));
         }
-        // Such targets keep more digits of a half than others see of it (`Shuffle` rounds), so
-        // that each lane would get another sum. As `f32` it is the same for all.
-        if T::SCALAR == Scalar::F16 && Builder::with(|b| b.target().reductions.contains(&Scalar::F32)) {
+        // All lanes have to get the same, so each may only use what others see of its value. Of a
+        // half some targets keep more digits than that (`Shuffle` rounds), and a sum that is fused
+        // with a product does so, too.
+        if T::SCALAR == Scalar::F16 {
             return Self::reduce(op, value.cast::<f32>()).cast::<T>();
         }
+        Builder::precisely(|| Self::reduce_by_shuffles(op, value, size))
+    }
+
+    fn reduce_by_shuffles<T: Number>(op: SubgroupOp, value: Expr<T>, size: u32) -> Expr<T> {
         let combine = match op {
             SubgroupOp::Add | SubgroupOp::InclusiveAdd | SubgroupOp::ExclusiveAdd => BinaryOp::Add,
             SubgroupOp::Mul => BinaryOp::Mul,

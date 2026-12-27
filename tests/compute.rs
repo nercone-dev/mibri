@@ -605,6 +605,25 @@ fn lanes_agree_about_sums_of_halves() {
     });
 }
 
+#[kernel(workgroup = 64)]
+fn sums_of_products(values: &[f32], differences: &mut [f32]) {
+    let i = Global::id().x;
+    let sum = Subgroup::add(values[i] * 0.1);
+    differences[i] = Subgroup::max(sum) - Subgroup::min(sum);
+}
+
+/// The product may be a part of the sum, but then for every lane.
+#[test]
+fn lanes_agree_about_sums_of_products() {
+    Devices::each(|device| {
+        // (Most sums hide it.)
+        let values: Vec<f32> = (0..4096).map(|i| i as f32 * 0.37 + 0.01).collect();
+        let (values, differences) = (device.buffer_from(&values).unwrap(), device.buffer::<f32>(4096).unwrap());
+        device.run(sums_of_products(&values, &differences), 4096).unwrap();
+        assert_eq!(differences.read().unwrap(), [0.0; 4096]);
+    });
+}
+
 /// Copies of any bytes, right after a kernel and by themselves.
 #[test]
 fn copies_begin_and_end_at_any_byte() {

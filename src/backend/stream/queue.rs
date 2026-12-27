@@ -301,6 +301,9 @@ impl QueueObject for StreamQueue {
 
 impl Drop for StreamQueue {
     fn drop(&mut self) {
+        // HIP looks at the stream of an event that it is asked about, so none may outlive it.
+        Lock::get(&self.state).running.clear();
+        Lock::get(&self.reclaimer.yard.ends).remove(&(self.stream as usize));
         if let Ok(functions) = self.device.functions() {
             // SAFETY: the frontend waited for the work of the queue.
             unsafe { (functions.destroy_stream)(self.stream) };

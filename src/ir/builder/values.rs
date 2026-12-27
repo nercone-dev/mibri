@@ -123,6 +123,13 @@ impl Builder {
     /// where four lanes hold a square of pixels: bit 0 of the lane is x, bit 1
     /// is y.
     fn lane_derivative(&mut self, a: ValueID, bit: u32) -> ValueID {
+        let scalar = self.scalar(a);
+        if scalar == Scalar::F16 {
+            // (Some targets keep more digits of a half than its neighbour sees.)
+            let single = self.cast(a, Scalar::F32);
+            let derivative = self.lane_derivative(single, bit);
+            return self.cast(derivative, scalar);
+        }
         let lane = self.emit(Scalar::U32, Op::Builtin(Builtin::Lane));
         let bit = self.u32(bit);
         let zero = self.u32(0);
@@ -130,8 +137,9 @@ impl Builder {
         let other = self.shuffle(a, neighbour);
         let side = self.binary(BinaryOp::And, lane, bit);
         let first = self.compare(CompareOp::Eq, side, zero);
-        let forward = self.binary(BinaryOp::Sub, other, a);
-        let backward = self.binary(BinaryOp::Sub, a, other);
+        // Not fused with a product: where both lanes have the same, the derivative is zero.
+        let forward = self.emit(scalar, Op::Binary(BinaryOp::Sub, other, a));
+        let backward = self.emit(scalar, Op::Binary(BinaryOp::Sub, a, other));
         self.select(first, forward, backward)
     }
 

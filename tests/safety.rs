@@ -521,6 +521,10 @@ fn plain_exponential(pairs: &[Float2], out: &mut [f32]) {
 fn operations_that_a_target_lacks_are_errors() {
     const PAIRS: [(f32, f32); 6] = [(1.0, 0.75), (2.25, 1.0), (2.25, 9.75), (7.5, 2.0), (5.0, 3.0), (0.5, 0.375)];
     Devices::each(|device| {
+        // A build script refuses all kernels if there is one that the device can never run.
+        if std::env::var_os("MIBRI_TEST_RECORD").is_some() && device.info().backend != mibri::BackendKind::CPU {
+            return;
+        }
         let pairs = device.buffer_from(&PAIRS.map(|(x, y)| Float2::new(x, y))).unwrap();
         let check = |describe: fn(&Buffer<Float2>, &Buffer<f32>) -> Invocation, expected: fn(f32, f32) -> f32| {
             let out = device.buffer_from(&[0f32; PAIRS.len()]).unwrap();
@@ -840,6 +844,30 @@ fn the_host_waits_for_queues_that_go_away() {
             let found = values.read().unwrap();
             assert!(found.iter().all(|value| possible.contains(value)), "round {round}");
         }
+    });
+}
+
+/// Memory goes back to the driver when no work is left, and nobody asks a queue that is gone for that.
+#[test]
+fn memory_may_outlive_its_queue() {
+    Devices::each(|device| {
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let marks = device.buffer::<u32>(256).unwrap();
+                        let queue = device.queue(QueueKind::General).unwrap();
+                        let mut commands = queue.commands();
+                        commands.dispatch(mark(&marks), 256).unwrap();
+                        commands.submit().unwrap();
+                        drop(queue);
+                        assert_eq!(marks.read().unwrap(), [1; 256]);
+                        drop(marks);
+                        drop(device.buffer::<u32>(64).unwrap());
+                    }
+                });
+            }
+        });
     });
 }
 

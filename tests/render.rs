@@ -754,6 +754,31 @@ fn discarding_and_derivatives() {
 }
 
 #[fragment]
+fn level(#[input] _number: u32) -> Float4 {
+    let at = FragmentInput::position();
+    let half = (at.x as f16) * (0.1 as f16);
+    float4(Shader::ddx(at.y * 0.1), Shader::ddy(at.x * 0.1), Shader::ddy(half) as f32, 1.0)
+}
+
+/// Pixels that have the same value have a derivative of zero, also if it is a product.
+#[test]
+fn what_does_not_change_has_no_derivative() {
+    Devices::each(|device| {
+        let clip = corners([64, 64], &[[0.0, 0.0], [200.0, 0.0], [0.0, 200.0]], 0.0, 1.0);
+        let clip = device.buffer_from(&clip).unwrap();
+        let target = Picture::target(device, 64, 64);
+        let mut commands = device.commands();
+        commands
+            .render(&Targets::new(&target, BLACK), |pass| {
+                pass.draw(numbered(&clip), level(), DrawState::default(), 0..3, 0..1)
+            })
+            .unwrap();
+        commands.submit().unwrap();
+        Picture::read(&target).expect(|_, _| [0.0, 0.0, 0.0, 1.0], 0.0);
+    });
+}
+
+#[fragment]
 fn textured(texture: Texture2D, sampler: Sampler, scale: f32) -> Float4 {
     let at = FragmentInput::position();
     texture.sample(sampler, at.xy * scale)
