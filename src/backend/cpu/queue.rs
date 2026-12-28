@@ -7,7 +7,7 @@ use crate::backend::{Command, Failures, QueueObject};
 use crate::commands::Fence;
 use crate::device::Lock;
 use crate::error::{Error, Result};
-use crate::float::FloatMode;
+use crate::system::FloatMode;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;

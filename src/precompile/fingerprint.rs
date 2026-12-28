@@ -1,3 +1,5 @@
+//! Names of kernels, by their content.
+
 use super::Format;
 use crate::ir::Kernel;
 use std::fmt;

@@ -1,6 +1,6 @@
 //! How a device is opened.
 
-use crate::cache::FileCache;
+use crate::device::FileCache;
 use crate::engine::Engines;
 use crate::precompile::Precompiled;
 
@@ -93,7 +93,7 @@ impl DeviceOptions {
 
     #[cfg(target_vendor = "apple")]
     fn cores() -> Option<usize> {
-        crate::memory::System::number(c"hw.physicalcpu").map(|cores| cores as usize)
+        crate::system::System::number(c"hw.physicalcpu").map(|cores| cores as usize)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]

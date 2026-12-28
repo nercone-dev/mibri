@@ -1,3 +1,5 @@
+//! Windows.
+
 use crate::backend::SurfaceObject;
 use crate::device::{BackendKind, Device, DeviceOptions};
 use crate::error::{Error, Result};

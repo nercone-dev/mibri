@@ -3,7 +3,7 @@
 use super::memory::Freed;
 use crate::device::BackendKind;
 use crate::error::{Error, Result};
-use crate::library::Library;
+use crate::system::Library;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::sync::{PoisonError, RwLock};
 

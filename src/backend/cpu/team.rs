@@ -1,6 +1,7 @@
-use crate::atomic::AtomicU64;
+//! The threads that run kernels.
+
 use crate::device::Lock;
-use crate::float::FloatMode;
+use crate::system::{AtomicU64, FloatMode};
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};

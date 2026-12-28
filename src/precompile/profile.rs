@@ -1,3 +1,5 @@
+//! What decides how kernels are built for a device.
+
 use super::Format;
 use crate::compile::processor::{Processor, ProcessorProgram};
 use crate::compile::ptx::PTXWriter;

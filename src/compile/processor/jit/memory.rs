@@ -1,3 +1,5 @@
+//! Memory for machine code.
+
 use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider};
 use cranelift_module::ModuleResult;
 use std::ffi::{c_int, c_void};

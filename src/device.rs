@@ -1,9 +1,13 @@
+//! Devices, and what they give.
+
+mod cache;
 mod info;
 mod known;
 mod options;
 mod pool;
 mod programs;
 
+pub use cache::FileCache;
 pub use info::{BackendKind, DeviceInfo, DeviceKind, QueueKind};
 pub use options::DeviceOptions;
 
@@ -13,9 +17,9 @@ use crate::buffer::{Buffer, MemoryLocation};
 use crate::commands::{Activity, Commands, Fence, Queue};
 use crate::error::{Error, Result};
 use crate::kernel::Element;
-use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
 use crate::program::Invocation;
+use crate::system::MemoryStatus;
 use crate::texture::{Sampler, SamplerDescriptor, Texture, TextureDescriptor};
 use pool::Pool;
 use programs::Programs;

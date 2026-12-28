@@ -12,10 +12,10 @@ use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, QueueKin
 use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
-use crate::memory::MemoryStatus;
-#[cfg(target_vendor = "apple")]
-use crate::memory::System;
 use crate::precompile::{PrecompiledCode, Profile};
+use crate::system::MemoryStatus;
+#[cfg(target_vendor = "apple")]
+use crate::system::System;
 use queue::CPUQueue;
 use std::any::Any;
 use std::ptr::NonNull;

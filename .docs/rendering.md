@@ -12,7 +12,7 @@ or not at all for hidden ones, so that the result would differ between devices.
 
 ## The rasterizer
 
-CPU, CUDA and HIP have no rendering hardware that Mibri can reach. `raster.rs` draws with
+CPU, CUDA and HIP have no rendering hardware that Mibri can reach. `render/raster` draws with
 kernels, in the kernel language, so there is one rasterizer for the three. The shaders
 of the user are recorded into its kernels.
 
@@ -108,7 +108,7 @@ second, one order of magnitude below the hardware.
 
 ## Textures without hardware
 
-`TextureModel::Memory` devices keep texels in packed rows. `texels.rs` holds the code for
+`TextureModel::Memory` devices keep texels in packed rows. `texture/texels.rs` holds the code for
 formats, addressing, filtering and mip levels, in the kernel language. At the corner of a cube three faces meet, and the three texels there share the
 weight of the missing one, which is the mean that Vulkan recommends. The tests compare
 all backends with a reference on the host.

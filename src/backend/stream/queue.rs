@@ -1,9 +1,9 @@
 //! Streams, and events in them.
 
-use super::super::{Allocation, Command, GroupCount, QueueObject};
 use super::StreamProgram;
 use super::driver::{StreamDevice, StreamDriver, StreamFunctions};
 use super::memory::{Reclaimer, StreamAllocation};
+use crate::backend::{Allocation, Command, GroupCount, QueueObject};
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
 use crate::device::Lock;

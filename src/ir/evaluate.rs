@@ -1,3 +1,5 @@
+//! Operations on constants.
+
 use super::{BinaryOp, CompareOp, Constant, Scalar, UnaryOp};
 use half::f16;
 

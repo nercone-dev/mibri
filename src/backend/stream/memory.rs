@@ -1,8 +1,8 @@
 //! Memory, and when it is given back.
 
-use super::super::Allocation;
 use super::driver::{StreamDevice, StreamDriver};
 use super::queue::Event;
+use crate::backend::Allocation;
 use crate::buffer::MemoryLocation;
 use crate::device::Lock;
 use crate::error::{Error, Result};

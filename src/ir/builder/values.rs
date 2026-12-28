@@ -1,7 +1,7 @@
 //! Values, simplified while they are made.
 
-use super::super::*;
 use super::Builder;
+use crate::ir::*;
 
 impl Builder {
     pub fn constant(&mut self, constant: Constant) -> ValueID {

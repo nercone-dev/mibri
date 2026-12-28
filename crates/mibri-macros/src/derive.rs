@@ -1,214 +1,283 @@
-use crate::body::Swizzle;
-use proc_macro2::TokenStream;
+//! `#[derive(KernelType)]`.
+
+use crate::types::Swizzle;
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Error, Fields, Result};
+use syn::{Attribute, Data, DeriveInput, Error, Field, Fields, Result, Type, Visibility};
 
-pub fn expand(input: DeriveInput) -> Result<TokenStream> {
-    let name = &input.ident;
-    let fail = |message| Err(Error::new_spanned(name, message));
-    let Data::Struct(data) = &input.data else { return fail("only a structure can be a KernelType") };
-    let Fields::Named(fields) = &data.fields else { return fail("a KernelType needs named fields") };
-    if fields.named.is_empty() {
-        return fail("a KernelType needs a field");
-    }
-    if !input.generics.params.is_empty() {
-        return fail("a KernelType cannot be generic");
-    }
-    let (mut is_c, mut is_packed) = (false, false);
-    for attribute in input.attrs.iter().filter(|a| a.path().is_ident("repr")) {
-        attribute.parse_nested_meta(|meta| {
-            is_c |= meta.path.is_ident("C");
-            is_packed |= meta.path.is_ident("packed");
-            if meta.input.peek(syn::token::Paren) {
-                let size;
-                syn::parenthesized!(size in meta.input);
-                size.parse::<TokenStream>()?;
-            }
-            Ok(())
-        })?;
-    }
-    if is_packed {
-        return fail("a KernelType cannot be packed: devices need aligned fields");
-    }
-    if !is_c {
-        return fail("a KernelType must be `#[repr(C)]`: its layout is shared with the device");
-    }
-    let visibility = &input.vis;
-    let (value, place) = (format_ident!("{name}Value"), format_ident!("{name}Place"));
-    let field_names: Vec<_> = fields.named.iter().filter_map(|f| f.ident.as_ref()).collect();
-    let types: Vec<_> = fields.named.iter().map(|f| &f.ty).collect();
-    let field_visibilities: Vec<_> = fields.named.iter().map(|f| &f.vis).collect();
-    let converters: Vec<_> = field_names.iter().map(|f| format_ident!("__value_{f}")).collect();
-    // `value.x` is a call in a kernel, as for vectors, so fields with such
-    // names need the method too.
-    let component_like: Vec<_> = field_names
-        .iter()
-        .zip(&types)
-        .zip(&field_visibilities)
-        .filter(|((f, _), _)| Swizzle::of(f) != Swizzle::None)
-        .collect();
-    let accessors = component_like
-        .iter()
-        .map(|((f, ty), vis)| quote!(#vis fn #f(self) -> <#ty as ::mibri::kernel::KernelType>::Value { self.#f }));
-    let place_accessors = component_like
-        .iter()
-        .map(|((f, ty), vis)| quote!(#vis fn #f(self) -> <#ty as ::mibri::kernel::KernelType>::Place { self.#f }));
-    let value_doc = format!("A [`{name}`] inside a kernel.");
-    let place_doc = format!("A variable or buffer element of the type [`{name}`] inside a kernel.");
-    Ok(quote! {
-        #[doc = #value_doc]
-        #[allow(missing_docs)]
-        #[derive(Clone, Copy, Debug)]
-        #visibility struct #value {
-            #(#field_visibilities #field_names: <#types as ::mibri::kernel::KernelType>::Value,)*
+/// A structure that kernels compute with.
+pub struct Structure {
+    visibility: Visibility,
+    name: Ident,
+    /// The structure of its values, and that of its places.
+    value: Ident,
+    place: Ident,
+    // One of each for every field, in order.
+    fields: Vec<Field>,
+    names: Vec<Ident>,
+    types: Vec<Type>,
+    /// The functions that make a value of a field.
+    converters: Vec<Ident>,
+}
+
+impl Structure {
+    pub fn new(input: DeriveInput) -> Result<Self> {
+        let name = input.ident;
+        let fail = |message| Err(Error::new_spanned(&name, message));
+        let Data::Struct(data) = input.data else { return fail("only a structure can be a KernelType") };
+        let Fields::Named(fields) = data.fields else { return fail("a KernelType needs named fields") };
+        if fields.named.is_empty() {
+            return fail("a KernelType needs a field");
         }
-
-        #[doc = #place_doc]
-        #[allow(missing_docs)]
-        #[derive(Clone, Copy, Debug)]
-        #visibility struct #place {
-            #(#field_visibilities #field_names: <#types as ::mibri::kernel::KernelType>::Place,)*
-            #[doc(hidden)]
-            __base: ::mibri::kernel::BaseOf<#name>,
+        if !input.generics.params.is_empty() {
+            return fail("a KernelType cannot be generic");
         }
+        let (is_c, is_packed) = Self::layout_of(&input.attrs)?;
+        if is_packed {
+            return fail("a KernelType cannot be packed: devices need aligned fields");
+        }
+        if !is_c {
+            return fail("a KernelType must be `#[repr(C)]`: its layout is shared with the device");
+        }
+        let fields: Vec<_> = fields.named.into_iter().collect();
+        let names: Vec<_> = fields.iter().filter_map(|field| field.ident.clone()).collect();
+        Ok(Self {
+            visibility: input.vis,
+            value: format_ident!("{name}Value"),
+            place: format_ident!("{name}Place"),
+            types: fields.iter().map(|field| field.ty.clone()).collect(),
+            converters: names.iter().map(|name| format_ident!("__value_{name}")).collect(),
+            name,
+            fields,
+            names,
+        })
+    }
 
-        #[allow(dead_code, missing_docs)]
-        impl #value { #(#accessors)* }
-
-        #[allow(dead_code, missing_docs)]
-        impl #place { #(#place_accessors)* }
-
-        #[allow(dead_code)]
-        impl #name {
-            #(
-                #[doc(hidden)]
-                #visibility fn #converters(
-                    value: impl ::mibri::kernel::IntoValue<#types>,
-                ) -> <#types as ::mibri::kernel::KernelType>::Value {
-                    value.into_value()
+    /// Whether the structure is `repr(C)`, and whether it is packed.
+    fn layout_of(attributes: &[Attribute]) -> Result<(bool, bool)> {
+        let (mut is_c, mut is_packed) = (false, false);
+        for attribute in attributes.iter().filter(|a| a.path().is_ident("repr")) {
+            attribute.parse_nested_meta(|meta| {
+                is_c |= meta.path.is_ident("C");
+                is_packed |= meta.path.is_ident("packed");
+                if meta.input.peek(syn::token::Paren) {
+                    let size;
+                    syn::parenthesized!(size in meta.input);
+                    size.parse::<TokenStream>()?;
                 }
-            )*
+                Ok(())
+            })?;
         }
+        Ok((is_c, is_packed))
+    }
 
-        // (Always so if the host has 64 bits.)
-        const _: () = assert!(
-            ::core::mem::size_of::<#name>() as u32
-                % <#name as ::mibri::kernel::KernelType>::ALIGN == 0
-                #(&& ::core::mem::offset_of!(#name, #field_names) as u32
-                    % <#types as ::mibri::kernel::KernelType>::ALIGN == 0)*,
-            "devices need every field of a KernelType at a multiple of its size, and this processor does not: \
-             put larger fields first, and fill the end",
-        );
+    pub fn expand(&self) -> TokenStream {
+        let parts =
+            [self.companions(), self.accessors(), self.conversions(), self.layout(), self.kernel_type(), self.traits()];
+        quote!(#(#parts)*)
+    }
 
-        const _: () = assert!(
-            0 #(+ ::core::mem::size_of::<#types>())* == ::core::mem::size_of::<#name>(),
-            "a KernelType cannot have padding: reorder its fields or add one for the gap",
-        );
+    /// What stands for the structure inside a kernel: its values and its places.
+    fn companions(&self) -> TokenStream {
+        let Self { visibility, name, value, place, names, types, .. } = self;
+        let visibilities: Vec<_> = self.fields.iter().map(|field| &field.vis).collect();
+        let value_doc = format!("A [`{name}`] inside a kernel.");
+        let place_doc = format!("A variable or buffer element of the type [`{name}`] inside a kernel.");
+        quote! {
+            #[doc = #value_doc]
+            #[allow(missing_docs)]
+            #[derive(Clone, Copy, Debug)]
+            #visibility struct #value {
+                #(#visibilities #names: <#types as ::mibri::kernel::KernelType>::Value,)*
+            }
 
-        // SAFETY: `repr(C)`, every field is plain data (checked below) and
-        // there is no padding (checked above).
-        unsafe impl ::mibri::bytemuck::Zeroable for #name {}
-        // SAFETY: as above.
-        unsafe impl ::mibri::bytemuck::Pod for #name {}
+            #[doc = #place_doc]
+            #[allow(missing_docs)]
+            #[derive(Clone, Copy, Debug)]
+            #visibility struct #place {
+                #(#visibilities #names: <#types as ::mibri::kernel::KernelType>::Place,)*
+                #[doc(hidden)]
+                __base: ::mibri::kernel::BaseOf<#name>,
+            }
+        }
+    }
 
-        const _: fn() = || {
-            fn is_plain<T: ::mibri::bytemuck::Pod>() {}
-            #(is_plain::<#types>();)*
+    /// `value.x` is a call in a kernel, as for vectors, so fields with such
+    /// names need the method too.
+    fn accessors(&self) -> TokenStream {
+        let Self { value, place, .. } = self;
+        let is_component = |field: &&Field| field.ident.as_ref().is_some_and(|name| Swizzle::of(name) != Swizzle::None);
+        let fields: Vec<_> = self.fields.iter().filter(is_component).collect();
+        let method = |result: &str| {
+            let result = format_ident!("{result}");
+            let methods = fields.iter().map(move |Field { vis, ident, ty, .. }| {
+                quote!(#vis fn #ident(self) -> <#ty as ::mibri::kernel::KernelType>::#result { self.#ident })
+            });
+            quote!(#(#methods)*)
         };
+        let (values, places) = (method("Value"), method("Place"));
+        quote! {
+            #[allow(dead_code, missing_docs)]
+            impl #value { #values }
 
-        // SAFETY: the leaves are those of the fields, in their order, which
-        // lie where `repr(C)` puts them.
-        unsafe impl ::mibri::kernel::KernelType for #name {
-            const ALIGN: u32 = {
-                let mut most = 1;
+            #[allow(dead_code, missing_docs)]
+            impl #place { #places }
+        }
+    }
+
+    /// What the translation of `Name { field: value }` calls for each field.
+    fn conversions(&self) -> TokenStream {
+        let Self { visibility, name, types, converters, .. } = self;
+        quote! {
+            #[allow(dead_code)]
+            impl #name {
                 #(
-                    if <#types as ::mibri::kernel::KernelType>::ALIGN > most {
-                        most = <#types as ::mibri::kernel::KernelType>::ALIGN;
+                    #[doc(hidden)]
+                    #visibility fn #converters(
+                        value: impl ::mibri::kernel::IntoValue<#types>,
+                    ) -> <#types as ::mibri::kernel::KernelType>::Value {
+                        value.into_value()
                     }
                 )*
-                most
+            }
+        }
+    }
+
+    /// Checks of what the host makes of the structure.
+    fn layout(&self) -> TokenStream {
+        let Self { name, names, types, .. } = self;
+        quote! {
+            // (Always so if the host has 64 bits.)
+            const _: () = assert!(
+                ::core::mem::size_of::<#name>() as u32
+                    % <#name as ::mibri::kernel::KernelType>::ALIGN == 0
+                    #(&& ::core::mem::offset_of!(#name, #names) as u32
+                        % <#types as ::mibri::kernel::KernelType>::ALIGN == 0)*,
+                "devices need every field of a KernelType at a multiple of its size, and this processor does not: \
+                 put larger fields first, and fill the end",
+            );
+
+            const _: () = assert!(
+                0 #(+ ::core::mem::size_of::<#types>())* == ::core::mem::size_of::<#name>(),
+                "a KernelType cannot have padding: reorder its fields or add one for the gap",
+            );
+
+            // SAFETY: `repr(C)`, every field is plain data (checked below) and
+            // there is no padding (checked above).
+            unsafe impl ::mibri::bytemuck::Zeroable for #name {}
+            // SAFETY: as above.
+            unsafe impl ::mibri::bytemuck::Pod for #name {}
+
+            const _: fn() = || {
+                fn is_plain<T: ::mibri::bytemuck::Pod>() {}
+                #(is_plain::<#types>();)*
             };
+        }
+    }
 
-            type Value = #value;
-            type Place = #place;
+    fn kernel_type(&self) -> TokenStream {
+        let Self { name, value, place, names, types, converters, .. } = self;
+        quote! {
+            // SAFETY: the leaves are those of the fields, in their order, which
+            // lie where `repr(C)` puts them.
+            unsafe impl ::mibri::kernel::KernelType for #name {
+                const ALIGN: u32 = {
+                    let mut most = 1;
+                    #(
+                        if <#types as ::mibri::kernel::KernelType>::ALIGN > most {
+                            most = <#types as ::mibri::kernel::KernelType>::ALIGN;
+                        }
+                    )*
+                    most
+                };
 
-            fn leaves(offset: u32, out: &mut ::std::vec::Vec<::mibri::kernel::Leaf>) {
-                #(
-                    <#types as ::mibri::kernel::KernelType>::leaves(
-                        offset + ::core::mem::offset_of!(#name, #field_names) as u32,
-                        out,
-                    );
-                )*
-            }
+                type Value = #value;
+                type Place = #place;
 
-            unsafe fn from_leaves(__leaves: &[::mibri::ir::ValueID]) -> #value {
-                let mut __rest = __leaves;
-                #(
-                    let (__first, __others) =
-                        __rest.split_at(<#types as ::mibri::kernel::KernelType>::leaf_count());
-                    // SAFETY: these are the leaves of the field.
-                    let #converters = unsafe { <#types as ::mibri::kernel::KernelType>::from_leaves(__first) };
-                    __rest = __others;
-                )*
-                let _ = __rest;
-                #value { #(#field_names: #converters),* }
-            }
+                fn leaves(offset: u32, out: &mut ::std::vec::Vec<::mibri::kernel::Leaf>) {
+                    #(
+                        <#types as ::mibri::kernel::KernelType>::leaves(
+                            offset + ::core::mem::offset_of!(#name, #names) as u32,
+                            out,
+                        );
+                    )*
+                }
 
-            fn to_leaves(value: &#value, out: &mut ::std::vec::Vec<::mibri::ir::ValueID>) {
-                #(<#types as ::mibri::kernel::KernelType>::to_leaves(&value.#field_names, out);)*
-            }
+                unsafe fn from_leaves(__leaves: &[::mibri::ir::ValueID]) -> #value {
+                    let mut __rest = __leaves;
+                    #(
+                        let (__first, __others) =
+                            __rest.split_at(<#types as ::mibri::kernel::KernelType>::leaf_count());
+                        // SAFETY: these are the leaves of the field.
+                        let #converters = unsafe { <#types as ::mibri::kernel::KernelType>::from_leaves(__first) };
+                        __rest = __others;
+                    )*
+                    let _ = __rest;
+                    #value { #(#names: #converters),* }
+                }
 
-            unsafe fn place(__base: ::mibri::kernel::PlaceBase) -> #place {
-                let mut __leaf = 0;
-                #(
-                    // SAFETY: the fields are parts of the structure.
-                    let #converters = unsafe {
-                        <#types as ::mibri::kernel::KernelType>::place(
-                            __base.part(__leaf, ::core::mem::offset_of!(#name, #field_names) as u32),
-                        )
-                    };
-                    __leaf += <#types as ::mibri::kernel::KernelType>::leaf_count();
-                )*
-                let _ = __leaf;
-                // SAFETY: passed on to the caller.
-                let __base = unsafe { ::mibri::kernel::BaseOf::new(__base) };
-                #place { #(#field_names: #converters,)* __base }
-            }
+                fn to_leaves(value: &#value, out: &mut ::std::vec::Vec<::mibri::ir::ValueID>) {
+                    #(<#types as ::mibri::kernel::KernelType>::to_leaves(&value.#names, out);)*
+                }
 
-            fn constant(self) -> #value {
-                #value { #(#field_names: ::mibri::kernel::KernelType::constant(self.#field_names)),* }
+                unsafe fn place(__base: ::mibri::kernel::PlaceBase) -> #place {
+                    let mut __leaf = 0;
+                    #(
+                        // SAFETY: the fields are parts of the structure.
+                        let #converters = unsafe {
+                            <#types as ::mibri::kernel::KernelType>::place(
+                                __base.part(__leaf, ::core::mem::offset_of!(#name, #names) as u32),
+                            )
+                        };
+                        __leaf += <#types as ::mibri::kernel::KernelType>::leaf_count();
+                    )*
+                    let _ = __leaf;
+                    // SAFETY: passed on to the caller.
+                    let __base = unsafe { ::mibri::kernel::BaseOf::new(__base) };
+                    #place { #(#names: #converters,)* __base }
+                }
+
+                fn constant(self) -> #value {
+                    #value { #(#names: ::mibri::kernel::KernelType::constant(self.#names)),* }
+                }
             }
         }
+    }
 
-        // SAFETY: places are only made by `KernelType::place`.
-        unsafe impl ::mibri::kernel::Variable for #place {
-            type Type = #name;
+    /// The other traits of the structure and its companions.
+    fn traits(&self) -> TokenStream {
+        let Self { name, value, place, .. } = self;
+        quote! {
+            // SAFETY: places are only made by `KernelType::place`.
+            unsafe impl ::mibri::kernel::Variable for #place {
+                type Type = #name;
 
-            fn base(&self) -> ::mibri::kernel::PlaceBase {
-                self.__base.get()
+                fn base(&self) -> ::mibri::kernel::PlaceBase {
+                    self.__base.get()
+                }
+            }
+
+            impl ::mibri::kernel::IntoValue<#name> for #value {
+                fn into_value(self) -> #value {
+                    self
+                }
+            }
+
+            impl ::mibri::kernel::Staged for #value {
+                type Type = #name;
+
+                fn stage(self) -> #value {
+                    self
+                }
+            }
+
+            impl ::mibri::kernel::Argument for #name {
+                type Host<'a> = Self;
+
+                fn bind(host: Self, invocation: &mut ::mibri::Invocation) {
+                    invocation.data(&host);
+                }
             }
         }
-
-        impl ::mibri::kernel::IntoValue<#name> for #value {
-            fn into_value(self) -> #value {
-                self
-            }
-        }
-
-        impl ::mibri::kernel::Staged for #value {
-            type Type = #name;
-
-            fn stage(self) -> #value {
-                self
-            }
-        }
-
-        impl ::mibri::kernel::Argument for #name {
-            type Host<'a> = Self;
-
-            fn bind(host: Self, invocation: &mut ::mibri::Invocation) {
-                invocation.data(&host);
-            }
-        }
-    })
+    }
 }

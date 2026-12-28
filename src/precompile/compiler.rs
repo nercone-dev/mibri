@@ -1,3 +1,5 @@
+//! Finds and compiles the kernels of a program.
+
 use super::{Fingerprint, Format, Profile};
 use crate::backend::Backend;
 use crate::backend::idle::IdleBackend;

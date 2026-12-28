@@ -1,11 +1,12 @@
+//! Records kernels.
+
 mod target;
 mod values;
 
 pub use target::{HalfCast, Target, TextureModel, TileShape};
 
 use super::*;
-use crate::atomic::AtomicU64;
-use crate::float::FloatMode;
+use crate::system::{AtomicU64, FloatMode};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;

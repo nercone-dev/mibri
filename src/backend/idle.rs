@@ -3,15 +3,14 @@
 
 use super::host::HostAllocation;
 use super::{Allocation, Backend, Command, Program, QueueObject, SamplerObject, TextureObject};
-use crate::atomic::AtomicU64;
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
 use crate::device::{DeviceInfo, Lock, QueueKind};
 use crate::error::Result;
 use crate::ir::{Kernel, Target};
-use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
 use crate::render::PipelineState;
+use crate::system::{AtomicU64, MemoryStatus};
 use crate::texture::{SamplerDescriptor, TextureDescriptor};
 use std::any::Any;
 use std::ptr::NonNull;

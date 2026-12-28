@@ -1,4 +1,8 @@
-use super::{Context, MetalQueue, MetalTexture};
+//! A window's layer.
+
+use super::context::Context;
+use super::queue::MetalQueue;
+use super::texture::MetalTexture;
 use crate::TextureFormat;
 use crate::backend::{QueueObject, SurfaceObject, TextureObject};
 use crate::error::{Error, Result};
@@ -100,7 +104,7 @@ impl SurfaceObject for MetalSurface {
             // help: nobody sees the window.
             let drawable = self.drawable.insert(self.layer.nextDrawable().ok_or(Error::Timeout)?);
             let texture = drawable.texture();
-            Ok(Some(Arc::new(MetalTexture { texture, _view: None, place: None }) as Arc<dyn TextureObject>))
+            Ok(Some(Arc::new(MetalTexture::of_image(texture)) as Arc<dyn TextureObject>))
         })
     }
 

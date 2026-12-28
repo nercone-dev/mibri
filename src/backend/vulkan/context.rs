@@ -1,4 +1,7 @@
+//! The device, and what the parts of the backend share.
+
 mod abilities;
+mod features;
 mod instance;
 
 pub use abilities::Abilities;
@@ -10,11 +13,10 @@ use crate::compile::spirv::SPIRVWriter;
 use crate::device::{BackendKind, DeviceOptions, Lock, QueueKind};
 use crate::engine::Supply;
 use crate::error::{Error, Result};
-use crate::memory::MemoryStatus;
 use crate::precompile::Format;
-use abilities::{Family, Later, ShaderFMAFeatures, UnifiedLayoutsFeatures};
+use crate::system::MemoryStatus;
 use ash::vk;
-use std::ffi::{CStr, c_void};
+use features::Features;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -23,6 +25,14 @@ use std::sync::{Arc, Mutex, RwLock};
 pub enum Resident {
     Buffer(vk::Buffer),
     Image(vk::Image),
+}
+
+/// The queues of a kind.
+struct Family {
+    index: u32,
+    queues: Vec<Arc<Mutex<vk::Queue>>>,
+    next: AtomicUsize,
+    copies_texels: bool,
 }
 
 /// An open device.
@@ -140,104 +150,7 @@ impl Context {
                         .queue_priorities(&priorities[..count(*family) as usize])
                 })
                 .collect();
-            let (info, options) = (&abilities.info, &abilities.options);
-            let core = vk::PhysicalDeviceFeatures::default()
-                .shader_int64(true)
-                .shader_int16(true)
-                .shader_float64(info.float64)
-                .shader_storage_image_read_without_format(true)
-                .shader_storage_image_write_without_format(true)
-                .shader_sampled_image_array_dynamic_indexing(true)
-                .shader_storage_image_array_dynamic_indexing(true)
-                .draw_indirect_first_instance(info.indirect_draws)
-                .multi_draw_indirect(abilities.draws_at_once > 1)
-                .full_draw_index_uint32(abilities.full_indices);
-            let mut v11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
-            let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
-                .shader_int8(true)
-                .shader_float16(info.float16)
-                .storage_buffer8_bit_access(true)
-                .buffer_device_address(true)
-                .timeline_semaphore(true)
-                .runtime_descriptor_array(true)
-                .shader_sampled_image_array_non_uniform_indexing(true)
-                .shader_storage_image_array_non_uniform_indexing(true)
-                .descriptor_binding_partially_bound(true)
-                .descriptor_binding_update_unused_while_pending(true)
-                .descriptor_binding_sampled_image_update_after_bind(true)
-                .descriptor_binding_storage_image_update_after_bind(true)
-                .shader_subgroup_extended_types(true)
-                .shader_buffer_int64_atomics(info.atomic64)
-                .shader_shared_int64_atomics(info.atomic64)
-                .vulkan_memory_model(!abilities.target.tiles.is_empty())
-                .vulkan_memory_model_device_scope(!abilities.target.tiles.is_empty());
-            let mut later = Later::default();
-            later.synchronization = later.synchronization.synchronization2(true);
-            later.rendering = later.rendering.dynamic_rendering(true);
-            later.subgroups = later.subgroups.subgroup_size_control(true).compute_full_subgroups(true);
-            later.dot_products = later.dot_products.shader_integer_dot_product(true);
-            later.demotion = later.demotion.shader_demote_to_helper_invocation(true);
-            later.maintenance = later.maintenance.maintenance4(true);
-            let mut atomics = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
-                .shader_buffer_float32_atomic_add(abilities.float_atomics[0])
-                .shader_shared_float32_atomics(abilities.float_atomics[1])
-                .shader_shared_float32_atomic_add(abilities.float_atomics[1]);
-            let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
-            let mut reconvergence =
-                vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
-            let mut fma = ShaderFMAFeatures::default();
-            [fma.float16, fma.float32, fma.float64] = options.fma.map(vk::Bool32::from);
-            let mut unified = UnifiedLayoutsFeatures::default();
-            unified.layouts = vk::TRUE;
-            #[cfg(feature = "surface")]
-            let mut fences = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
-            let mut extensions = abilities.extensions.clone();
-            if abilities.target.tiles.is_empty() {
-                extensions.remove(Abilities::MATRIX);
-            }
-            if !options.maximal_reconvergence {
-                extensions.remove(Abilities::RECONVERGENCE);
-            }
-            let names: Vec<_> = extensions.iter().map(|name| name.as_ptr()).collect();
-            let mut create = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .enabled_extension_names(&names)
-                .enabled_features(&core)
-                .push_next(&mut v11)
-                .push_next(&mut v12)
-                .push_next(&mut later.synchronization)
-                .push_next(&mut later.rendering)
-                .push_next(&mut later.subgroups)
-                .push_next(&mut later.demotion);
-            if options.dot_products {
-                create = create.push_next(&mut later.dot_products);
-            }
-            if abilities.has_maintenance {
-                create = create.push_next(&mut later.maintenance);
-            }
-            if extensions.contains(Abilities::FLOAT_ATOMICS) {
-                create = create.push_next(&mut atomics);
-            }
-            if extensions.contains(Abilities::MATRIX) {
-                create = create.push_next(&mut matrix);
-            }
-            if extensions.contains(Abilities::RECONVERGENCE) {
-                create = create.push_next(&mut reconvergence);
-            }
-            if extensions.contains(Abilities::FMA) {
-                create = create.push_next(&mut fma);
-            }
-            if abilities.unifies_layouts {
-                create = create.push_next(&mut unified);
-            }
-            #[cfg(feature = "surface")]
-            if abilities.tells_shown {
-                create = create.push_next(&mut fences);
-            }
-            let mut device = functions.create_device(physical, &create, None).map_err(Self::error)?;
-            if !abilities.is_1_3 {
-                device = Self::with_extensions(functions, &device);
-            }
+            let device = Features::used(&abilities).open(functions, physical, &abilities, &queues)?;
             let families = families.iter().map(|family| Family {
                 index: *family,
                 queues: (0..count(*family))
@@ -270,24 +183,6 @@ impl Context {
             context.fill()?;
             Ok(Arc::new(context))
         }
-    }
-
-    /// The functions of a device of Vulkan 1.2, with those that only extensions
-    /// have under the names that 1.3 gave them.
-    ///
-    /// # Safety
-    ///
-    /// The device has the extensions.
-    unsafe fn with_extensions(functions: &ash::Instance, device: &ash::Device) -> ash::Device {
-        let find = |name: &CStr| {
-            let renamed = Later::FUNCTIONS.iter().find(|(new, _)| *new == name);
-            let name = renamed.map_or(name, |(_, old)| *old);
-            // SAFETY: the device is valid.
-            let function = unsafe { functions.get_device_proc_addr(device.handle(), name.as_ptr()) };
-            function.map_or(std::ptr::null(), |function| function as *const c_void)
-        };
-        // SAFETY: these are functions of the device.
-        unsafe { ash::Device::load_with(find, device.handle()) }
     }
 
     /// Descriptors change while work runs that uses others of the set.

@@ -1,7 +1,7 @@
 //! Operations that compute a value from others.
 
-use super::super::super::analysis::Shape;
 use super::{Data, RustWriter};
+use crate::compile::processor::analysis::Shape;
 use crate::ir::*;
 
 impl<'a> RustWriter<'a> {

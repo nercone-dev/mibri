@@ -1,3 +1,5 @@
+//! Makes a function of a kernel, with Cranelift.
+
 mod arithmetic;
 mod atomic;
 mod control;
@@ -8,11 +10,11 @@ mod memory;
 mod subgroup;
 mod values;
 
-use super::super::Frame;
-use super::super::analysis::{Analysis, Shape};
-use super::super::tile::ProcessorTile;
-use super::super::uses::{Span, Uses};
 use super::JITCode;
+use crate::compile::processor::Frame;
+use crate::compile::processor::analysis::{Analysis, Shape};
+use crate::compile::processor::tile::ProcessorTile;
+use crate::compile::processor::uses::{Span, Uses};
 use crate::ir::*;
 use cranelift_codegen::ir::{Block as Label, Endianness, InstBuilder, MemFlagsData, StackSlot, Type, Value, types};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
@@ -91,12 +93,6 @@ pub(super) struct Emitter<'a, 'b> {
     /// Where shuffles look for the lanes of a value.
     lookup: Option<StackSlot>,
 }
-
-/// Where lanes that must not touch memory read instead.
-#[repr(align(64))]
-struct Nothing([u8; 64]);
-
-static NOTHING: Nothing = Nothing([0; 64]);
 
 /// Gets rid of the difference between a value of a uniform and of a varying
 /// type while operations are emitted.

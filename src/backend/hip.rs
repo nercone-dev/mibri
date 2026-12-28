@@ -2,14 +2,13 @@
 
 use super::Backend;
 use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
-use crate::cache::FileCache;
 use crate::compile::c::CWriter;
-use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
+use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, FileCache};
 use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
-use crate::library::Library;
 use crate::precompile::{Format, PrecompiledCode, Profile};
+use crate::system::Library;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::{Arc, OnceLock};

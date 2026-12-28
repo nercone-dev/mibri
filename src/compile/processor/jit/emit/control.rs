@@ -1,9 +1,9 @@
 //! Statements, and the ways that lanes take through them.
 
-use super::super::super::analysis::{Analysis, Shape};
-use super::super::super::tile::ProcessorTile;
 use super::host::Host;
 use super::{Data, Emitter, Loop, Next};
+use crate::compile::processor::analysis::{Analysis, Shape};
+use crate::compile::processor::tile::ProcessorTile;
 use crate::ir::*;
 use cranelift_codegen::ir::{Block as Label, InstBuilder, types};
 use cranelift_frontend::Variable;

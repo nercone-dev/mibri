@@ -1,3 +1,5 @@
+//! What can go wrong.
+
 use crate::device::BackendKind;
 use std::fmt;
 

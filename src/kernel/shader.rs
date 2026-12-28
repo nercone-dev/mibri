@@ -1,10 +1,10 @@
+//! What only shaders can do.
+
 use super::{
-    Argument, Expr, Float4, Flow, IntoValue, KernelType, Merge, Number, Place, PlaceRoot, Real, Staged, Variable,
-    Vector,
+    Argument, Expr, Float4, Flow, IntoValue, KernelType, Merge, Number, Place, PlaceRoot, Real, Staged, Value,
+    Variable, Vector,
 };
 use crate::ir::{Builder, Builtin, LocalID, Op, Scalar, Stage, Statement, UnaryOp, Varying};
-
-type Value<T> = <T as KernelType>::Value;
 
 /// What vertex shaders know about the vertex.
 #[derive(Debug)]

@@ -1,5 +1,7 @@
-use super::super::scalar::{Convert, Float, Half, Integer, Number, Word};
+//! Steps that compute rows from others.
+
 use super::{Compute, Interpreter, Registers, Slot};
+use crate::compile::processor::scalar::{Convert, Float, Half, Integer, Number, Word};
 use crate::ir::{BinaryOp, CompareOp, Constant, Scalar, SubgroupOp, UnaryOp};
 
 /// Writes a function that computes a row from others, lane by lane. If `$same`

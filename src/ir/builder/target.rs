@@ -1,7 +1,7 @@
 //! What kernels are built for.
 
-use super::super::*;
 use crate::device::BackendKind;
+use crate::ir::*;
 
 /// How kernels reach textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

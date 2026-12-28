@@ -1,9 +1,10 @@
 //! Operations that compute a value from others.
 
-use super::super::super::analysis::Shape;
-use super::super::super::{Frame, JITCode};
 use super::host::Host;
 use super::{Data, Emitter, Width};
+use crate::compile::processor::Frame;
+use crate::compile::processor::analysis::Shape;
+use crate::compile::processor::jit::JITCode;
 use crate::ir::*;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::V128Imm;

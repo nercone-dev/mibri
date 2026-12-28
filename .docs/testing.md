@@ -6,18 +6,19 @@ may use only one engine (`Engines::only`), so that none hides the failure of ano
 
 `tests/precompiled.sh` tests kernels that are compiled ahead, for the CPU and for GPUs: it notes the kernels of
 all tests (`MIBRI_TEST_RECORD`), compiles them into the tests (`--cfg mibri_precompiled`), and runs these again. Devices are
-then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is not found fails. A change of `RustWriter`, `lanes.rs`,
-`vectors.rs` or `scalar.rs` has to be tested this way: `cargo test` alone does not compile what they give.
+then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is not found fails. A change of `RustWriter`, `lanes`,
+`vectors` or `scalar.rs` has to be tested this way: `cargo test` alone does not compile what they give.
 
 | File | Subject |
 |---|---|
-| `tests/scalars.rs` | Arithmetic and conversions of every type, against Rust's own |
-| `tests/compute.rs` | Control flow, workgroups, atomics, structures, queues, errors |
+| `tests/scalars/` | Arithmetic and conversions of every type, against Rust's own |
+| `tests/compute.rs` | Control flow, workgroups, atomics, structures, errors |
+| `tests/queues.rs` | Order and concurrency of work, and threads that wait for it |
 | `tests/plans.rs` | Cross-queue waits, simultaneous submissions, replay of kernels, scans, transfers and render passes |
 | `tests/loops.rs` | Indices at and beyond the ends of buffers, in loops of every kind, and small workgroups |
 | `tests/nests.rs` | Random loops inside of each other, against the interpreter. `MIBRI_TEST_SEEDS=<first>,<count>` tries others |
 | `tests/textures.rs` | Formats, sampling, storage, handles |
-| `tests/render.rs` | Coverage, interpolation, depth, blending, multisampling |
+| `tests/render/` | Coverage, interpolation, depth, blending, multisampling |
 | `tests/algorithms.rs` | `mibri::algorithm`, against simple code on the host |
 | `tests/language.rs` | What the macros make of Rust's syntax, and corners of the types |
 | `tests/safety.rs` | Mistakes in safe code give errors or defined results |
@@ -25,8 +26,11 @@ then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is 
 | `tests/engines.rs` | Which engine a device takes, and that it takes no other |
 | `tests/precompile.rs` | Build scripts find the kernels that devices ask for |
 | `tests/pointers.rs` | Pointers of processors that lead to any address |
-| `tests/random.rs` | Random kernels, against a simple interpreter of the representation |
+| `tests/random/` | Random kernels, against a simple interpreter of the representation |
 | Documentation | Every example of `README.md` and `docs/` |
+
+Each file or directory here is one test program, whose name `cargo test --test <name>` takes. In a directory, `main.rs` has what the
+files beside it share. `tests/common` opens the devices for all of them.
 
 Tests state what the documentation or a specification promises (Rust's `as`, IEEE 754, the
 rasterization rules of Vulkan), and not what a backend happens to do. Where a specification
@@ -71,7 +75,7 @@ ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through N
 
 The tests in `src/backend/vulkan/surface.rs` show pictures without a window (`VK_EXT_headless_surface`, which Mesa's drivers have). `cargo test --lib` runs them
 with the validation layers, whose messages only show with `-- --nocapture`. `cargo run -p window -- <backend> <frames>` checks real windows, and
-`cargo run --release -p benchmark` speed: all of it, or only `matrices`, `many` (small pieces of work) or `plans` (recording and replay). `MIBRI_BACKEND` chooses the backend there, too.
+`cargo run --release -p benchmark` speed: all of it, or only `basics`, `workloads`, `video`, `matrices`, `many` (small pieces of work), `plans` (recording and replay) or `triangles`. `MIBRI_BACKEND` chooses the backend there, too.
 
 The version for x86-64 without AVX2 needs a processor without it: `qemu-x86_64 -cpu Nehalem`.
 
@@ -123,7 +127,7 @@ and all gave the right results. The log of that day has `ring gfx_0.0.0 timeout`
 did not answer, as in [ROCm's report](https://github.com/ROCm/rocm-systems/issues/17484). Why it did not is not known. `amdgpu` resets the GPU after two seconds without
 progress (`lockup_timeout`).
 
-`tests/random.rs` keeps such a comparison: the same kernels in every run, 200 of each kind on the CPU, and only 20 on a GPU, where
+`tests/random` keeps such a comparison: the same kernels in every run, 200 of each kind on the CPU, and only 20 on a GPU, where
 each has to be compiled. A failure names its seed. More seeds are worth a run after a change of the optimizer or a translator: raise the
 numbers in `Trial::run_all`. Its interpreter must not use Mibri's arithmetic. To see that it notices mistakes, change one operation of
 the interpreter at a time, with a time limit for each run: a wrong subtraction makes loops that never end.
@@ -186,4 +190,4 @@ Compare with a program that does the same with nothing but Metal or Vulkan, and 
   The sum over a subgroup with missing lanes was one of 32.
 - Kernels that write a constant pass with broken indices. Results depend on the index.
 - Rounding differs most in places nobody looks at: halves of `f16`, `f32` to `u64`, `-0.0`.
-  `tests/scalars.rs` goes through such values for every pair of types.
+  `tests/scalars` goes through such values for every pair of types.

@@ -1,3 +1,5 @@
+//! Kernels with their arguments.
+
 mod arguments;
 
 use crate::backend::{Allocation, Resource};

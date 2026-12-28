@@ -1,7 +1,7 @@
 //! Random loops inside of each other, whose indices leave their buffers now and then.
 //!
 //! The interpreter is the measure: it asks for each index, and no loop is rearranged for it. (What
-//! the operations themselves give is the subject of `random.rs`.)
+//! the operations themselves give is the subject of `tests/random`.)
 
 mod common;
 

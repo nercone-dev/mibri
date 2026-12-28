@@ -6,8 +6,7 @@ mod common;
 use common::Devices;
 use mibri::ir::{Access, CompareOp, Scalar, Stage, TileShape};
 use mibri::prelude::*;
-use mibri::{Buffer, Commands, Device, Error, Invocation, MemoryLocation, QueueKind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use mibri::{Buffer, Device, Error, Invocation, MemoryLocation, QueueKind};
 use std::sync::{Arc, Mutex};
 
 #[kernel]
@@ -146,106 +145,6 @@ fn barriers_that_some_miss_are_reported_on_the_processor() {
         assert_eq!(marks.read().unwrap(), [1; 8]);
         assert!(fence.wait().is_err());
         assert!(device.wait().is_err());
-    });
-}
-
-#[kernel]
-fn slowly(values: &mut [u32]) {
-    let i = Global::id().x;
-    let mut x = values[i];
-    for _ in 0..200 {
-        x = x * 1664525u32 + 1013904223u32;
-    }
-    values[i] = x;
-}
-
-/// What the host writes and reads is whole, whatever other threads and queues
-/// do meanwhile.
-#[test]
-fn the_host_waits_for_all_queues() {
-    Devices::each(|device| {
-        const LENGTH: usize = 1 << 16;
-        let shared = device.buffer_in::<u32>(LENGTH, MemoryLocation::Device).unwrap();
-        let busy = device.buffer::<u32>(LENGTH).unwrap();
-        let queue = device.queue(QueueKind::Compute).unwrap();
-        let stop = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    let mut commands: Commands = queue.commands();
-                    commands.dispatch(slowly(&busy), LENGTH as u32).unwrap();
-                    commands.submit().unwrap().wait().unwrap();
-                }
-            });
-            scope.spawn(|| {
-                for round in 0..50 {
-                    shared.write(&vec![round * 2 + 1; LENGTH]).unwrap();
-                }
-            });
-            for round in 0..50 {
-                shared.write(&vec![round * 2; LENGTH]).unwrap();
-                let found = shared.read().unwrap();
-                assert!(found.iter().all(|value| *value == found[0]), "a read saw two writes");
-            }
-            stop.store(true, Ordering::Relaxed);
-        });
-    });
-}
-
-/// The same for more than goes to a device or comes from it at a time.
-#[test]
-fn large_copies_are_whole() {
-    Devices::each(|device| {
-        const LENGTH: usize = (13 << 20) / size_of::<UInt3>() + 5;
-        let shared = device.buffer::<UInt3>(LENGTH + 3).unwrap().slice(3..);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for round in 0..6 {
-                    shared.write(&vec![UInt3::splat(round * 2 + 1); LENGTH]).unwrap();
-                }
-            });
-            for round in 0..6 {
-                shared.write(&vec![UInt3::splat(round * 2); LENGTH]).unwrap();
-                let found = shared.read().unwrap();
-                assert!(found.iter().all(|value| *value == found[0]), "a read saw two writes");
-            }
-        });
-        let numbers: Vec<UInt3> = (0..LENGTH as u32).map(|i| UInt3::new(i, i ^ 0x5555, !i)).collect();
-        shared.write(&numbers).unwrap();
-        assert!(shared.read().unwrap() == numbers);
-        // Only a part, and into memory that is there.
-        let mut part = vec![UInt3::splat(0); LENGTH / 2];
-        shared.slice(7..).read_into(&mut part).unwrap();
-        assert!(part[..] == numbers[7..7 + LENGTH / 2]);
-        assert!(shared.write(&vec![UInt3::splat(0); LENGTH + 1]).is_err());
-    });
-}
-
-#[kernel(workgroup = 4)]
-fn counted(counts: &mut [u32], numbers: &mut [u32], late: u32) {
-    let i = Global::id().x;
-    let mut x = i;
-    if i >= late {
-        for _ in 0..3000 {
-            x = x * 1664525u32 + 1013904223u32;
-        }
-    }
-    numbers[i] = x;
-    counts[i].atomic_add(1);
-}
-
-/// Also if the work is spread unevenly, or little.
-#[test]
-fn every_invocation_runs_once() {
-    Devices::each(|device| {
-        for (length, late) in [(1u32, 0u32), (5, 9), (64, 0), (1000, 990), (100_000, 99_000), (300_001, 400_000)] {
-            let counts = device.buffer_from(&vec![0u32; length as usize]).unwrap();
-            let numbers = device.buffer::<u32>(length as usize).unwrap();
-            for _ in 0..3 {
-                device.run(counted(&counts, &numbers, late), length).unwrap();
-            }
-            assert!(counts.read().unwrap().iter().all(|count| *count == 3), "{length}, {late}");
-        }
     });
 }
 
@@ -817,59 +716,6 @@ fn a_device_is_the_one_that_was_asked_for() {
         let error = Device::open(&other, mibri::DeviceOptions::default()).unwrap_err();
         assert!(matches!(error, Error::Unavailable(_)), "{error}");
     }
-}
-
-/// While a queue is dropped and waits, its work still counts.
-#[test]
-fn the_host_waits_for_queues_that_go_away() {
-    Devices::each(|device| {
-        const LENGTH: usize = 1 << 14;
-        let values = device.buffer::<u32>(LENGTH).unwrap();
-        for round in 0..20 {
-            values.write(&[0; LENGTH]).unwrap();
-            let queue = device.queue(QueueKind::Compute).unwrap();
-            let mut commands = queue.commands();
-            for _ in 0..4 {
-                commands.dispatch(slowly(&values), LENGTH as u32).unwrap();
-            }
-            commands.submit().unwrap();
-            std::thread::scope(|scope| {
-                scope.spawn(move || drop(queue));
-                values.write(&vec![round; LENGTH]).unwrap();
-            });
-            // Nobody said what comes first, but each element is one or the other number after
-            // some of the kernels, and never a mixture of both.
-            let step = |x: u32| (0..200).fold(x, |x, _| x.wrapping_mul(1664525).wrapping_add(1013904223));
-            let after = |first: u32| std::iter::successors(Some(first), |x| Some(step(*x))).take(5);
-            let possible: Vec<u32> = after(0).chain(after(round)).collect();
-            let found = values.read().unwrap();
-            assert!(found.iter().all(|value| possible.contains(value)), "round {round}");
-        }
-    });
-}
-
-/// Memory goes back to the driver when no work is left, and nobody asks a queue that is gone for that.
-#[test]
-fn memory_may_outlive_its_queue() {
-    Devices::each(|device| {
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    for _ in 0..50 {
-                        let marks = device.buffer::<u32>(256).unwrap();
-                        let queue = device.queue(QueueKind::General).unwrap();
-                        let mut commands = queue.commands();
-                        commands.dispatch(mark(&marks), 256).unwrap();
-                        commands.submit().unwrap();
-                        drop(queue);
-                        assert_eq!(marks.read().unwrap(), [1; 256]);
-                        drop(marks);
-                        drop(device.buffer::<u32>(64).unwrap());
-                    }
-                });
-            }
-        });
-    });
 }
 
 #[kernel(workgroup = 4)]

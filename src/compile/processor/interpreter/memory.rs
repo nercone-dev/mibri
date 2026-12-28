@@ -1,5 +1,7 @@
-use super::super::scalar::{Anywhere, Element, Flag, Half};
+//! Steps that reach memory.
+
 use super::{Interpreter, Registers, Row, Slot};
+use crate::compile::processor::scalar::{Anywhere, Element, Flag, Half};
 use crate::ir::{AtomicOp, Scalar};
 use std::sync::atomic::*;
 

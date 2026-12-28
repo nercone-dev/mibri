@@ -1,6 +1,9 @@
-use super::VulkanTexture;
+//! A window's swapchain.
+
 use super::context::Context;
-use super::queue::{FrameUse, VulkanQueue};
+use super::queue::VulkanQueue;
+use super::texture::VulkanTexture;
+use super::timeline::FrameUse;
 use crate::TextureFormat;
 use crate::backend::{QueueObject, SurfaceObject, TextureObject};
 use crate::device::{Lock, QueueKind};
@@ -335,7 +338,7 @@ impl SurfaceObject for VulkanSurface {
                 let info = vk::SwapchainCreateInfoKHR::default()
                     .surface(self.surface)
                     .min_image_count((limits.min_image_count + 1).min(ceiling))
-                    .image_format(super::VulkanBackend::format(self.format))
+                    .image_format(VulkanTexture::format_of(self.format))
                     .image_color_space(self.color_space)
                     .image_extent(extent)
                     .image_array_layers(1)
@@ -402,7 +405,7 @@ impl SurfaceObject for VulkanSurface {
         }
         let image = self.images.get(index as usize).ok_or_else(|| Context::failed("an unknown swapchain image"))?;
         let home = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let texture = Arc::new(VulkanTexture::new(&self.context, image.image, false, self.format, home));
+        let texture = Arc::new(VulkanTexture::of_image(&self.context, image.image, false, self.format, home));
         self.current = Some((index, texture.clone()));
         Ok(Some(texture))
     }

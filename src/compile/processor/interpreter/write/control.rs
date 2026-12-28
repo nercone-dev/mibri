@@ -1,11 +1,11 @@
 //! Statements, and the ways that lanes take through them.
 
-use super::super::super::analysis::{Analysis, Shape};
-use super::super::super::tile::ProcessorTile;
-use super::super::memory::Memory;
-use super::super::operations::Operations;
-use super::super::{Slot, Step};
 use super::{Expiring, Label, Loop, Next, Writer};
+use crate::compile::processor::analysis::{Analysis, Shape};
+use crate::compile::processor::interpreter::memory::Memory;
+use crate::compile::processor::interpreter::operations::Operations;
+use crate::compile::processor::interpreter::{Slot, Step};
+use crate::compile::processor::tile::ProcessorTile;
 use crate::ir::*;
 use std::cmp::Reverse;
 

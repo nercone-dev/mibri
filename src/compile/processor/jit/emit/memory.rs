@@ -1,7 +1,8 @@
 //! Buffers, shared memory, private arrays and tiles.
 
-use super::super::super::tile::ProcessorTile;
-use super::{Data, Emitter, LocalSlot, NOTHING, Reach};
+use super::{Data, Emitter, LocalSlot, Reach};
+use crate::compile::processor::nothing::Nothing;
+use crate::compile::processor::tile::ProcessorTile;
 use crate::ir::*;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
@@ -369,7 +370,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn nothing(&mut self) -> Value {
-        self.b.ins().iconst(types::I64, NOTHING.0.as_ptr() as i64)
+        self.b.ins().iconst(types::I64, Nothing::place() as i64)
     }
 
     /// Does the usual thing if `condition` holds, and otherwise the slow one.

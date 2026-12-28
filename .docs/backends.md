@@ -87,13 +87,13 @@ a scalar or a row, `Lanes<T, N>`.
 
 Rows are arrays, not vectors of the processor: Rust has no portable ones in its stable version. The compiler makes vectors of
 loops over arrays, but gives up on long chains: 128 products and sums in a row became 2048 scalar
-instructions. So `vectors.rs` names the instructions for common operations (AVX2, SSE2, NEON), and leaves all others to
+instructions. So `vectors` names the instructions for common operations (AVX2, SSE2, NEON), and leaves all others to
 the compiler. `[x; N]` for equal lanes became a call of `memset_pattern16` on Apple's systems; `Lanes::splat` avoids that.
 
 On x86-64 there are two versions of each kernel, chosen when the device is opened: with AVX2, FMA and F16C
 (`#[target_feature]`), and with what the program is built for. Every function that a kernel calls is
 `#[inline(always)]` without features of its own, and gets those of the kernel. `type V` in the kernel says which instructions
-`vectors.rs` takes. AVX-512 is only used for matrix tiles, which are chosen at run time.
+`vectors` takes. AVX-512 is only used for matrix tiles, which are chosen at run time.
 
 Each kernel is a module with a file of its own. The compiler divides its work by modules, but takes what lies inside of a value as one
 part, whatever `codegen-units` says. So `precompiled!(static KERNELS)` writes the modules beside the `static`, which
@@ -429,7 +429,7 @@ Vulkan on Apple systems (MoltenVK) is not used: Metal is there.
 
 ## CUDA and HIP
 
-`stream.rs` is generic over the few functions of the driver that both have, with nearly
+`stream` is generic over the few functions of the driver that both have, with nearly
 the same names. Each queue is a stream, which runs in order, so barriers need nothing.
 
 - **CUDA** gets PTX, which the driver itself compiles. NVRTC would need the toolkit to be
@@ -484,7 +484,7 @@ the same names. Each queue is a stream, which runs in order, so barriers need no
   their own (`mibri_long`), made of `long long`.
 - The thread that calls Mibri has this device as its current one afterwards. Programs that use CUDA or
   HIP themselves set theirs again.
-- Textures live in plain memory in packed rows, and sampling is code (`texels.rs`). CUDA's
+- Textures live in plain memory in packed rows, and sampling is code (`texture/texels.rs`). CUDA's
   texture units have no half-pixel exactness, and arrays could not be written by the
   rasterizer in the same way on both.
 - Writes from the host to buffers that several queues use are ordered by

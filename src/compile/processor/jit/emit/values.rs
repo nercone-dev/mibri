@@ -1,7 +1,7 @@
 //! Values as scalars, and as vectors of all lanes.
 
-use super::super::super::analysis::Shape;
 use super::{Data, Emitter, Width};
+use crate::compile::processor::analysis::Shape;
 use crate::ir::*;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 

@@ -4,8 +4,7 @@
 use crate::backend::{Allocation, Command, Resource, TextureObject, Writes};
 use crate::ir::Access;
 use crate::render::Load;
-use crate::texels::Texels;
-use crate::texture::{TextureMemory, TextureStorage};
+use crate::texture::{Texels, TextureMemory, TextureStorage};
 use std::ops::Range;
 use std::sync::Arc;
 

@@ -1,41 +1,18 @@
-//! Libraries and pipelines.
+//! The device, and libraries of code for it.
 
-use super::super::Program;
 use super::Object;
-use super::memory::Table;
+use super::texture::Table;
 use crate::compile::c::CWriter;
 use crate::device::BackendKind;
 use crate::engine::{DriverCode, Supply};
 use crate::error::{Error, Result};
 use crate::ir::Kernel;
-use crate::render::PipelineState;
 use dispatch2::DispatchData;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
-use std::any::Any;
 use std::sync::OnceLock;
-
-pub(super) enum MetalProgram {
-    Compute(Object<dyn MTLComputePipelineState>),
-    Render {
-        pipeline: Object<dyn MTLRenderPipelineState>,
-        depth: Object<dyn MTLDepthStencilState>,
-        state: PipelineState,
-    },
-}
-
-// SAFETY: pipeline states never change.
-unsafe impl Send for MetalProgram {}
-// SAFETY: as above.
-unsafe impl Sync for MetalProgram {}
-
-impl Program for MetalProgram {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
 
 /// Kernels that commands other than dispatches are made of.
 pub(super) struct Tools {

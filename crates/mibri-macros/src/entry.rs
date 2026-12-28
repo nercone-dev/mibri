@@ -1,9 +1,12 @@
-use crate::body::{Return, Translator, Types};
+//! Kernels and shaders.
+
+use crate::attributes::{KernelAttributes, Marker};
+use crate::body::{Return, Translator};
+use crate::types::Types;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{quote, quote_spanned};
-use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Attribute, Error, Expr, FnArg, ItemFn, Pat, Result, ReturnType, Type};
+use syn::{Error, FnArg, ItemFn, Pat, Result, ReturnType, Type};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Stage {
@@ -12,57 +15,12 @@ pub enum Stage {
     Fragment,
 }
 
-/// `workgroup = ...`
-#[derive(Default)]
-pub struct KernelAttributes {
-    workgroup: Option<Expr>,
-}
-
-impl Parse for KernelAttributes {
-    fn parse(input: ParseStream) -> Result<Self> {
-        let mut attributes = Self::default();
-        while !input.is_empty() {
-            let name: syn::Ident = input.parse()?;
-            if name != "workgroup" {
-                return Err(Error::new(name.span(), "expected `workgroup = size`"));
-            }
-            input.parse::<syn::Token![=]>()?;
-            if attributes.workgroup.replace(input.parse()?).is_some() {
-                return Err(Error::new(name.span(), "`workgroup` is given twice"));
-            }
-            if !input.is_empty() {
-                input.parse::<syn::Token![,]>()?;
-            }
-        }
-        Ok(attributes)
-    }
-}
-
 /// A kernel or shader: becomes a function that takes the arguments on the host
 /// and gives an `Invocation`.
 pub struct Entry {
     stage: Stage,
     attributes: KernelAttributes,
     function: ItemFn,
-}
-
-struct Marker;
-
-impl Marker {
-    fn has(attributes: &[Attribute], name: &str) -> bool {
-        attributes.iter().any(|a| a.path().is_ident(name))
-    }
-
-    /// Refuses the attributes of a parameter that mean nothing: a mistake in
-    /// `#[constant]` would be silent otherwise.
-    fn check(attributes: &[Attribute]) -> Result<()> {
-        let known = |a: &&Attribute| ["constant", "input", "allow", "expect"].iter().any(|n| a.path().is_ident(n));
-        if let Some(unknown) = attributes.iter().find(|a| !known(a)) {
-            return Err(Error::new(unknown.span(), "this attribute has no meaning on a parameter"));
-        }
-        let marks = attributes.iter().filter(|a| a.path().is_ident("constant") || a.path().is_ident("input"));
-        marks.into_iter().try_for_each(|mark| mark.meta.require_path_only().map(|_| ()))
-    }
 }
 
 impl Entry {
@@ -206,109 +164,4 @@ impl Entry {
             }
         })
     }
-}
-
-pub fn expand_function(function: syn::ImplItemFn) -> Result<TokenStream> {
-    let syn::ImplItemFn { attrs, vis, sig, block, .. } = &function;
-    if sig.asyncness.is_some() || sig.constness.is_some() || sig.abi.is_some() {
-        return Err(Error::new(sig.span(), "a function of a kernel is a plain or `unsafe` function"));
-    }
-    let safety = &sig.safety;
-    let result = Translator::result();
-    let has_result = matches!(sig.output, ReturnType::Type(..));
-    let mut translator = Translator::new(if has_result { Return::Function } else { Return::Procedure });
-    let mut parameters = TokenStream::new();
-    let mut declarations = TokenStream::new();
-    for input in &sig.inputs {
-        let FnArg::Typed(input) = input else {
-            parameters.extend(quote!(#input,));
-            continue;
-        };
-        let (pattern, ty) = (&input.pat, Types::plain(&input.ty));
-        Marker::check(&input.attrs)?;
-        if Marker::has(&input.attrs, "input") {
-            return Err(Error::new(input.span(), "only a fragment shader has an `#[input]`"));
-        }
-        let Pat::Ident(name) = &**pattern else {
-            return Err(Error::new(pattern.span(), "a parameter needs a plain name"));
-        };
-        let ident = &name.ident;
-        if Marker::has(&input.attrs, "constant") || matches!(ty, Type::ImplTrait(_)) {
-            parameters.extend(quote!(#ident: #ty,));
-            continue;
-        }
-        match ty {
-            Type::Reference(reference) => match (&*reference.elem, reference.mutability.is_some()) {
-                (Type::Slice(slice), is_mutable) => {
-                    let element = &slice.elem;
-                    parameters.extend(quote!(#ident: ::mibri::kernel::View<#element>,));
-                    if !is_mutable {
-                        translator.declare_read_only(ident);
-                    }
-                }
-                (ty, true) => {
-                    parameters.extend(quote!(#ident: <#ty as ::mibri::kernel::KernelType>::Place,));
-                    translator.declare_variable(ident);
-                }
-                (ty, false) => {
-                    let ty = Types::value(ty);
-                    parameters.extend(quote!(#ident: #ty,));
-                }
-            },
-            Type::Tuple(_) => {
-                let ty = Types::value(ty);
-                parameters.extend(quote!(#ident: #ty,));
-            }
-            ty => {
-                parameters.extend(quote!(#ident: impl ::mibri::kernel::IntoValue<#ty>,));
-                declarations.extend(quote!(let #ident = ::mibri::kernel::IntoValue::<#ty>::into_value(#ident);));
-            }
-        }
-        if name.mutability.is_some() {
-            translator.declare_variable(ident);
-            declarations.extend(quote!(let #ident = ::mibri::kernel::Flow::variable(#ident);));
-        }
-    }
-    let body = translator.block(block)?;
-    let leaves = Translator::block_leaves(block);
-    let (output, body) = match &sig.output {
-        ReturnType::Default if translator.returned => {
-            (TokenStream::new(), quote!(::mibri::kernel::Flow::procedure(|| { #body });))
-        }
-        ReturnType::Default => (TokenStream::new(), quote!(let () = { #body };)),
-        ReturnType::Type(_, ty) => {
-            let value = Types::value(ty);
-            let is_tuple = matches!(&**ty, Type::Tuple(_));
-            if is_tuple && translator.returned {
-                return Err(Error::new(ty.span(), "a function with `return` in it gives one value, not a tuple"));
-            }
-            let body = if is_tuple {
-                quote!({ #body })
-            } else if leaves && translator.returned {
-                // `return` set the result, so the one at the end is not used.
-                quote!(::mibri::kernel::Flow::function::<#ty>(|#result| {
-                    let () = { #body };
-                    ::mibri::kernel::Variable::get(&#result)
-                }))
-            } else if translator.returned {
-                quote!(::mibri::kernel::Flow::function::<#ty>(|#result| {
-                    ::mibri::kernel::IntoValue::<#ty>::into_value({ #body })
-                }))
-            } else {
-                quote!(::mibri::kernel::IntoValue::<#ty>::into_value({ #body }))
-            };
-            (quote!(-> #value), body)
-        }
-    };
-    let (name, generics) = (&sig.ident, &sig.generics);
-    let (_, _, conditions) = generics.split_for_impl();
-    Ok(quote! {
-        #(#attrs)*
-        #[allow(clippy::let_unit_value, clippy::redundant_locals, unused_braces, unused_parens, clippy::too_many_arguments)]
-        #vis #safety fn #name #generics(#parameters) #output #conditions {
-            let _entered = ::mibri::kernel::Flow::enter();
-            #declarations
-            #body
-        }
-    })
 }

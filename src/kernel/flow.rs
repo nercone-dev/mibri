@@ -1,3 +1,5 @@
+//! Branches, loops and functions.
+
 use super::{BaseOf, Condition, Expr, Integer, IntoValue, KernelType, Leaf, Merge, PlaceBase, PlaceRoot, Staged, View};
 use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Scalar, Statement, ValueID};
 use std::cell::Cell;

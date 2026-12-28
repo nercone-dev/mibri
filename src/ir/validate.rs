@@ -1,3 +1,5 @@
+//! Checks kernels.
+
 use super::*;
 
 /// Checks that a kernel is well-formed: every value is assigned before it is

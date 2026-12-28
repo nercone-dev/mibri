@@ -1,3 +1,5 @@
+//! Puts small workgroups together, for GPUs.
+
 use super::*;
 
 /// Puts small workgroups together whose invocations need nothing of each other.

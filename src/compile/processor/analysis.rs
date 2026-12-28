@@ -1,3 +1,5 @@
+//! What is known about the values of a kernel.
+
 use crate::ir::*;
 use std::collections::{HashMap, HashSet};
 

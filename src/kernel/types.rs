@@ -1,5 +1,6 @@
-use super::expr::seal;
-use super::{Bits, Expr, Place, PlaceBase, Variable};
+//! Types that kernels compute with.
+
+use super::{Bits, Expr, Place, PlaceBase, Variable, seal};
 use crate::ir::{Builder, Constant, Scalar, ValueID};
 use crate::program::Invocation;
 use half::f16;
@@ -68,6 +69,9 @@ pub unsafe trait KernelType: Copy + Send + Sync + 'static {
         Self::leaf_list().len()
     }
 }
+
+/// What a kernel computes with for a type.
+pub(crate) type Value<T> = <T as KernelType>::Value;
 
 /// A kernel type that can be in a buffer: plain data without padding.
 pub trait Element: KernelType + bytemuck::Pod {}

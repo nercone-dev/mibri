@@ -1,12 +1,19 @@
+//! Where an invocation is.
+
 use super::{Expr, KernelType, Number, UInt3, Vector, View};
 use crate::ir::{BinaryOp, Builder, Builtin, Op, Scalar, Statement, SubgroupOp};
 
-fn builtin(builtin: Builtin) -> Expr<u32> {
-    Expr::new(Builder::with(|b| b.emit(Scalar::U32, Op::Builtin(builtin))))
+impl Expr<u32> {
+    /// What the device tells an invocation.
+    fn builtin(builtin: Builtin) -> Self {
+        Self::new(Builder::with(|b| b.emit(Scalar::U32, Op::Builtin(builtin))))
+    }
 }
 
-fn per_axis(axis: impl Fn(u8) -> Builtin) -> <UInt3 as KernelType>::Value {
-    Vector([builtin(axis(0)), builtin(axis(1)), builtin(axis(2))])
+impl Vector<Expr<u32>, 3> {
+    fn builtins(axis: impl Fn(u8) -> Builtin) -> Self {
+        Self([0, 1, 2].map(|index| Expr::builtin(axis(index))))
+    }
 }
 
 /// The position of an invocation among all invocations of the dispatch.
@@ -39,7 +46,7 @@ impl Local {
     /// The position, per axis.
     pub fn id() -> <UInt3 as KernelType>::Value {
         let size = Builder::with(|b| b.kernel().workgroup);
-        let id = per_axis(Builtin::LocalID);
+        let id = Vector::builtins(Builtin::LocalID);
         Vector(std::array::from_fn(|axis| if size[axis] == 1 { 0u32.constant() } else { id.0[axis] }))
     }
 
@@ -97,7 +104,7 @@ pub struct Subgroup;
 impl Subgroup {
     /// The lane that the invocation runs in, from zero on.
     pub fn lane() -> Expr<u32> {
-        builtin(Builtin::Lane)
+        Expr::builtin(Builtin::Lane)
     }
 
     /// Lanes in a subgroup, known while the kernel is built.
@@ -107,12 +114,12 @@ impl Subgroup {
 
     /// The position of the subgroup in its workgroup.
     pub fn id() -> Expr<u32> {
-        builtin(Builtin::SubgroupID)
+        Expr::builtin(Builtin::SubgroupID)
     }
 
     /// The number of subgroups in a workgroup.
     pub fn count() -> Expr<u32> {
-        builtin(Builtin::SubgroupCount)
+        Expr::builtin(Builtin::SubgroupCount)
     }
 
     fn reduce<T: Number>(op: SubgroupOp, value: Expr<T>) -> Expr<T> {

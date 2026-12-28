@@ -6,8 +6,7 @@ use crate::backend::{Allocation, Command, Writes};
 use crate::buffer::Buffer;
 use crate::error::{Error, Result};
 use crate::kernel::{Element, Global, Integer, UInt2, Vector};
-use crate::texels::Texels;
-use crate::texture::{Texture, TextureDescriptor, TextureFormat, TextureRegion, TextureStorage};
+use crate::texture::{Texels, Texture, TextureDescriptor, TextureFormat, TextureRegion, TextureStorage};
 use mibri_macros::kernel;
 use std::sync::Arc;
 

@@ -38,28 +38,39 @@ for immediate submission or a reusable `Plan`. The same queue code submits both.
 
 | Module | Role |
 |---|---|
-| `kernel` | The kernel language: `Expr`, `Place`, `View`, control flow, textures |
+| `kernel` | The kernel language: `Expr`, `Place`, `View`, control flow, textures. A file for each kind of type |
 | `ir` | The kernel as data, its builder, validator, optimizer and constant evaluation. `ir::loops` and `Gatherer` rearrange kernels |
-| `compile` | One translator for each target language. `c.rs` writes both MSL and HIP C++, and `processor` has the three engines of the CPU, in a module each |
+| `compile` | One translator for each target language. `c` writes both MSL and HIP C++, with the definitions that its code uses beside it, and `processor` has the three engines of the CPU, in a module each |
 | `engine` | The ways a kernel gets to run (`Engine`), which of them a device may use (`Engines`), and where it finds code (`Supply`) |
 | `precompile` | Kernels that are compiled with a program: `Precompiler` for build scripts, `Precompiled` in the program, `Profile` and `Format` of devices, `Fingerprint` of kernels |
-| `library` | Loads drivers |
-| `backend` | The traits `Backend`, `QueueObject`, `Allocation`, `Program`, ... and their implementations. `stream.rs` is what CUDA and HIP share, `idle.rs` a device that does nothing, and `recorder.rs` shows kernels to someone else |
+| `system` | What systems and processors do in different ways: `Library` loads drivers, `System` and `MemoryStatus` ask for memory, `FloatMode` sets the rounding, and `AtomicU64` is there everywhere |
+| `backend` | `Backend` and the traits of its objects (`object.rs`), the steps of work (`command.rs`), the backends of a build (`list.rs`), and their implementations. `stream` is what CUDA and HIP share, `idle.rs` a device that does nothing, and `recorder.rs` shows kernels to someone else |
 | `device`, `buffer`, `texture`, `program`, `render`, `surface` | Device and resource handles, invocations, rendering and windows |
 | `device/programs` | Device limits, argument checks and program caches for kernels and shader pairs |
 | `commands/dispatch`, `commands/transfer` | Grid validation, indirect counts, staging and texture layouts |
 | `commands/access`, `commands/schedule` | Resource ranges and dependencies across compute, drawing and transfers |
 | `commands/plan`, `commands/queue`, `commands/losses` | Replay, submission, resource lifetime and failure propagation |
-| `raster`, `texels` | Rendering and textures for devices that have neither |
+| `render/raster`, `texture/texels` | Rendering and textures for devices that have neither |
 | `algorithm` | Kernels everyone needs |
 
 All of these are public where they are useful alone: the intermediate representation
 and the translators can be used without a device, and `Device::from_backend` takes a
 backend from outside of the crate.
 
-Large modules are divided by what their parts are about, and each part has the same name wherever there is one: the three
-writers for processors and the one for SPIR-V have `control`, `memory`, `operations` or `arithmetic`, and so on. Whoever changes
-one of them finds the same place in the others.
+Large modules are divided by what their parts are about, and each part has the same name wherever there is one. Whoever changes
+one of them finds the same place in the others:
+
+| | Parts |
+|---|---|
+| Writers for GPUs (`compile/c`, `compile/ptx`, `compile/spirv`) | `control`, `memory`, `operations`, `tiles`, `types`, and `textures` and `interface` where the target has any |
+| Writers for processors (`precompiled/source`, `jit/emit`) | `control`, `memory`, `arithmetic`, `atomic`, `subgroup`, `masks`, `values` |
+| Backends (`backend/metal`, `backend/vulkan`) | `context`, `memory`, `texture`, `program`, `queue`, `encoder`, `surface` |
+
+`Backend::texture`, `Backend::compile` and the like of these two only call the constructor of what they give. What it takes to make a
+texture is in the file of the texture.
+
+A module `x` is `x.rs`, with its parts in `x/`. `x.rs` holds what all parts share, or only names them, and exports what others use. So a
+part can move without a change anywhere else.
 
 ## Decisions
 
@@ -145,7 +156,7 @@ Considered and not chosen:
 
 ### Few dependencies
 
-What a crate does for Mibri has to be worth its weight. Cranelift is, but not for everyone, so it has a feature of its own. Gone are: `libloading` (`library.rs`: three functions of
+What a crate does for Mibri has to be worth its weight. Cranelift is, but not for everyone, so it has a feature of its own. Gone are: `libloading` (`system/library.rs`: three functions of
 the system), `gpu-allocator` with `log`, `presser` and `thiserror` (`vulkan/allocator.rs`), and `spirv`
 (`spirv/grammar.rs`: the numbers that are used). The crates of `objc2` come without their default features. Kept are:
 
@@ -277,7 +288,7 @@ What the branches of an `if` give goes to variables that know their type (`Merge
 `Buffer` copies bytes, not elements: a structure with `repr(align)` has the alignment of the host, which its place in
 a buffer need not have.
 
-Traits whose promises `unsafe` code relies on are sealed (`seal` in `kernel/expr.rs`), those of numbers and `Merge` above all. `Merge` was
+Traits whose promises `unsafe` code relies on are sealed (`kernel/seal.rs`), those of numbers and `Merge` above all. `Merge` was
 open once, and said in the documentation of `load` alone that a value has to be stored before. `Flow::if_else_leaving` relied on
 its `PLAIN`, which was true unless somebody said otherwise: a type that forwarded to a texture kept to every word of the contract
 and crashed. Sealed traits can also get more methods in 1.x.
@@ -461,7 +472,7 @@ a program with a few small buffers took 320 MiB when the first block had the ful
 A backend is part of a build where its driver can exist (`Backends::ALL`, `Cargo.toml`), and the CPU is part of
 every one. What the standard library may lack is not needed: threads (`Team`, `CPUQueue::worker`), a clock
 (`wasm32-unknown-unknown` panics when asked for the time, so only threads ask), atomic operations of 64 bits
-(`atomic.rs`), files and the environment. `cfg_select!` keeps choices in one place where there are more than
+(`system/atomic.rs`), files and the environment. `cfg_select!` keeps choices in one place where there are more than
 two; a condition that appears in both `Cargo.toml` and the source has a comment that says so.
 
 ### One table for pairs of shaders

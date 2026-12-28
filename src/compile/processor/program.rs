@@ -1,0 +1,236 @@
+//! Kernels that the processor can run, by whatever engine.
+
+use super::ProcessorCode;
+use super::interpreter::Interpreter;
+use super::jit::JITCode;
+use super::rows::Rows;
+use crate::device::BackendKind;
+use crate::engine::Engine;
+use crate::error::{Error, Result};
+use crate::ir::{Kernel, Statement};
+
+/// What a run of the code gets: a subgroup of a workgroup.
+// (Compiled kernels of `jit` find the fields by their offsets.)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    /// The argument block.
+    pub arguments: *const u8,
+    /// [`ProcessorProgram::shared_size`] bytes, aligned to 64.
+    pub shared: *mut u8,
+    /// [`ProcessorProgram::context_size`] bytes, aligned to 64, for this
+    /// subgroup alone. They keep its state between runs.
+    pub context: *mut u8,
+    pub group: [u32; 3],
+    pub count: [u32; 3],
+    pub subgroup: u32,
+    /// Workgroups along x to go through, from `group` on. More than one only if the program
+    /// [joins them](ProcessorProgram::groups_at_once).
+    pub groups: u32,
+}
+
+enum Code {
+    Precompiled(ProcessorCode),
+    JIT(Box<JITCode>),
+    Interpreted(Interpreter),
+}
+
+/// A kernel that the processor can run.
+pub struct ProcessorProgram {
+    code: Code,
+    context_size: usize,
+    shared_size: usize,
+    subgroups: u32,
+    groups_at_once: u32,
+    stack: usize,
+}
+
+impl ProcessorProgram {
+    /// Bytes read or written beyond the end of an array by whole vectors.
+    const PADDING: usize = 256;
+    /// Bytes of stack that kernels take at most if they were not compiled with the program.
+    pub(super) const USUAL_STACK: usize = 64 << 10;
+    /// Lanes that a subgroup can have.
+    pub const LANES: [u32; 4] = [4, 8, 16, 32];
+
+    /// A kernel that was compiled with the program.
+    ///
+    /// # Safety
+    ///
+    /// The code was made of this kernel, for subgroups of so many lanes, and
+    /// the processor has the instructions it uses.
+    pub unsafe fn precompiled(kernel: &Kernel, lanes: u32, code: ProcessorCode) -> Self {
+        Self::new(kernel, lanes, Code::Precompiled(code), code.context_size())
+    }
+
+    /// Compiles a kernel now, for subgroups of one of [`LANES`](Self::LANES). An
+    /// error where that is not possible ([`Processor::has_jit`](super::Processor::has_jit)).
+    pub fn jit(kernel: &Kernel, lanes: u32) -> Result<Self> {
+        Self::prepared(kernel, lanes, || {
+            if !JITCode::is_supported() {
+                return Err("no machine code can be made for this processor or system".to_owned());
+            }
+            let (code, size) = JITCode::compile(kernel, lanes)?;
+            Ok((Code::JIT(Box::new(code)), size))
+        })
+    }
+
+    /// Prepares a kernel to be interpreted, with subgroups of one of
+    /// [`LANES`](Self::LANES).
+    pub fn interpreted(kernel: &Kernel, lanes: u32) -> Result<Self> {
+        Self::prepared(kernel, lanes, || {
+            let (code, size) = Interpreter::compile(kernel, lanes)?;
+            Ok((Code::Interpreted(code), size))
+        })
+    }
+
+    /// Refuses what no engine runs.
+    pub(super) fn check(kernel: &Kernel, lanes: u32) -> std::result::Result<(), String> {
+        if !Self::LANES.contains(&lanes) {
+            return Err(format!("a subgroup cannot have {lanes} lanes"));
+        }
+        let is_foreign =
+            |s: &Statement| matches!(s, Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard);
+        if kernel.contains(&is_foreign) {
+            return Err("textures are memory for processors, and shaders are parts of kernels".to_owned());
+        }
+        // Offsets have 32 bits, and memory that is given for one of these has to be there.
+        // (An element takes eight bytes at most, and the interpreter has the most lanes for
+        // every size of subgroups.)
+        let elements = kernel.locals.iter().filter_map(|local| local.length);
+        let row = 8 * Self::LANES[Self::LANES.len() - 1] as u64;
+        let private = elements.fold(0u64, |sum, length| sum.saturating_add(length as u64 * row));
+        if private.max(kernel.shared_size()) > 1 << 30 {
+            return Err("its arrays need more than 1 GiB".to_owned());
+        }
+        Ok(())
+    }
+
+    fn prepared(
+        kernel: &Kernel,
+        lanes: u32,
+        make: impl FnOnce() -> std::result::Result<(Code, u32), String>,
+    ) -> Result<Self> {
+        let made = Self::check(kernel, lanes).and_then(|()| make());
+        let (code, context_size) =
+            made.map_err(|message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message })?;
+        Ok(Self::new(kernel, lanes, code, context_size))
+    }
+
+    fn new(kernel: &Kernel, lanes: u32, code: Code, context_size: u32) -> Self {
+        let stack = match code {
+            Code::Precompiled(code) => code.stack(),
+            Code::JIT(_) | Code::Interpreted(_) => Self::USUAL_STACK,
+        };
+        let joins_groups = match &code {
+            Code::Precompiled(_) => Rows::are_joined(kernel),
+            Code::JIT(code) => code.joins_groups(),
+            Code::Interpreted(_) => false,
+        };
+        Self {
+            code,
+            stack,
+            context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
+            shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
+            subgroups: if joins_groups { 1 } else { kernel.workgroup.iter().product::<u32>().div_ceil(lanes) },
+            // (All of their invocations are counted with 32 bits.)
+            groups_at_once: if joins_groups { ((1 << 31) / kernel.workgroup[0].max(1)).max(1) } else { 1 },
+        }
+    }
+
+    /// What runs the kernel.
+    pub fn engine(&self) -> Engine {
+        match self.code {
+            Code::Precompiled(_) => Engine::Precompiled,
+            Code::JIT(_) => Engine::JIT,
+            Code::Interpreted(_) => Engine::Interpreter,
+        }
+    }
+
+    pub fn context_size(&self) -> usize {
+        self.context_size
+    }
+
+    pub fn shared_size(&self) -> usize {
+        self.shared_size
+    }
+
+    /// Bytes of stack that [`run`](Self::run) may take.
+    pub fn stack(&self) -> usize {
+        self.stack
+    }
+
+    /// Workgroups along x that one [`run`](Self::run) goes through at most.
+    pub fn groups_at_once(&self) -> u32 {
+        self.groups_at_once
+    }
+
+    /// Subgroups that need a context of their own. Joined workgroups are gone through one
+    /// subgroup after the other, in the same context.
+    pub fn subgroups(&self) -> u32 {
+        self.subgroups
+    }
+
+    /// Prepares memory for workgroups that [`run`](Self::run) one after the other,
+    /// with the same arguments.
+    ///
+    /// # Safety
+    ///
+    /// `frame` has an argument block for this kernel whose buffers are alive,
+    /// and memory of the sizes above, all of which was written to once:
+    /// `context` of that size for each subgroup.
+    // (Not a part of the loop that runs workgroups: that made running sums a
+    // quarter slower on x86-64, as if by the places of what is on the stack.)
+    #[inline(never)]
+    pub unsafe fn prepare(&self, mut frame: Frame) {
+        let Code::Interpreted(code) = &self.code else { return };
+        let contexts = frame.context;
+        for subgroup in 0..self.subgroups {
+            frame.subgroup = subgroup;
+            // SAFETY: the caller gives a context for each subgroup, and vouches
+            // for the rest.
+            unsafe {
+                frame.context = contexts.add(subgroup as usize * self.context_size);
+                code.prepare(&frame);
+            }
+        }
+    }
+
+    /// Runs one workgroup, or as many as `frame` says if they are joined. `false` if its subgroups came to different
+    /// barriers, or some to none: then the rest of the kernel did not run.
+    ///
+    /// # Safety
+    ///
+    /// The memory and the arguments of `frame` were given to
+    /// [`prepare`](Self::prepare), and only used for this since then. The buffers
+    /// are still alive.
+    #[must_use]
+    pub unsafe fn run(&self, mut frame: Frame) -> bool {
+        let contexts = frame.context;
+        let mut state = 0;
+        loop {
+            let mut next = None;
+            for subgroup in 0..self.subgroups {
+                frame.subgroup = subgroup;
+                // SAFETY: the caller gives a context for each subgroup.
+                frame.context = unsafe { contexts.add(subgroup as usize * self.context_size) };
+                // SAFETY: passed on to the caller. The state is 0 or what the
+                // code gave for this workgroup.
+                let stop = unsafe {
+                    match &self.code {
+                        Code::Precompiled(code) => code.run(&frame, state),
+                        Code::JIT(code) => code.run(&frame, state),
+                        Code::Interpreted(code) => code.run(&frame, state),
+                    }
+                };
+                if *next.get_or_insert(stop) != stop {
+                    return false;
+                }
+            }
+            match next {
+                Some(stop) if stop != 0 => state = stop,
+                _ => return true,
+            }
+        }
+    }
+}

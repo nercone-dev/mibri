@@ -1,5 +1,7 @@
-use super::super::super::precompiled::lanes::Memory;
-use super::super::super::scalar::Half;
+//! Functions of this library that compiled kernels call.
+
+use crate::compile::processor::precompiled::lanes::Memory;
+use crate::compile::processor::scalar::Half;
 use crate::ir::UnaryOp;
 
 /// Functions of this library that compiled kernels call.

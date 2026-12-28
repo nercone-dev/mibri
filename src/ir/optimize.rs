@@ -1,3 +1,5 @@
+//! Leaves out what every target can do without.
+
 use super::*;
 use std::collections::{HashMap, HashSet};
 

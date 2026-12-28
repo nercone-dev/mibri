@@ -1,11 +1,13 @@
+//! Makes steps of a kernel.
+
 mod control;
 mod lifetimes;
 
-use super::super::analysis::{Analysis, Shape};
-use super::super::tile::ProcessorTile;
 use super::memory::{Memory, Place, Reach};
 use super::operations::Operations;
 use super::{Compute, Interpreter, Known, Slot, Start, Step};
+use crate::compile::processor::analysis::{Analysis, Shape};
+use crate::compile::processor::tile::ProcessorTile;
 use crate::ir::*;
 use lifetimes::Lifetimes;
 use std::cmp::Reverse;

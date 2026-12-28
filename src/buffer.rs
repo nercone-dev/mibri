@@ -1,3 +1,5 @@
+//! Memory of a device, seen as elements.
+
 use crate::backend::Allocation;
 use crate::backend::host::HostMemory;
 use crate::commands::Fence;

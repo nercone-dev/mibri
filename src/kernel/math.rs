@@ -1,3 +1,5 @@
+//! Functions of floats.
+
 use super::{Expr, Float, IntoValue, Language, Real};
 use crate::ir::{BinaryOp, Builder, UnaryOp};
 use mibri_macros::function;

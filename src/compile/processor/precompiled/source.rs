@@ -19,11 +19,11 @@ mod subgroup;
 mod text;
 mod values;
 
-use super::super::ProcessorProgram;
-use super::super::analysis::Analysis;
-use super::super::rows::Rows;
-use super::super::tile::ProcessorTile;
-use super::super::uses::{Span, Uses};
+use crate::compile::processor::ProcessorProgram;
+use crate::compile::processor::analysis::Analysis;
+use crate::compile::processor::rows::Rows;
+use crate::compile::processor::tile::ProcessorTile;
+use crate::compile::processor::uses::{Span, Uses};
 use crate::ir::loops::Divider;
 use crate::ir::*;
 use indices::Indices;

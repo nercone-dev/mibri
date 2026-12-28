@@ -2,12 +2,12 @@
 
 use super::CPUProgram;
 use super::team::{Invitations, Team};
-use crate::atomic::AtomicU64;
 use crate::backend::host::{AlignedMemory, HostMemory};
 use crate::backend::{Arguments, Command, GroupCount};
 use crate::compile::processor::Frame;
 use crate::device::{BackendKind, Lock};
 use crate::error::{Error, Result};
+use crate::system::AtomicU64;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};

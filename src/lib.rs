@@ -9,52 +9,40 @@
 extern crate self as mibri;
 
 pub mod algorithm;
-mod atomic;
 #[allow(missing_docs, missing_debug_implementations)]
 pub mod backend;
 mod buffer;
-mod cache;
 mod commands;
 #[allow(missing_docs, missing_debug_implementations)]
 pub mod compile;
 mod device;
 pub mod engine;
 mod error;
-mod float;
 #[allow(missing_docs, missing_debug_implementations)]
 pub mod ir;
 pub mod kernel;
-#[cfg(any(
-    all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
-    all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
-))]
-mod library;
-mod memory;
 pub mod precompile;
 mod program;
-mod raster;
-/// Render passes and how they draw.
 pub mod render;
 #[cfg(feature = "surface")]
 mod surface;
-mod texels;
+mod system;
 mod texture;
 
 pub use buffer::{Buffer, MemoryLocation};
 pub use bytemuck;
-pub use cache::FileCache;
 pub use commands::{Commands, Dispatch, Fence, Plan};
-pub use device::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, QueueKind};
+pub use device::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, FileCache, QueueKind};
 pub use engine::{Engine, Engines};
 pub use error::{Error, Result};
 pub use half;
 pub use ir::Access;
-pub use memory::MemoryStatus;
 pub use mibri_macros::{KernelType, fragment, function, kernel, vertex};
 pub use precompile::{Precompiled, Precompiler, Profile};
 pub use program::{Invocation, WorkgroupSize};
 #[cfg(feature = "surface")]
 pub use surface::{Frame, Surface};
+pub use system::MemoryStatus;
 pub use texture::{
     AddressMode, Filter, Sampler, SamplerDescriptor, Texture, TextureDescriptor, TextureFormat, TextureKind,
     TextureRegion, TextureUsage,

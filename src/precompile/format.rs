@@ -1,3 +1,5 @@
+//! What devices take kernels as.
+
 use crate::compile::c::{CWriter, Dialect};
 use crate::compile::processor::Instructions;
 use crate::compile::processor::precompiled::{RustSource, RustWriter};

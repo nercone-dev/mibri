@@ -1,7 +1,7 @@
 //! Statements, and the ways that lanes take through them.
 
-use super::super::super::analysis::{Analysis, Shape};
 use super::{Data, Held, Label, Loop, Next, RustWriter, Variable};
+use crate::compile::processor::analysis::{Analysis, Shape};
 use crate::ir::*;
 
 impl<'a> RustWriter<'a> {

@@ -1,3 +1,5 @@
+//! Matrix units.
+
 use super::{IntoIndex, IntoValue, Number, PlaceRoot, Variable, View};
 use crate::ir::{Builder, MemoryPlace, SharedID, Statement, Tile as TileVariable, TileID, TileShape, TileUse};
 use std::marker::PhantomData;
