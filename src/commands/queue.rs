@@ -1,9 +1,9 @@
 //! Work under way, and the host beside it.
 
-use super::hazards::Place;
+use super::access::Place;
 use super::losses::Losses;
 use crate::backend::{Allocation, Command, QueueObject};
-use crate::device::{Lock, QueueKind};
+use crate::device::{Device, Lock, QueueKind};
 use crate::error::{Error, Result};
 use crate::texture::TextureMemory;
 use std::collections::VecDeque;
@@ -222,6 +222,43 @@ impl Queue {
         &self.object
     }
 
+    /// A queue already follows itself. Of several fences on one timeline,
+    /// only the last is needed, even when it failed.
+    pub(super) fn follow(&self, waits: &mut Vec<Fence>, fence: &Fence) {
+        if Arc::ptr_eq(&self.object, &fence.queue) {
+            return;
+        }
+        if let Some(previous) = waits.iter_mut().find(|old| Arc::ptr_eq(&old.queue, &fence.queue)) {
+            if previous.submission < fence.submission {
+                *previous = fence.clone();
+            }
+        } else {
+            waits.push(fence.clone());
+        }
+    }
+
+    /// Both one-shot work and plans pick up the latest upload at submission
+    /// time. Host waits happen before taking the turn, so others can submit.
+    pub(super) fn submit(&self, device: &Device, commands: Arc<Vec<Command>>, mut waits: Vec<Fence>) -> Result<Fence> {
+        if !std::ptr::eq(self, &**device.own_queue()) {
+            let mut last = Lock::get(device.last_upload());
+            if let Some(upload) = last.as_ref() {
+                if upload.is_done().unwrap_or(true) {
+                    *last = None;
+                } else {
+                    self.follow(&mut waits, upload);
+                }
+            }
+        }
+        for fence in &waits {
+            if !self.object.can_follow(&*fence.queue) {
+                // A failed write is reported to those who read its result.
+                drop(fence.wait());
+            }
+        }
+        self.turn().submit(commands, waits)
+    }
+
     /// Keeps everyone else from submitting until it is dropped.
     pub fn turn(&self) -> Turn<'_> {
         let alone = Lock::get(&self.turn);
@@ -273,18 +310,16 @@ impl Drop for Turn<'_> {
 }
 
 impl Turn<'_> {
-    pub(super) fn submit(&self, commands: Vec<Command>, waits: &[Fence]) -> Result<Fence> {
+    pub(super) fn submit(&self, commands: Arc<Vec<Command>>, waits: Vec<Fence>) -> Result<Fence> {
         let queue = self.queue;
         queue.activity.wait_for_host(&commands);
         // What others did before this counts as done before it.
         queue.activity.release_finished();
-        let commands = Arc::new(commands);
         // Without the lock of `running`: some backends wait here, and others
         // may ask how far the work is. The turn keeps the order.
         // SAFETY: `Commands` only makes commands that were checked, and they
         // are kept until they are done.
-        let submission = unsafe { queue.object.submit(commands.clone(), waits) }?;
-        let waits = waits.to_vec();
+        let submission = unsafe { queue.object.submit(commands.clone(), &waits) }?;
         Lock::get(&queue.load.running).push_back(Running { submission, commands, waits });
         queue.release_finished();
         Ok(Fence { queue: queue.object.clone(), owner: Arc::downgrade(&queue.load), submission })

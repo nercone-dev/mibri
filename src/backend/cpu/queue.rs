@@ -87,7 +87,7 @@ impl Jobs {
             // Only for the order. If one failed, those who read what it should have
             // written get to know, and this may have nothing to do with it.
             job.waits.iter().for_each(|fence| drop(fence.wait()));
-            job.commands.iter().try_for_each(|command| Worker::run(&self.team, command))
+            Worker::run(&self.team, &job.commands)
         };
         // Who waits for the job would do so for ever if a panic ended this.
         let result = std::panic::catch_unwind(AssertUnwindSafe(run))

@@ -1,6 +1,6 @@
 //! What failed work should have written.
 
-use super::hazards::{Owner, Place, Usage};
+use super::access::{Owner, Place, Usage};
 use crate::backend::{Allocation, Command, TextureObject};
 use crate::error::Error;
 use std::collections::HashMap;

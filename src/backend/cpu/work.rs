@@ -4,7 +4,7 @@ use super::CPUProgram;
 use super::team::{Invitations, Team};
 use crate::atomic::AtomicU64;
 use crate::backend::host::{AlignedMemory, HostMemory};
-use crate::backend::{Command, GroupCount};
+use crate::backend::{Arguments, Command, GroupCount};
 use crate::compile::processor::Frame;
 use crate::device::{BackendKind, Lock};
 use crate::error::{Error, Result};
@@ -50,7 +50,65 @@ impl Worker {
     /// Bytes for workgroups that a thread keeps for the next dispatch, at most.
     const KEPT: usize = 4 << 20;
 
-    pub fn run(team: &Team, command: &Command) -> Result<()> {
+    /// Large dispatches share their workgroups. Single-group dispatches
+    /// have no work to share individually, but independent neighbors can
+    /// use the team together. A barrier always ends the run.
+    pub fn run(team: &Team, mut commands: &[Command]) -> Result<()> {
+        let single =
+            |command: &Command| matches!(command, Command::Dispatch { groups: GroupCount::Direct([1, 1, 1]), .. });
+        while let Some((first, rest)) = commands.split_first() {
+            if team.size() > 1 && single(first) && rest.first().is_some_and(single) {
+                let count = 1 + rest.iter().take_while(|command| single(command)).count();
+                Self::independent(team, &commands[..count])?;
+                commands = &commands[count..];
+            } else {
+                Self::one(team, first)?;
+                commands = rest;
+            }
+        }
+        Ok(())
+    }
+
+    fn independent(team: &Team, commands: &[Command]) -> Result<()> {
+        let run = |part: &[Command]| part.iter().try_for_each(|command| Self::one(team, command));
+        // Measure a few before waking helpers. As with workgroups, the
+        // leader can finish everything even if no helper arrives.
+        const SAMPLE: usize = 4;
+        if commands.len() <= SAMPLE {
+            return run(commands);
+        }
+        let (sample, rest) = commands.split_at(SAMPLE);
+        let start = Instant::now();
+        run(sample)?;
+        let estimate = start.elapsed().as_nanos() * rest.len() as u128 / SAMPLE as u128;
+        let helpers = (estimate / Work::WORTH.as_nanos()).min((team.size() - 1).min(rest.len() - 1) as u128) as usize;
+        if helpers == 0 {
+            return run(rest);
+        }
+        let part = rest.len().div_ceil((helpers + 1) * 4);
+        let next = AtomicUsize::new(0);
+        let failure = Mutex::new(None);
+        let work = || {
+            loop {
+                let start = next.fetch_add(part, Ordering::Relaxed);
+                if start >= rest.len() {
+                    break;
+                }
+                if let Err(error) = run(&rest[start..(start + part).min(rest.len())]) {
+                    next.store(rest.len(), Ordering::Relaxed);
+                    Lock::get(&failure).get_or_insert(error);
+                    break;
+                }
+            }
+        };
+        team.lead(&work, |others| {
+            others.send(helpers);
+            work();
+        });
+        failure.into_inner().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
+    }
+
+    fn one(team: &Team, command: &Command) -> Result<()> {
         match command {
             Command::Barrier => Ok(()),
             Command::Dispatch { program, arguments, groups, .. } => {
@@ -121,20 +179,17 @@ impl Worker {
         });
     }
 
-    fn dispatch(team: &Team, program: &CPUProgram, arguments: &[u8], count: [u32; 3]) -> Result<()> {
+    fn dispatch(team: &Team, program: &CPUProgram, arguments: &Arguments, count: [u32; 3]) -> Result<()> {
         let total = count.iter().try_fold(1u64, |product, n| product.checked_mul(*n as u64));
         let total = total.ok_or_else(|| Self::failed("more than 2^64 workgroups"))?;
         if total == 0 {
             return Ok(());
         }
-        // The block has to be as aligned as the types in it.
-        let block = AlignedMemory::new(arguments.len())?;
-        // SAFETY: the block is new and as large.
-        unsafe { std::ptr::copy_nonoverlapping(arguments.as_ptr(), block.pointer().as_ptr(), arguments.len()) };
-        let block = Span { from: block.pointer().as_ptr(), to: block.pointer().as_ptr() };
+        // Arguments are aligned for every scalar. All helpers finish before
+        // this borrow ends, so even a replay needs no per-dispatch copy.
         let threads = (team.size() as u64).min(total);
         let next = AtomicU64::new(0);
-        let work = Work { program, arguments: block, count, total, threads, next, failure: Mutex::new(None) };
+        let work = Work { program, arguments, count, total, threads, next, failure: Mutex::new(None) };
         if threads == 1 {
             work.help()?;
         } else {
@@ -171,7 +226,7 @@ impl Worker {
 /// The workgroups of a dispatch, which threads take in parts.
 struct Work<'a> {
     program: &'a CPUProgram,
-    arguments: Span,
+    arguments: &'a Arguments,
     count: [u32; 3],
     total: u64,
     /// Threads that can have a part of it.
@@ -231,7 +286,7 @@ impl Work<'_> {
     /// Calls `f` with memory that is ready for workgroups, if there is any.
     fn with_scratch(&self, f: impl FnOnce(Frame)) -> Result<()> {
         let run = |shared, context| {
-            let arguments = self.arguments.from(0);
+            let arguments = self.arguments.as_ptr();
             let frame = Frame { arguments, shared, context, group: [0; 3], count: self.count, subgroup: 0 };
             // SAFETY: the frontend made the arguments for this kernel and
             // keeps its buffers alive; the memory has the sizes the program

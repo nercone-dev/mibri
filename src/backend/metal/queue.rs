@@ -210,9 +210,16 @@ impl QueueObject for MetalQueue {
 
 enum Current {
     None,
-    /// With the resources it already knows, and those it may write.
-    Compute(Object<dyn MTLComputeCommandEncoder>, HashSet<(usize, bool)>),
+    Compute(Compute),
     Blit(Object<dyn MTLBlitCommandEncoder>),
+}
+
+/// State belongs to one compute encoder, including when copies and fills
+/// use kernels. A new encoder must bind the pipeline again.
+struct Compute {
+    encoder: Object<dyn MTLComputeCommandEncoder>,
+    pipeline: Object<dyn MTLComputePipelineState>,
+    resources: HashSet<(usize, bool)>,
 }
 
 /// Turns commands into those of a command buffer.
@@ -234,7 +241,7 @@ impl Encoder<'_> {
     fn end(&mut self) {
         match std::mem::replace(&mut self.current, Current::None) {
             Current::None => {}
-            Current::Compute(encoder, _) => encoder.endEncoding(),
+            Current::Compute(compute) => compute.encoder.endEncoding(),
             Current::Blit(encoder) => encoder.endEncoding(),
         }
     }
@@ -249,9 +256,16 @@ impl Encoder<'_> {
         Ok(encoder)
     }
 
-    fn compute(&mut self) -> Result<Object<dyn MTLComputeCommandEncoder>> {
-        if let Current::Compute(encoder, _) = &self.current {
-            return Ok(encoder.clone());
+    fn compute(
+        &mut self,
+        pipeline: &Object<dyn MTLComputePipelineState>,
+    ) -> Result<Object<dyn MTLComputeCommandEncoder>> {
+        if let Current::Compute(compute) = &mut self.current {
+            if !std::ptr::eq(&*compute.pipeline, &**pipeline) {
+                compute.encoder.setComputePipelineState(pipeline);
+                compute.pipeline = pipeline.clone();
+            }
+            return Ok(compute.encoder.clone());
         }
         self.end();
         let encoder = self.buffer.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent);
@@ -261,7 +275,12 @@ impl Encoder<'_> {
             encoder.setBuffer_offset_atIndex(Some(&*self.context.textures.buffer), 0, 1);
             encoder.setBuffer_offset_atIndex(Some(&*self.context.samplers.buffer), 0, 2);
         }
-        self.current = Current::Compute(encoder.clone(), HashSet::new());
+        encoder.setComputePipelineState(pipeline);
+        self.current = Current::Compute(Compute {
+            encoder: encoder.clone(),
+            pipeline: pipeline.clone(),
+            resources: HashSet::new(),
+        });
         Ok(encoder)
     }
 
@@ -330,8 +349,8 @@ impl Encoder<'_> {
         match command {
             // Within a blit or render encoder Metal keeps the order itself.
             Command::Barrier => {
-                if let Current::Compute(encoder, _) = &self.current {
-                    encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                if let Current::Compute(compute) = &self.current {
+                    compute.encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
                 }
                 Ok(())
             }
@@ -349,8 +368,7 @@ impl Encoder<'_> {
                 let unit = if (from.1 | to.1 | size) % 4 == 0 { 4 } else { 1 };
                 let (source, target) = (Self::memory(&from.0)?, Self::memory(&to.0)?);
                 let tools = self.context.tools()?;
-                let encoder = self.compute()?;
-                encoder.setComputePipelineState(if unit == 4 { &tools.copy } else { &tools.copy_bytes });
+                let encoder = self.compute(if unit == 4 { &tools.copy } else { &tools.copy_bytes })?;
                 // The shader counts with 32 bits.
                 let most = unit << 30;
                 for start in (0..size.div_ceil(most)).map(|part| part * most) {
@@ -447,14 +465,13 @@ impl Encoder<'_> {
 
     fn dispatch(
         &mut self,
-        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        pipeline: &Object<dyn MTLComputePipelineState>,
         arguments: &[u8],
         workgroup: [u32; 3],
         groups: &GroupCount,
         resources: &[(Resource, Access)],
     ) -> Result<()> {
-        let encoder = self.compute()?;
-        encoder.setComputePipelineState(pipeline);
+        let encoder = self.compute(pipeline)?;
         // SAFETY: Metal copies the bytes; the index is the one kernels use.
         unsafe {
             self.give_arguments(
@@ -463,11 +480,11 @@ impl Encoder<'_> {
                 |buffer| encoder.setBuffer_offset_atIndex(Some(buffer), 0, 0),
             )?;
         }
-        if let Current::Compute(_, known) = &mut self.current {
+        if let Current::Compute(compute) = &mut self.current {
             for (resource, access) in resources {
                 let Some(resource) = Self::resource(resource)? else { continue };
                 let key = std::ptr::from_ref(resource).cast::<()>() as usize;
-                if known.insert((key, *access == Access::ReadWrite)) {
+                if compute.resources.insert((key, *access == Access::ReadWrite)) {
                     encoder.useResource_usage(resource, Self::usage(*access));
                 }
             }
@@ -512,8 +529,7 @@ impl Encoder<'_> {
             return Ok(());
         }
         let pipeline = &self.context.tools()?.fill;
-        let encoder = self.compute()?;
-        encoder.setComputePipelineState(pipeline);
+        let encoder = self.compute(pipeline)?;
         // SAFETY: the value is copied.
         unsafe { encoder.setBytes_length_atIndex(NonNull::from(&value).cast(), 4, 3) };
         // The shader counts with 32 bits.

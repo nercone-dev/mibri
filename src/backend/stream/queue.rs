@@ -168,14 +168,7 @@ impl StreamQueue {
         }
     }
 
-    /// `functions` are those of this device, and `words` memory for arguments.
-    fn run(
-        &self,
-        functions: &StreamFunctions,
-        command: &Command,
-        room: &mut Option<StreamAllocation>,
-        words: &mut Vec<u128>,
-    ) -> Result<()> {
+    fn run(&self, functions: &StreamFunctions, command: &Command, room: &mut Option<StreamAllocation>) -> Result<()> {
         let failed = |message: &str| self.device.driver.failed(message);
         match command {
             // A stream does one thing after the other.
@@ -191,12 +184,8 @@ impl StreamQueue {
                 if [x, y, z].contains(&0) {
                     return Ok(());
                 }
-                // The driver reads the block as the one parameter of the
-                // kernel, which has the alignment of 16 bytes.
-                words.clear();
-                words.resize(arguments.len().div_ceil(16), 0);
-                bytemuck::cast_slice_mut::<u128, u8>(words)[..arguments.len()].copy_from_slice(arguments);
-                let mut parameters = [words.as_ptr().cast_mut().cast::<c_void>()];
+                // One aligned argument, borrowed while the driver copies it.
+                let mut parameters = [arguments.as_ptr().cast_mut().cast::<c_void>()];
                 let [width, height, depth] = *workgroup;
                 // SAFETY: the block has the size the kernel was built for,
                 // which the frontend checked. The driver copies it.
@@ -250,9 +239,8 @@ impl QueueObject for StreamQueue {
         }
         let mut room = Lock::get(&self.turn);
         let _open = self.reclaimer.yard.gate.read().unwrap_or_else(PoisonError::into_inner);
-        let mut words = Vec::new();
         let result = self.device.functions().and_then(|functions| {
-            commands.iter().try_for_each(|command| self.run(functions, command, &mut room, &mut words))?;
+            commands.iter().try_for_each(|command| self.run(functions, command, &mut room))?;
             self.mark()
         });
         let event = match result {

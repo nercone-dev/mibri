@@ -42,6 +42,9 @@ fn main() -> mibri::Result<()> {
   Matrix units (Apple GPUs, Vulkan cooperative matrices, AMD WMMA, NVIDIA MMA), subgroups,
   half floats, packed dot products and 64-bit atomics are within reach of
   portable code.
+- **Reusable plans.** Record a sequence of kernels, copies and render passes once.
+  [`Commands::finish`](https://github.com/nercone-dev/mibri/blob/main/docs/devices.md#reusable-plans)
+  groups independent work so each new input can use the same schedule.
 - **Algorithms included.** Reductions, running sums, sorting and matrix products.
 
 ## Backends

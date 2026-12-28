@@ -606,3 +606,38 @@ fn failures_end_with_a_part_of_a_texture() {
         assert_eq!(buffer.read().unwrap(), [5; 16]);
     });
 }
+
+#[test]
+fn a_failed_execution_does_not_poison_the_plan() {
+    Devices::each(|device| {
+        let (device, fail) = Faulty::device(device);
+        let out = device.buffer::<u32>(64).unwrap();
+        let mut commands = device.commands();
+        commands.dispatch(ones(&out), 64).unwrap();
+        let plan = commands.finish();
+        fail();
+        let failed = plan.submit().unwrap();
+        assert!(failed.wait().is_err());
+        assert!(out.read().is_err());
+        plan.submit().unwrap().wait().unwrap();
+        assert_eq!(out.read().unwrap(), [1; 64]);
+        assert!(failed.wait().is_err());
+    });
+}
+
+#[test]
+fn divided_dispatches_are_one_step_in_a_plan() {
+    Devices::each(|device| {
+        let device = Small::device(device, 4 << 20);
+        let out = device.buffer::<u32>(1000).unwrap();
+        let copy = device.buffer::<u32>(1000).unwrap();
+        let mut commands = device.commands();
+        commands.clear(&out).unwrap();
+        commands.dispatch(ones(&out), 1000).unwrap();
+        commands.copy(&out, &copy).unwrap();
+        let plan = commands.finish();
+        assert_eq!(plan.batches(), 3);
+        plan.submit().unwrap().wait().unwrap();
+        assert_eq!(copy.read().unwrap(), [1; 1000]);
+    });
+}

@@ -13,6 +13,7 @@ then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is 
 |---|---|
 | `tests/scalars.rs` | Arithmetic and conversions of every type, against Rust's own |
 | `tests/compute.rs` | Control flow, workgroups, atomics, structures, queues, errors |
+| `tests/plans.rs` | Cross-queue waits, simultaneous submissions, replay of kernels, scans, transfers and render passes |
 | `tests/textures.rs` | Formats, sampling, storage, handles |
 | `tests/render.rs` | Coverage, interpolation, depth, blending, multisampling |
 | `tests/algorithms.rs` | `mibri::algorithm`, against simple code on the host |
@@ -63,8 +64,7 @@ ZLUDA accepts PTX that NVIDIA refuses, so generated PTX should also go through N
 
 The tests in `src/backend/vulkan/surface.rs` show pictures without a window (`VK_EXT_headless_surface`, which Mesa's drivers have). `cargo test --lib` runs them
 with the validation layers, whose messages only show with `-- --nocapture`. `cargo run -p window -- <backend> <frames>` checks real windows, and
-`cargo run --release -p benchmark` speed: all of it, or only `matrices` or `many` (small pieces of
-work). `MIBRI_BACKEND` chooses the backend there, too.
+`cargo run --release -p benchmark` speed: all of it, or only `matrices`, `many` (small pieces of work) or `plans` (recording and replay). `MIBRI_BACKEND` chooses the backend there, too.
 
 The version for x86-64 without AVX2 needs a processor without it: `qemu-x86_64 -cpu Nehalem`.
 

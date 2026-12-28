@@ -7,6 +7,9 @@ of them. What decides is mostly how a kernel uses memory.
 
 - **Submit work together.** Record several dispatches into one `Commands`. Starting
   work and waiting for it costs from some microseconds to a fraction of a millisecond.
+- **Reuse recurring work.** A [plan](devices.md#reusable-plans) pays for argument
+  packing, validation and scheduling once. It holds on to its temporary allocations.
+  Use `Commands::submit` directly for work that runs just once.
 - **Leave data on the device.** Reading results after every step makes both sides
   wait. `fence.is_done()` asks without waiting.
 - **Make things known early.** `#[constant]` parameters, generic types and `#[unroll]`
@@ -101,6 +104,10 @@ tell, lasts long enough for them (some ten microseconds each), so small dispatch
 Threads look for more work before they sleep, for a tenth of a millisecond at most. How long depends on how soon work
 followed before: a program that does a little sixty times a second does not keep processors awake in between.
 
+When a row of independent dispatches each has only one workgroup, the CPU can
+share those dispatches across threads. It times a few first to decide how many
+helpers to wake. A barrier ends the row.
+
 `Fence::wait`, and whatever else waits for results, runs work that nobody started yet on the
 thread that calls it: that is sooner than to wake another. (Except with a time limit.) It
 computes with the usual float mode there, and leaves the thread's own as it was.
@@ -134,3 +141,10 @@ cargo run --release -p benchmark
 
 measures all devices of a machine. Always measure with `--release`: the
 kernels of the CPU backend and the recording of kernels are part of your program.
+
+`cargo run --release -p benchmark -- plans` measures 512 independent slices, with
+two dependent dispatches of 64 invocations per slice. After warming up both paths
+it alternates their order and reports the median of 11 runs per path, including
+submission and waiting. The first path records afresh each time. The second
+replays a plan, with the one-time recording and scheduling cost shown separately.
+The benchmark checks the final values of all slices.

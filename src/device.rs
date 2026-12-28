@@ -2,24 +2,23 @@ mod info;
 mod known;
 mod options;
 mod pool;
+mod programs;
 
 pub use info::{BackendKind, DeviceInfo, DeviceKind, QueueKind};
 pub use options::DeviceOptions;
 
 use crate::backend::host::HostMemory;
-use crate::backend::{Allocation, Backend, Backends, Program, QueueObject};
+use crate::backend::{Allocation, Backend, Backends, QueueObject};
 use crate::buffer::{Buffer, MemoryLocation};
 use crate::commands::{Activity, Commands, Fence, Queue};
 use crate::error::{Error, Result};
-use crate::ir::{AtomicOp, Kernel, Op, Parameter, Scalar, Stage, Statement, TextureModel};
 use crate::kernel::Element;
 use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
-use crate::program::{Invocation, ProgramKey};
-use crate::render::PipelineState;
+use crate::program::Invocation;
 use crate::texture::{Sampler, SamplerDescriptor, Texture, TextureDescriptor};
-use known::Known;
 use pool::Pool;
+use programs::Programs;
 use std::fmt;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -28,8 +27,7 @@ struct Inner {
     backend: Arc<dyn Backend>,
     activity: Arc<Activity>,
     queue: Arc<Queue>,
-    programs: Known<ProgramKey, Compiled>,
-    pairs: Known<PipelineKey, Pair>,
+    programs: Programs,
     /// Memory of the host that uploads go through.
     staging: Pool,
     /// Memory of the host that results go through.
@@ -38,28 +36,6 @@ struct Inner {
     scratch: Pool,
     raster_memory: u64,
     last_upload: Mutex<Option<Fence>>,
-}
-
-type PipelineKey = (ProgramKey, ProgramKey, PipelineState);
-
-/// A compiled kernel and what the dispatch has to know about it.
-#[derive(Clone)]
-pub(crate) struct Compiled {
-    pub program: Arc<dyn Program>,
-    /// Whether it only runs in whole workgroups.
-    pub collective: bool,
-    pub parameters: Arc<[Parameter]>,
-}
-
-/// A pair of shaders that suit each other.
-#[derive(Clone)]
-pub(crate) struct Pair {
-    /// Compiled together, if the device has hardware that draws.
-    pub pipeline: Option<Arc<dyn Program>>,
-    /// How many numbers the vertex shader passes on.
-    pub varyings: u32,
-    vertex: Arc<[Parameter]>,
-    fragment: Arc<[Parameter]>,
 }
 
 /// A processor or GPU that runs kernels. Clones are the same device; it can be
@@ -98,10 +74,6 @@ impl Lock {
 }
 
 impl Device {
-    /// Bytes of private arrays an invocation can have. Many run at a time, so
-    /// that more would not fit on any device.
-    const PRIVATE_MEMORY: u64 = 64 << 10;
-
     /// Every device of this machine, the best ones for general use first.
     ///
     /// This loads the drivers of all backends, which takes time and memory that stay
@@ -227,8 +199,7 @@ impl Device {
             backend,
             activity,
             queue,
-            programs: Known::new(options.kept_programs),
-            pairs: Known::new(options.kept_programs),
+            programs: Programs::new(options.kept_programs),
             staging: Pool::new(MemoryLocation::DeviceWrite, 1 << 14, Buffer::<u8>::PIECE * 4),
             results: Pool::new(MemoryLocation::HostRead, 1 << 16, Buffer::<u8>::PIECE * 2),
             scratch: Pool::new(MemoryLocation::Device, 1 << 12, options.kept_memory),
@@ -302,8 +273,9 @@ impl Device {
     ///
     /// # Safety
     ///
-    /// The memory must stay valid until the buffer and its clones are gone and the work
-    /// using them was waited for ([`Fence::wait`], [`wait`](Self::wait)). The host must not touch what the device
+    /// The memory must stay valid until all buffers, invocations, recorded commands
+    /// and [`plans`](crate::Plan) that refer to it are gone and all submitted work
+    /// using it was waited for ([`Fence::wait`], [`wait`](Self::wait)). The host must not touch what the device
     /// writes, or write what it reads, while such work runs. A kernel must not
     /// write to memory that is read-only for the host. Memory that is imported
     /// twice is two buffers to Mibri: work on one does not wait for work on the
@@ -378,96 +350,6 @@ impl Device {
     /// Compiles the kernel of an invocation now instead of at its first use.
     pub fn prepare(&self, invocation: &Invocation) -> Result<()> {
         self.compiled(invocation).map(|_| ())
-    }
-
-    pub(crate) fn compiled(&self, invocation: &Invocation) -> Result<Compiled> {
-        invocation.check(self, Stage::Compute)?;
-        let compiled = self.0.programs.get_or_make(&invocation.key, || {
-            self.check_workgroup(invocation.name(), invocation.key.workgroup)?;
-            let kernel = invocation.build(self.0.backend.target())?;
-            self.check_kernel(&kernel)?;
-            Ok(Compiled {
-                program: self.with_room(|| self.0.backend.compile(&kernel))?,
-                collective: kernel.collective,
-                parameters: kernel.parameters.into(),
-            })
-        })?;
-        invocation.check_parameters(&compiled.parameters)?;
-        Ok(compiled)
-    }
-
-    /// Kernels are built for sizes that make sense only.
-    fn check_workgroup(&self, name: &str, size: [u32; 3]) -> Result<()> {
-        let (info, most) = (self.info(), self.info().max_workgroup_invocations);
-        let invocations = size.iter().fold(1u64, |product, n| product.saturating_mul(*n as u64));
-        if invocations > most as u64 {
-            return Err(Error::Kernel(format!("{name}: a workgroup of {size:?}; {} allows {most} in all", info.name)));
-        }
-        Ok(())
-    }
-
-    fn check_kernel(&self, kernel: &Kernel) -> Result<()> {
-        let info = self.info();
-        let fail = |message: String| Err(Error::Kernel(format!("{}: {message}", kernel.name)));
-        let words = self.0.backend.target().shared_words;
-        let size = kernel.shared_size_with(&|scalar| if words.contains(&scalar) { 4 } else { scalar.size() });
-        if size > info.max_shared_memory as u64 {
-            let most = info.max_shared_memory;
-            return fail(format!("{size} bytes of shared memory; {} allows {most}", info.name));
-        }
-        if !kernel.tiles.is_empty() && !kernel.workgroup[0].is_multiple_of(info.subgroup_size) {
-            let lanes = info.subgroup_size;
-            return fail(format!("with tiles a workgroup's first axis must be a multiple of {lanes}"));
-        }
-        if kernel.private_size() > Self::PRIVATE_MEMORY {
-            let (size, most) = (kernel.private_size(), Self::PRIVATE_MEMORY);
-            return fail(format!("{size} bytes of private arrays; an invocation has {most}"));
-        }
-        if !info.float64 && kernel.values.contains(&Scalar::F64) {
-            return fail(format!("{} has no f64", info.name));
-        }
-        if !info.atomic64
-            && kernel.contains(&|s| match s {
-                Statement::Let(id, Op::Atomic { .. } | Op::CompareExchange { .. }) => kernel.scalar(*id).size() == 8,
-                _ => false,
-            })
-        {
-            return fail(format!("{} has no 64-bit atomic operations", info.name));
-        }
-        let adds_floats = |statement: &Statement| match statement {
-            Statement::Let(id, Op::Atomic { op: AtomicOp::Add, .. }) => kernel.scalar(*id).is_float(),
-            _ => false,
-        };
-        if !self.0.backend.target().float_atomics && kernel.contains(&adds_floats) {
-            return fail(format!("{} has no atomic sums of floats", info.name));
-        }
-        Ok(())
-    }
-
-    /// Builds and checks two shaders, then compiles them, unless that is done
-    /// already.
-    pub(crate) fn pair(&self, vertex: &Invocation, fragment: &Invocation, state: &PipelineState) -> Result<Pair> {
-        let key = (vertex.key.clone(), fragment.key.clone(), state.clone());
-        let pair = self.0.pairs.get_or_make(&key, || {
-            let target = self.0.backend.target();
-            let (vertex, fragment) = (vertex.build(target)?, fragment.build(target)?);
-            self.check_kernel(&vertex)?;
-            self.check_kernel(&fragment)?;
-            state.check(&vertex, &fragment)?;
-            // (Without such hardware, `Rasterizer` makes the shaders a part of its kernels.)
-            let pipeline = (target.textures == TextureModel::Hardware)
-                .then(|| self.with_room(|| self.0.backend.pipeline(&vertex, &fragment, state)))
-                .transpose()?;
-            Ok(Pair {
-                pipeline,
-                varyings: vertex.interface.varyings.len() as u32,
-                vertex: vertex.parameters.into(),
-                fragment: fragment.parameters.into(),
-            })
-        })?;
-        vertex.check_parameters(&pair.vertex)?;
-        fragment.check_parameters(&pair.fragment)?;
-        Ok(pair)
     }
 
     pub(crate) fn raster_memory(&self) -> u64 {

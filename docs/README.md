@@ -7,7 +7,7 @@ This directory is for people who use Mibri. How Mibri is built, and why, is in
 | File | Subject |
 |---|---|
 | [kernels.md](kernels.md) | Writing kernels: values, variables, control flow, workgroups, structures, pointers, constants |
-| [devices.md](devices.md) | Devices, buffers, commands, fences and queues |
+| [devices.md](devices.md) | Devices, buffers, commands, reusable plans, fences and queues |
 | [precompiling.md](precompiling.md) | Compiling kernels together with the program, which is best for all of them, and for CPUs above all |
 | [rendering.md](rendering.md) | Shaders, render passes, textures and windows |
 | [algorithms.md](algorithms.md) | Reductions, running sums, sorting and matrix products |

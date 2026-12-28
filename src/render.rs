@@ -5,7 +5,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Stage, TextureModel};
 use crate::kernel::{Element, Global};
-use crate::program::Invocation;
+use crate::program::{Arguments, Invocation};
 use crate::raster::Rasterizer;
 use crate::texture::{Texture, TextureFormat, TextureMemory};
 use mibri_macros::kernel;
@@ -400,9 +400,9 @@ pub struct Draw {
     /// The compiled shaders with their state.
     pub program: Arc<dyn Program>,
     /// The argument block of the vertex shader.
-    pub vertex_arguments: Vec<u8>,
+    pub vertex_arguments: Arguments,
     /// The argument block of the fragment shader.
-    pub fragment_arguments: Vec<u8>,
+    pub fragment_arguments: Arguments,
     /// Where the vertices come from.
     pub vertices: Vertices,
     /// The instances that are drawn.

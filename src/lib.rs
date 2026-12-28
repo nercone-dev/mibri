@@ -43,7 +43,7 @@ mod texture;
 pub use buffer::{Buffer, MemoryLocation};
 pub use bytemuck;
 pub use cache::FileCache;
-pub use commands::{Commands, Dispatch, Fence};
+pub use commands::{Commands, Dispatch, Fence, Plan};
 pub use device::{BackendKind, Device, DeviceInfo, DeviceKind, DeviceOptions, DeviceQueue, QueueKind};
 pub use engine::{Engine, Engines};
 pub use error::{Error, Result};
@@ -68,7 +68,7 @@ pub mod prelude {
         Load, Pass, Store, Targets, Topology,
     };
     pub use crate::{
-        BackendKind, Buffer, Commands, Device, Dispatch, Invocation, KernelType, SamplerDescriptor, Texture,
+        BackendKind, Buffer, Commands, Device, Dispatch, Invocation, KernelType, Plan, SamplerDescriptor, Texture,
         TextureDescriptor, TextureFormat, TextureRegion, fragment, function, half::f16, kernel, vertex,
     };
 }

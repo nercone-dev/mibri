@@ -100,7 +100,9 @@ fetch from the host. `HostRead` is for results that the host reads. All three ar
 save a copy.
 
 `Device::import` gives the device memory that the host already has, such as a mapped
-file, without copying it. It is `unsafe`, because the memory has to outlive its use.
+file, without copying it. It is `unsafe`. Keep the mapping alive until all buffers,
+invocations, command lists and plans that refer to it have been dropped and
+all work using it has finished.
 
 ### How much memory is left
 
@@ -213,6 +215,61 @@ an axis, 65535 with some devices, are left out.
 waits for the fence of a device of another backend: then it waits for that work first.
 Its `Fence` tells when the work is done, and gives the error if it failed. `Buffer::read` waits by
 itself.
+
+## Reusable plans
+
+When the same work runs for every frame or iteration, record it once and call
+`Commands::finish`. The resulting `Plan` can run any number of times on its original queue.
+For instance, the two halves of a signal can be processed in parallel.
+
+```rust
+use mibri::prelude::*;
+
+#[kernel]
+fn amplify(samples: &mut [f32]) {
+    samples[Global::id().x] *= 2.0;
+}
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let input = device.buffer::<f32>(4)?;
+let output = device.buffer::<f32>(4)?;
+let mut commands = device.commands();
+for range in [0..2, 2..4] {
+    let part = output.slice(range.clone());
+    commands.copy(&input.slice(range), &part)?;
+    commands.dispatch(amplify(&part), 2)?;
+}
+let plan = commands.finish();
+assert_eq!(plan.batches(), 2); // both copies, then both kernels
+
+for frame in [[1., 2., 3., 4.], [5., 6., 7., 8.]] {
+    input.write(&frame)?;
+    let done = plan.submit()?;
+    done.wait()?;
+    assert_eq!(output.read()?, frame.map(|x| 2.0 * x));
+}
+# Ok(())
+# }
+```
+
+- **Fixed at recording time** are scalar arguments, program specializations, buffer
+  slices, texture bindings, render targets and direct dispatch sizes. Data passed to
+  `Commands::write` and `Commands::write_texture` is uploaded again on every run.
+- **Read at execution time** are the contents of buffers and textures, including counts
+  for `Dispatch::Indirect`. Use a small buffer for a parameter that varies each frame.
+  For a window, consider a persistent offscreen target and a separate pass for the
+  current surface frame.
+- **Kept by the plan** are programs, resources, temporary storage and any fences
+  recorded with `wait_for`. Clones share these. Drop all copies to release them
+  after the last submission finishes. Each submission has its own fence.
+- **Scheduling** respects overlapping reads and writes, including slices of the
+  same allocation. A plan may bring independent work forward. `batches()` tells how
+  many successive groups it formed. The hardware decides what can overlap.
+
+For a new dependency on another queue each time, use `plan.submit_after(&[uploaded])?`.
+Only that submission waits for the extra fence. Host writes completed before submission
+are visible on every execution, as with `Commands::submit`.
 
 ## Several queues
 

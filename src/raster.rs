@@ -360,7 +360,7 @@ impl Rasterizer {
             // Where they start among all, until it is known where these are.
             let [vertex_arguments, fragment_arguments] = shaders.map(|shader| {
                 let start = blocks.len() * size_of::<UInt4>();
-                blocks.extend(shader.block().into_iter().map(Vector));
+                blocks.extend(shader.block().iter().copied().map(Vector));
                 start as u64
             });
             let addresses = Member { indices, vertex_arguments, fragment_arguments, ..Member::zeroed() };

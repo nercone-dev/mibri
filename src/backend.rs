@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::ir::{Access, Kernel, Target};
 use crate::memory::MemoryStatus;
 use crate::precompile::Profile;
+pub use crate::program::Arguments;
 use crate::render::{PipelineState, RenderPass};
 use crate::texture::{SamplerDescriptor, TextureDescriptor, TextureRegion};
 pub use crate::texture::{SamplerStorage, TextureMemory, TextureStorage};
@@ -147,7 +148,7 @@ pub enum Writes {
 pub enum Command {
     Dispatch {
         program: Arc<dyn Program>,
-        arguments: Vec<u8>,
+        arguments: Arguments,
         workgroup: [u32; 3],
         groups: GroupCount,
         resources: Arc<[(Resource, Access)]>,
@@ -191,7 +192,8 @@ pub trait QueueObject: Send + Sync {
     ///
     /// Commands do not check anything: their ranges must lie in their memory,
     /// their arguments must be made for their programs, and what kernels reach
-    /// must be among the resources. The caller keeps `commands`, and with them
+    /// must be among the resources. Between barriers, independent commands
+    /// may run concurrently. The caller keeps `commands`, and with them
     /// their resources, until the submission is over.
     unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[crate::commands::Fence]) -> Result<u64>;
     /// Whether a submission is done. An error says that it is over and failed:

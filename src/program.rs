@@ -1,3 +1,5 @@
+mod arguments;
+
 use crate::backend::{Allocation, Resource};
 use crate::buffer::Buffer;
 use crate::device::{Device, WeakDevice};
@@ -7,6 +9,7 @@ use crate::ir::{
 };
 use crate::kernel::{Element, FragmentInput, Handle, KernelType, TextureParameter};
 use crate::texture::{Sampler, SamplerStorage, Texture, TextureStorage};
+pub use arguments::Arguments;
 use std::any::TypeId;
 use std::fmt::{self, Write};
 use std::sync::Arc;
@@ -60,7 +63,7 @@ pub struct Invocation {
     pub(crate) name: &'static str,
     pub(crate) key: ProgramKey,
     /// The argument block, whose header is filled in when it is used.
-    block: Vec<u8>,
+    block: Arguments,
     /// What lies in the block.
     parameters: Vec<Parameter>,
     pub(crate) resources: Vec<(Resource, Access)>,
@@ -83,14 +86,11 @@ impl Invocation {
     /// function pointers can: compiled programs are found by it.
     pub fn new(stage: Stage, name: &'static str, location: &'static str) -> Self {
         let workgroup = if stage == Stage::Compute { [64, 1, 1] } else { [1; 3] };
-        // Room for the arguments most kernels have.
-        let mut block = Vec::with_capacity(128);
-        block.resize(Kernel::HEADER as usize, 0);
         Self {
             stage,
             name,
             key: ProgramKey { body: TypeId::of::<()>(), location, constants: String::new(), workgroup },
-            block,
+            block: Arguments::new(),
             parameters: Vec::with_capacity(4),
             resources: Vec::new(),
             device: None,
@@ -131,10 +131,9 @@ impl Invocation {
 
     /// Adds a parameter behind the others, whatever its offset is.
     fn argument(&mut self, parameter: Parameter, bytes: &[u8]) {
-        let parameter = parameter.after(self.block.len() as u32);
-        self.block.resize(parameter.offset() as usize, 0);
-        self.block.extend(bytes);
-        self.block.resize((parameter.offset() + parameter.size()) as usize, 0);
+        let end = self.parameters.last().map_or(Kernel::HEADER, |last| last.offset() + last.size());
+        let parameter = parameter.after(end);
+        self.block.write(parameter, bytes);
         self.parameters.push(parameter);
     }
 
@@ -225,13 +224,8 @@ impl Invocation {
     }
 
     /// The argument block, whose header holds nothing yet, as whole vectors.
-    pub(crate) fn block(&self) -> Vec<[u32; 4]> {
-        let words = self.block.chunks(16).map(|chunk| {
-            let mut bytes = [0; 16];
-            bytes[..chunk.len()].copy_from_slice(chunk);
-            bytemuck::cast(bytes)
-        });
-        words.collect()
+    pub(crate) fn block(&self) -> &[[u32; 4]] {
+        self.block.vectors()
     }
 
     /// Says that the kernel reaches a buffer through a pointer, which keeps it
@@ -382,11 +376,8 @@ impl Invocation {
     /// The whole argument block for a dispatch of this many invocations.
     /// `size` is `None` if the device reads it from memory, and `first` the
     /// workgroup it starts with.
-    pub(crate) fn arguments(&mut self, size: Option<[u32; 3]>, first: [u32; 3]) -> &mut Vec<u8> {
-        let [x, y, z] = size.unwrap_or([u32::MAX; 3]);
-        let header = [x, y, z, size.is_none() as u32, first[0], first[1], first[2], 0];
-        self.block[..Kernel::HEADER as usize].copy_from_slice(bytemuck::cast_slice(&header));
-        self.block.resize(self.block.len().next_multiple_of(16), 0);
+    pub(crate) fn arguments(&mut self, size: Option<[u32; 3]>, first: [u32; 3]) -> &mut Arguments {
+        self.block.header(size, first);
         &mut self.block
     }
 }

@@ -73,10 +73,10 @@ impl<K: Clone + Eq + Hash, V: Clone> Known<K, V> {
         let oldest = || known.iter().min_by_key(|(_, (used, _))| *used).map(|(key, _)| key.clone());
         let gone = if known.len() >= self.most && !known.contains_key(&key) { oldest() } else { None };
         let gone = gone.and_then(|key| known.remove(&key));
-        known.insert(key, (*now, value));
+        let replaced = known.insert(key, (*now, value));
         drop(values);
         // Drivers may take a while to free it.
-        drop(gone);
+        drop((gone, replaced));
     }
 
     /// Made without the lock: two threads may do the same work once, but none

@@ -82,6 +82,57 @@ impl Benchmark {
         Ok(())
     }
 
+    /// Two dependent dispatches per slice and no dependencies between slices.
+    /// Measure the end-to-end cost of recording each time versus replaying.
+    fn plans(&self) -> Result<()> {
+        const CHAINS: usize = 512;
+        const LANES: usize = 64;
+        let x = self.device.buffer_from(&[1.0f32; LANES])?;
+        let y = self.device.buffer_from(&vec![0.0f32; LANES * CHAINS])?;
+        let record = || -> Result<Commands> {
+            let mut commands = self.device.commands();
+            for i in 0..CHAINS {
+                let slice = y.slice(i * LANES..(i + 1) * LANES);
+                for _ in 0..2 {
+                    commands.dispatch(axpy(0.5, &x, &slice), LANES as u32)?;
+                }
+            }
+            Ok(commands)
+        };
+        if self.is_rehearsal {
+            // Only one specialization is needed for either path.
+            self.device.run(axpy(0.5, &x, &y), LANES as u32)?;
+            return Ok(());
+        }
+        record()?.submit()?.wait()?;
+        let start = Instant::now();
+        let plan = record()?.finish();
+        let setup = start.elapsed();
+        plan.submit()?.wait()?;
+
+        const RUNS: usize = 11;
+        let mut times = [(); 2].map(|_| Vec::with_capacity(RUNS));
+        for i in 0..RUNS {
+            for mode in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                let done = if mode == 0 { record()?.submit()? } else { plan.submit()? };
+                done.wait()?;
+                times[mode].push(start.elapsed().as_secs_f64());
+            }
+        }
+        assert!(y.read()?.iter().all(|value| *value == (2 + 2 * RUNS) as f32));
+        println!(
+            "  {CHAINS} chains of two dispatches, {} batches, {:.3} ms to record and schedule",
+            plan.batches(),
+            setup.as_secs_f64() * 1e3
+        );
+        for (name, mut samples) in ["record and run", "replay"].into_iter().zip(times) {
+            samples.sort_by(f64::total_cmp);
+            Self::report(name, (2 * CHAINS) as f64 * 1e-6, "M/s   ", samples[RUNS / 2]);
+        }
+        Ok(())
+    }
+
     /// Many small pieces of work: what the library itself costs.
     fn many(&self) -> Result<()> {
         let values = self.device.buffer_from(&[1.0f32; 64])?;
@@ -167,8 +218,11 @@ impl Benchmark {
         std::env::args().skip(1).any(|argument| argument == what)
     }
 
-    /// `matrices` or `many` as an argument measures only these.
+    /// An argument selects a single benchmark.
     pub fn run(&self) -> Result<()> {
+        if Self::is_asked("plans") {
+            return self.plans();
+        }
         if Self::is_asked("matrices") {
             return self.products();
         }
@@ -200,6 +254,7 @@ impl Benchmark {
 
         self.products()?;
         self.many()?;
+        self.plans()?;
 
         let descriptor = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1920, 1080).target();
         let target = self.device.texture(descriptor)?;

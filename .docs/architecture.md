@@ -30,8 +30,8 @@ backend::*          compiles, runs   through the driver of the device
 ```
 
 Above the backends, `Device`, `Buffer`, `Texture` and `Commands` are the same for all.
-`Commands` finds out which commands depend on each other and puts barriers between
-them. A backend never decides that by itself.
+`Commands` validates and records work. The scheduler produces a list with barriers
+for immediate submission or a reusable `Plan`. The same queue code submits both.
 
 | Module | Role |
 |---|---|
@@ -42,7 +42,11 @@ them. A backend never decides that by itself.
 | `precompile` | Kernels that are compiled with a program: `Precompiler` for build scripts, `Precompiled` in the program, `Profile` and `Format` of devices, `Fingerprint` of kernels |
 | `library` | Loads drivers |
 | `backend` | The traits `Backend`, `QueueObject`, `Allocation`, `Program`, ... and their implementations. `stream.rs` is what CUDA and HIP share, `idle.rs` a device that does nothing, and `recorder.rs` shows kernels to someone else |
-| `device`, `buffer`, `texture`, `commands`, `program`, `render`, `surface` | The API |
+| `device`, `buffer`, `texture`, `program`, `render`, `surface` | Device and resource handles, invocations, rendering and windows |
+| `device/programs` | Device limits, argument checks and program caches for kernels and shader pairs |
+| `commands/dispatch`, `commands/transfer` | Grid validation, indirect counts, staging and texture layouts |
+| `commands/access`, `commands/schedule` | Resource ranges and dependencies across compute, drawing and transfers |
+| `commands/plan`, `commands/queue`, `commands/losses` | Replay, submission, resource lifetime and failure propagation |
 | `raster`, `texels` | Rendering and textures for devices that have neither |
 | `algorithm` | Kernels everyone needs |
 
@@ -329,11 +333,32 @@ malice: who can write to the directory can choose what the device runs, as `docs
 says. Vulkan's pipeline cache is not used at all: the drivers in use have caches of their
 own.
 
-### Lists are not left half recorded
+### Record first, then schedule
 
-A render pass without hardware, a scan or a sort becomes many commands. `Commands::together`
-takes back what was recorded if one of them fails. Barriers go with it, so the list goes on with a
-new one, instead of remembering what the hazards were before.
+A render pass without hardware, a scan or a sort becomes many commands.
+`Commands::together` truncates the recording if any step fails. At this point
+there are no barriers to repair. When the device requires a large grid to be
+split, the recording marks its range of commands as one logical step.
+
+`Command::places` describes the effects of a command once. Scheduling, host
+access and failure reporting all use it. Native textures are synchronized as
+a whole. Failure reporting still distinguishes levels. Buffers use half-open
+byte ranges, including when different element types view the same memory.
+
+- `Commands::submit` keeps recording order. A bounded scan of the current batch
+  finds conflicts. Barriers are inserted in one backwards pass.
+- `Commands::finish` groups independent paths across the entire recording. Each
+  range records the earliest legal batch for a reader and for a writer. A new
+  command takes the maximum over its arguments before publishing any changes.
+  This lets a kernel read and write the same slice. A read delays future writes,
+  while a write delays both reads and writes. Within a batch the original order
+  is retained. Only the resulting list and its resources survive planning.
+
+A `Plan` shares the immutable list with each in-flight submission. It stays on
+one queue so that scratch buffers and limited indirect counts can be reused.
+The queue takes a fresh snapshot of outstanding host uploads on every submit.
+A fence belongs to one execution. Backend command buffers are still encoded
+for each submission, including frame validation and driver-side synchronization.
 
 ### Memory that is kept is given back when it is needed
 

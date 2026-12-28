@@ -6,6 +6,12 @@ numbered; `Fence` is such a number.
 
 The argument block starts with 32 bytes (`Kernel::HEADER`: the size of the dispatch or of the target, and more),
 followed by the parameters. A buffer is `{ address: u64, length: u32, padding: u32 }`.
+`backend::Arguments` stores complete 16-byte words with explicit 16-byte alignment.
+Offsets follow the actual end of the previous parameter. Trailing bytes are zero.
+The CPU borrows the block for the whole dispatch and CUDA and HIP pass it
+directly to the launch function. Backends can borrow a byte slice via deref.
+This type replaces `Vec<u8>` in `Command::Dispatch` and both argument fields of
+`render::Draw`. The device layout stays the same.
 
 A device starts only so many workgroups at once (`Target::max_groups`). `Commands` splits
 larger dispatches and passes on where each part starts. Vulkan's `vkCmdDispatchBase` cannot do
@@ -157,6 +163,12 @@ Waking all threads for each dispatch took 190 microseconds of processor time for
 small workgroups, instead of 8. How long a kernel takes cannot be told from its code, as it
 depends on loops and data; the measurement is repeated until all threads are there, because later
 workgroups may have more to do than the first.
+
+`Worker::run` also recognizes runs of independent, direct, single-workgroup
+dispatches. It samples the first four and applies the same time threshold to
+the remaining work. Only these dispatches can share a call to `Team::lead`
+without competing for helpers inside each dispatch. Each thread still uses
+its own scratch space. All helpers leave before the next barrier.
 
 `Team` replaced rayon. The dispatches of a program follow each other closely, and rayon's threads went to sleep
 in between. A thread of the team looks for work for up to 100 microseconds first (`Shared::AWAKE`). A leader
