@@ -13,7 +13,8 @@ eight bits, in half as many passes. Together that takes a quarter of the time, a
 
 Such loops add up floats in short runs, and then the sums of the runs. Added one by one to what came
 before, small numbers are lost once the sum is large: a running sum of ones stood still at 2^24 for
-a whole block.
+a whole block. Integer operations have no such rounding. Scans carry the prefix directly
+and reductions keep their partial sums until the end of the block.
 
 The interpreter gains nothing from a single invocation: 31 of its 32 lanes would wait. It takes the
 kernels for GPUs.
@@ -36,6 +37,21 @@ do not promise.
 A radix sort with four bits for each pass (eight on processors, see above), lowest first: count, scan, scatter. It is
 stable. Keys are mapped to unsigned numbers of the same order; floats by the order of
 `total_cmp`.
+
+## RunLength
+
+The encoder makes a 16-bit mask and a count for every 16 bytes. Both are stored
+as `u32`. Only the counts need a scan. This takes 8 bytes per block plus the
+recursive scan scratch. Aligned whole words use byte comparisons within a
+word. The last block masks off positions beyond the input before counting.
+A second pass walks the set bits in order and writes the starts and bytes.
+
+On processors, each run becomes a byte fill. On GPUs the first part of a run
+ends at the next 4096-byte boundary. Each boundary has 128 extra invocations
+in the same dispatch. A binary search finds the run at that boundary. If
+it started earlier, the extra invocations finish its part of this page.
+Thus an unchanged region in a frame cannot leave one lane writing megabytes.
+A run starting exactly on the boundary is written by the ordinary path.
 
 ## MatMul
 
@@ -76,6 +92,11 @@ Sums get from tiles to `c` in two ways. On Metal and on processors tiles are sto
 the lanes of AMD's units hold columns, and storing these took up to twice as long as the whole product
 should. The loop that writes is unrolled for GPUs, which start many loads at once, but not for
 processors, where compiling it took up to a second.
+
+On processors the 8 x 64 x 16 shape also fits narrow products. When a batch
+has at most 16 rows, shapes leaving fewer rows for a second kernel come first.
+Packed column vectors are read like a transposed row so the inner index
+has unit stride.
 
 On a processor tiles have to cover three quarters of a product (`MatMul::COVERED`), and there should be
 enough workgroups for all threads (`MatMul::SHARED`). Products of `f32` with sides of about 128 are still

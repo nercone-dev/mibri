@@ -45,7 +45,8 @@ fn main() -> mibri::Result<()> {
 - **Reusable plans.** Record a sequence of kernels, copies and render passes once.
   [`Commands::finish`](https://github.com/nercone-dev/mibri/blob/main/docs/devices.md#reusable-plans)
   groups independent work so each new input can use the same schedule.
-- **Algorithms included.** Reductions, running sums, sorting and matrix products.
+- **Algorithms included.** Reductions, running sums, sorting, matrix products,
+  run-length coding, luma conversion and packed alpha compositing.
 
 ## Backends
 

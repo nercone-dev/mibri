@@ -5,7 +5,7 @@ use super::{Length, Long, Operation};
 use crate::buffer::Buffer;
 use crate::commands::{Commands, Dispatch};
 use crate::error::{Error, Result};
-use crate::kernel::{Flow, Group, Local, Number};
+use crate::kernel::{Flow, Group, Language, Local, Number, Variable};
 use mibri_macros::kernel;
 
 /// Replaces each element by all elements up to it put together: a running sum
@@ -83,13 +83,13 @@ impl Scan {
         let items = Scan::ITEMS;
         let first = (Group::id().x * Reduce::WORKGROUP + Local::index()) * items;
         let nothing = operation.identity::<T>().constant();
-        let own = Flow::array(nothing, items);
+        let own = [(); Scan::ITEMS as usize].map(|_| Flow::variable(nothing));
         let mut sum = nothing;
         #[unroll]
-        for item in 0..items {
+        for (item, slot) in (0u32..).zip(own) {
             let at = first + item;
             let next = if at < input.len() { input[at] } else { nothing };
-            own[item] = next;
+            slot.set(next);
             sum = operation.combine(sum, next);
         }
         let mut running = operation.scan_workgroup(sum);
@@ -97,9 +97,9 @@ impl Scan {
             running = operation.combine(before[Group::id().x], running);
         }
         #[unroll]
-        for item in 0..items {
+        for (item, slot) in (0u32..).zip(own) {
             let at = first + item;
-            let next = operation.combine(running, own[item]);
+            let next = operation.combine(running, slot.get());
             if at < output.len() {
                 output[at] = if inclusive { next } else { running };
             }
@@ -120,6 +120,23 @@ impl Scan {
         let end = input.len().min(first + Long::BLOCK);
         let nothing = operation.identity::<T>().constant();
         let start = if single { nothing } else { before[Group::id().x] };
+        // Integer arithmetic is associative, even when wrapping. Carry
+        // the prefix through the loop without a second sum per element.
+        if host!(T::SCALAR.is_integer()) {
+            let mut running = start;
+            // SAFETY: record checks equal lengths and end <= input.len().
+            // The block starts below 2^31 and cannot wrap.
+            unsafe {
+                Language::unchecked(|| {
+                    for at in first..end {
+                        let next = operation.combine(running, input[at]);
+                        output[at] = if inclusive { next } else { running };
+                        running = next;
+                    }
+                });
+            }
+            return;
+        }
         // Sums of short runs and of the runs before them, because a small float
         // is lost in a large sum: one by one, many of them would be.
         let mut done = nothing;

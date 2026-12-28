@@ -61,6 +61,11 @@ impl Worker {
                 let count = 1 + rest.iter().take_while(|command| single(command)).count();
                 Self::independent(team, &commands[..count])?;
                 commands = &commands[count..];
+            } else if matches!(first, Command::Copy { .. } | Command::Fill { .. })
+                && let Some((merged, extra)) = first.merged(rest)
+            {
+                Self::one(team, &merged)?;
+                commands = &rest[extra..];
             } else {
                 Self::one(team, first)?;
                 commands = rest;
@@ -191,7 +196,11 @@ impl Worker {
         let next = AtomicU64::new(0);
         let work = Work { program, arguments, count, total, threads, next, failure: Mutex::new(None) };
         if threads == 1 {
-            work.help()?;
+            // No other thread can take a group. Skip the shared counter
+            // and the progressively smaller chunks.
+            work.with_scratch(|frame| {
+                work.run(0..total, frame);
+            })?;
         } else {
             // Without memory for one thread, the others do its part.
             team.lead(&|| drop(work.help()), |others| work.lead(others));
@@ -266,10 +275,16 @@ impl Work<'_> {
     /// Runs some workgroups with memory from `with_scratch`. `false` if one of
     /// them failed.
     fn run(&self, groups: Range<u64>, frame: Frame) -> bool {
-        let [width, height, _] = self.count.map(u64::from);
-        for index in groups {
-            let (row, x) = (index / width, index % width);
-            let group = [x as u32, (row % height) as u32, (row / height) as u32];
+        // Decode the first coordinate once per chunk. For a 1D grid
+        // even that division is unnecessary.
+        let [width, height, _] = self.count;
+        let mut group = if groups.start < width as u64 {
+            [groups.start as u32, 0, 0]
+        } else {
+            let row = groups.start / width as u64;
+            [(groups.start % width as u64) as u32, (row % height as u64) as u32, (row / height as u64) as u32]
+        };
+        for _ in groups {
             let frame = Frame { group, ..frame };
             // SAFETY: the frame was prepared, and the frontend keeps the
             // buffers alive.
@@ -278,6 +293,15 @@ impl Work<'_> {
                 let message = "not all invocations of a workgroup came to the same barrier";
                 Lock::get(&self.failure).get_or_insert(Worker::failed(message));
                 return false;
+            }
+            group[0] += 1;
+            if group[0] == width {
+                group[0] = 0;
+                group[1] += 1;
+                if group[1] == height {
+                    group[1] = 0;
+                    group[2] += 1;
+                }
             }
         }
         true

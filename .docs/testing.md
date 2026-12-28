@@ -33,6 +33,11 @@ leaves room, a test leaves it too.
 `Devices::is_exact` marks llvmpipe, which breaks promises that Mibri makes: it rounds
 `Fma` twice and flushes subnormal numbers.
 
+Run `cargo run --release -p benchmark -- workloads` and
+`cargo run --release -p benchmark -- video` to check image, compression
+and transfer paths on larger inputs. The frame delta includes very long
+runs next to many single-byte runs. See [the measurement notes](../docs/performance.md#measuring).
+
 ## Machines
 
 No single machine has all backends. A change of a translator or a backend has to be tested

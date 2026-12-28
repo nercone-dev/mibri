@@ -1,13 +1,17 @@
 //! Ready-made parallel algorithms. Each is a description of what to do that
 //! records its kernels into a list of commands.
 
+mod luma;
 mod matmul;
 mod reduce;
+mod run_length;
 mod scan;
 mod sort;
 
+pub use luma::{Luma, PixelOrder, over_opaque};
 pub use matmul::MatMul;
 pub use reduce::Reduce;
+pub use run_length::RunLength;
 pub use scan::Scan;
 pub use sort::{Sort, SortKey};
 

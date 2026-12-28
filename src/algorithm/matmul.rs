@@ -141,7 +141,19 @@ impl MatMul {
         if c.overlaps(a) || c.overlaps(b) {
             return Err(Error::Invalid("a product cannot be written over its factors".to_owned()));
         }
-        commands.together(|commands| self.parts(commands, a, b, c))
+        // A packed column vector is also one contiguous row. Make this
+        // explicit so the compiler sees unit stride along the inner axis,
+        // even when the other factor has padding between its rows.
+        let mut product = *self;
+        if self.columns == 1 && !self.transposed[1] && self.strides[1] == 1 {
+            product.transposed[1] = true;
+            product.strides[1] = self.inner;
+        }
+        if self.rows == 1 && self.transposed[0] && self.strides[0] == 1 {
+            product.transposed[0] = false;
+            product.strides[0] = self.inner;
+        }
+        commands.together(|commands| product.parts(commands, a, b, c))
     }
 
     /// Divides the product between the kernels.
@@ -170,6 +182,11 @@ impl MatMul {
         let precise = shapes.iter().map(|shape| shape.accumulator.size()).max();
         shapes.retain(|shape| Some(shape.accumulator.size()) == precise && shape.inner <= self.inner);
         shapes.sort_by_key(|shape| std::cmp::Reverse(shape.rows * shape.inner * shape.columns));
+        // Prefer complete coverage for short batches. A 12-row tile
+        // would leave a second kernel to compute the last four of 16.
+        if device.info().kind == DeviceKind::CPU && rows <= 16 {
+            shapes.sort_by_key(|s| rows % s.rows);
+        }
         self.cover(commands, &shapes, whole, a, b, c)
     }
 
@@ -289,6 +306,12 @@ impl MatMul {
         let along_inner = self.transposed[1] || part.columns < lanes;
         let most = |length: u32, most: u32| length.checked_next_power_of_two().map_or(most, |n| n.min(most));
         let (rows, columns) = match (is_processor, along_inner) {
+            // Read a whole cache line or more per row of a large right
+            // factor. Each accumulator has a separate dependency chain.
+            (true, false) if part.rows == 1 && part.columns >= lanes * 64 => (1, 8),
+            (true, true) if part.rows == 1 => (1, most(part.columns, 4)),
+            (false, true) if part.rows == 1 => (1, most(part.columns, 2)),
+            (false, true) if part.columns == 1 => (most(part.rows, 2), 1),
             (true, true) => (most(part.rows, Self::ROWS), most(part.columns, Self::COLUMNS)),
             (true, false) => (most(part.rows, Self::ROWS), Self::COLUMNS),
             (false, true) => (most(part.rows, Self::WIDE), most(part.columns, Self::WIDE)),
@@ -542,9 +565,24 @@ impl MatMul {
             };
             let (from, to) = factors.inner();
             let blocks = (to - from) / lanes;
-            Flow::for_each(Flow::range::<u32>(0, blocks), |block: Expr<u32>| step(from + block * lanes + lane));
-            let last = from + blocks * lanes + lane;
-            Flow::if_then(last.compare(CompareOp::Lt, to), || step(last));
+            // For a matrix-vector product there are few independent loads
+            // in one step. Issue several together, in the same sum order.
+            let unroll = if panel.rows == 1 || panel.columns == 1 { 4 } else { 1 };
+            let runs = blocks / unroll;
+            Flow::for_each(Flow::range::<u32>(0, runs), |run: Expr<u32>| {
+                let first = from + run * (unroll * lanes) + lane;
+                for i in 0..unroll {
+                    step(first + i * lanes);
+                }
+            });
+            if unroll > 1 {
+                Flow::for_each(Flow::range::<u32>(runs * unroll, blocks), |block: Expr<u32>| {
+                    step(from + block * lanes + lane);
+                });
+            }
+            // Compare before adding the lane. The final index can wrap.
+            let end = from + blocks * lanes;
+            Flow::if_then(lane.compare(CompareOp::Lt, to - end), || step(end + lane));
             let sums: Vec<_> = sums.iter().flatten().map(|sum| Subgroup::add(sum.get())).collect();
             let sums = Self::add_parts(panel, shared, &sums, 1);
             let first = Subgroup::id().compare(CompareOp::Eq, 0) & lane.compare(CompareOp::Eq, 0);

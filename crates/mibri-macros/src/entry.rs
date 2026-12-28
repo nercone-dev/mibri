@@ -92,6 +92,7 @@ impl Entry {
         let name = &sig.ident;
         // Names of the user must not meet it.
         let invocation = Ident::new("invocation", Span::mixed_site());
+        let (mut arguments, mut buffers) = (0usize, 0usize);
         let mut parameters = TokenStream::new();
         let mut keys = TokenStream::new();
         let mut bindings = TokenStream::new();
@@ -130,7 +131,9 @@ impl Entry {
                 declarations.extend(quote!(let #ident = ::mibri::kernel::Shader::input::<#ty>();));
                 continue;
             }
+            arguments += 1;
             if let Type::Reference(reference) = ty {
+                buffers += 1;
                 let Type::Slice(slice) = &*reference.elem else {
                     return Err(Error::new(ty.span(), "a parameter is a `&[T]`, a `&mut [T]` or a plain value"));
                 };
@@ -178,23 +181,27 @@ impl Entry {
         let generics = &sig.generics;
         let (_, _, conditions) = generics.split_for_impl();
         let text = name.to_string();
+        let describe = if keys.is_empty() {
+            quote!(#invocation.static_body(&move || { #declarations #finish });)
+        } else {
+            quote!(#invocation.body(move || { #declarations #finish });)
+        };
         let lints = quote!(clippy::let_unit_value, clippy::redundant_locals, clippy::clone_on_copy, unused_braces);
         Ok(quote! {
             #(#attrs)*
             #[allow(#lints, unused_parens, clippy::too_many_arguments)]
             #vis fn #name #generics(#parameters) -> ::mibri::Invocation #conditions {
-                let mut #invocation = ::mibri::Invocation::new(
+                let mut #invocation = ::mibri::Invocation::with_arguments(
                     ::mibri::ir::Stage::#stage,
                     #text,
                     concat!(module_path!(), " ", file!(), ":", line!(), ":", column!()),
+                    #arguments,
+                    #buffers,
                 );
                 #keys
                 #workgroup
                 #bindings
-                #invocation.body(move || {
-                    #declarations
-                    #finish
-                });
+                #describe
                 #invocation
             }
         })

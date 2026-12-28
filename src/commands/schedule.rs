@@ -139,6 +139,17 @@ impl Batch {
             });
         if conflict {
             self.0.drain(..before);
+        } else if !new.is_empty() && before >= new.len() {
+            // Adjacent slices of the same resources have a single range
+            // each. Keep long streams of copies below the scan limit.
+            let start = before - new.len();
+            if old[start..].iter().zip(new).all(|(a, b)| a.id == b.id && a.writes == b.writes && a.end == b.start) {
+                let (old, new) = self.0.split_at_mut(before);
+                for (a, b) in old[start..].iter_mut().zip(new) {
+                    a.end = b.end;
+                }
+                self.0.truncate(before);
+            }
         }
         conflict
     }

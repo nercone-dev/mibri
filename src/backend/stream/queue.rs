@@ -240,7 +240,7 @@ impl QueueObject for StreamQueue {
         let mut room = Lock::get(&self.turn);
         let _open = self.reclaimer.yard.gate.read().unwrap_or_else(PoisonError::into_inner);
         let result = self.device.functions().and_then(|functions| {
-            commands.iter().try_for_each(|command| self.run(functions, command, &mut room))?;
+            Command::encode(&commands, |command| self.run(functions, command, &mut room))?;
             self.mark()
         });
         let event = match result {

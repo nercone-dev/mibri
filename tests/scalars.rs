@@ -999,7 +999,8 @@ fn known_numbers_are_divided_as_others() {
     });
 }
 
-const DIVISORS: [u32; 12] = [2, 3, 5, 7, 10, 641, 1000, 65537, 1 << 20, (1 << 31) - 1, (1 << 31) + 1, u32::MAX];
+const DIVISORS: [u32; 16] =
+    [2, 3, 5, 7, 10, 31, 125, 255, 641, 65535, 1000, 65537, 1 << 20, (1 << 31) - 1, (1 << 31) + 1, u32::MAX];
 
 #[kernel]
 fn divide_by_known(values: &[u32], out: &mut [u32]) {

@@ -347,7 +347,7 @@ fn volume(out: &mut [UInt4]) {
 #[test]
 fn three_dimensions() {
     Devices::each(|device| {
-        let [width, height, depth] = [9u32, 5, 3];
+        let [width, height, depth] = [37u32, 29, 15];
         let out = device.buffer::<UInt4>((width * height * depth) as usize).unwrap();
         device.run(volume(&out), [width, height, depth]).unwrap();
         for (i, value) in (0u32..).zip(out.read().unwrap()) {
@@ -723,5 +723,42 @@ fn values_outlive_barriers() {
             sum + late * 1000 + i * 3
         };
         assert_eq!(out.read().unwrap(), (0..16).map(expected).collect::<Vec<_>>());
+    });
+}
+
+#[kernel]
+fn byte_ranges(start: &[u32], end: &[u32], values: &[u8], out: &mut [u8]) {
+    let lane = Global::id().x;
+    let byte = values[lane];
+    if lane % 3 != 1 {
+        for i in start[lane]..end[lane] {
+            out[i] = byte;
+        }
+    }
+}
+
+#[test]
+fn byte_ranges_respect_masks_and_bounds() {
+    Devices::each(|device| {
+        let start = [0u32, 2, 4, 9, 10, 11, 21, 23, 27, 32, 38, 40, 55];
+        let end = [2u32, 4, 4, 6, 11, 20, 22, 27, 30, 37, 40, 50, 60];
+        let bytes = [0u8, 1, 2, 3, 4, 5, 6, 7, 128, 200, 10, 255, 12];
+        let mut expected = [101u8; 50];
+        let out = device.buffer_from(&expected).unwrap();
+        let kernel = byte_ranges(
+            &device.buffer_from(&start).unwrap(),
+            &device.buffer_from(&end).unwrap(),
+            &device.buffer_from(&bytes).unwrap(),
+            &out.slice(3..46),
+        );
+        device.run(kernel, start.len() as u32).unwrap();
+        for (lane, byte) in bytes.into_iter().enumerate() {
+            if lane % 3 != 1 {
+                for i in start[lane]..end[lane].min(43) {
+                    expected[3 + i as usize] = byte;
+                }
+            }
+        }
+        assert_eq!(out.read().unwrap(), expected);
     });
 }

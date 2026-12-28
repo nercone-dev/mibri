@@ -182,3 +182,40 @@ fn each_frame_draws_with_current_colors_before_readback() {
         }
     });
 }
+
+#[test]
+fn transfer_runs_stop_at_gaps_and_dependencies() {
+    Devices::each(|device| {
+        for planned in [false, true] {
+            let data = (0..320u32).collect::<Vec<_>>();
+            let input = device.buffer_from(&data).unwrap();
+            let out = device.buffer_from(&[1000u32; 320]).unwrap();
+            let mut commands = device.commands();
+            for i in 0..300 {
+                commands.copy(&input.slice(i..=i), &out.slice(i..=i)).unwrap();
+            }
+            for i in [301, 302, 303, 305, 306, 307] {
+                commands.fill(&out.slice(i..=i), if i < 303 { 42 } else { 43 }).unwrap();
+            }
+            // Each copy is legal only after the previous write. Joining
+            // even two of them would overlap the destination.
+            for i in 11..19 {
+                commands.copy(&out.slice(i - 1..i), &out.slice(i..=i)).unwrap();
+            }
+            commands.copy(&out.slice(301..308), &out.slice(310..317)).unwrap();
+            if planned {
+                commands.finish().submit().unwrap().wait().unwrap();
+            } else {
+                commands.submit().unwrap().wait().unwrap();
+            }
+            let mut expected = [1000u32; 320];
+            expected[..300].copy_from_slice(&data[..300]);
+            expected[11..19].fill(10);
+            expected[301..303].fill(42);
+            expected[303] = 43;
+            expected[305..308].fill(43);
+            expected.copy_within(301..308, 310);
+            assert_eq!(out.read().unwrap(), expected);
+        }
+    });
+}

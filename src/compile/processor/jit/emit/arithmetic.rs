@@ -212,17 +212,32 @@ impl<'a, 'b> Emitter<'a, 'b> {
     /// (Granlund and Montgomery, Division by Invariant Integers using
     /// Multiplication, 1994).
     fn divide_by(&mut self, value: Value, divisor: u32, is_rest: bool) -> Value {
-        // The divisor lies above 2^(bits - 1), and at or below 2^bits. The inverse has a
-        // bit more than fits, which stands for the sum below.
-        let bits = u32::BITS - (divisor - 1).leading_zeros();
-        let inverse = ((((1u64 << bits) - divisor as u64) << 32) / divisor as u64 + 1) as u32;
-        let inverse = self.b.ins().iconst(types::I32, inverse as i64);
-        let inverse = self.b.ins().splat(types::I32X4, inverse);
-        let product = self.binary_part(Width::Vector, Scalar::U32, BinaryOp::MulHigh, inverse, value);
-        let rest = self.b.ins().isub(value, product);
-        let half = self.b.ins().ushr_imm_s(rest, 1);
-        let sum = self.b.ins().iadd(product, half);
-        let quotient = self.b.ins().ushr_imm_s(sum, bits as i64 - 1);
+        // 2^shift < divisor <= 2^(shift+1), so the reciprocal fits.
+        let shift = (divisor - 1).ilog2();
+        let scale = 1u64 << (32 + shift);
+        let inverse = scale.div_ceil(divisor as u64);
+        // Rounding the reciprocal up adds x * excess / (d * scale)
+        // to x/d. If excess <= 2^shift this is less than 1/d for
+        // every u32, so even the largest remainder cannot carry.
+        let direct = inverse * divisor as u64 - scale <= 1u64 << shift;
+        let multiplier = if direct {
+            inverse
+        } else {
+            // One more bit of precision. The leading bit is implicit
+            // in the average below, which cannot overflow.
+            (((1u64 << (shift + 1)) - divisor as u64) << 32) / divisor as u64 + 1
+        };
+        let multiplier = self.b.ins().iconst(types::I32, multiplier as u32 as i64);
+        let multiplier = self.b.ins().splat(types::I32X4, multiplier);
+        let product = self.binary_part(Width::Vector, Scalar::U32, BinaryOp::MulHigh, multiplier, value);
+        let scaled = if direct {
+            product
+        } else {
+            let rest = self.b.ins().isub(value, product);
+            let half = self.b.ins().ushr_imm_s(rest, 1);
+            self.b.ins().iadd(product, half)
+        };
+        let quotient = self.b.ins().ushr_imm_s(scaled, shift as i64);
         if !is_rest {
             return quotient;
         }

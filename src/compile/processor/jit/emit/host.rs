@@ -1,3 +1,4 @@
+use super::super::super::precompiled::lanes::Memory;
 use super::super::super::scalar::Half;
 use crate::ir::UnaryOp;
 
@@ -5,6 +6,16 @@ use crate::ir::UnaryOp;
 pub(super) struct Host;
 
 impl Host {
+    /// # Safety
+    ///
+    /// For a nonempty range, the exposed address and bound come from a
+    /// checked byte buffer parameter. The other arguments are widened lanes.
+    pub(super) unsafe extern "C" fn fill(base: u64, start: u64, end: u64, bound: u64, byte: u64) -> u64 {
+        // SAFETY: the emitter only uses this for checked buffer stores.
+        unsafe { Memory::fill_range(base, start as u32, end as u32, bound as u32, byte as u8) };
+        0
+    }
+
     pub(super) extern "C" fn rem32(a: f32, b: f32) -> f32 {
         a % b
     }

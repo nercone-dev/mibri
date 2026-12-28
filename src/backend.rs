@@ -183,6 +183,81 @@ pub enum Command {
     Barrier,
 }
 
+impl Command {
+    /// A run of adjoining copies or fills may go to the driver together.
+    /// Keep the original ranges in the schedule, including for reporting a
+    /// failed write to just one of them. Never look past a barrier.
+    #[cfg(any(
+        test,
+        feature = "cpu",
+        all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
+        all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")),
+        all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
+    ))]
+    pub(crate) fn merged(&self, rest: &[Self]) -> Option<(Self, usize)> {
+        match self {
+            Self::Copy { from, to, size } => {
+                let mut total = *size;
+                let mut count = 0;
+                for command in rest {
+                    let Self::Copy { from: next, to: dest, size } = command else { break };
+                    if !Arc::ptr_eq(&from.0, &next.0)
+                        || !Arc::ptr_eq(&to.0, &dest.0)
+                        || from.1 + total != next.1
+                        || to.1 + total != dest.1
+                    {
+                        break;
+                    }
+                    // Two legal copies within a buffer may overlap when joined.
+                    if Arc::ptr_eq(&from.0, &to.0) && from.1.abs_diff(to.1) < total + size {
+                        break;
+                    }
+                    total += size;
+                    count += 1;
+                }
+                (count > 0).then(|| (Self::Copy { from: from.clone(), to: to.clone(), size: total }, count))
+            }
+            Self::Fill { memory, offset, size, value } => {
+                let mut total = *size;
+                let mut count = 0;
+                for command in rest {
+                    let Self::Fill { memory: next, offset: at, size, value: word } = command else { break };
+                    if !Arc::ptr_eq(memory, next) || *offset + total != *at || value != word {
+                        break;
+                    }
+                    total += size;
+                    count += 1;
+                }
+                (count > 0).then(|| {
+                    (Self::Fill { memory: memory.clone(), offset: *offset, size: total, value: *value }, count)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// What the GPU encoders have to visit, without allocating a second list.
+    #[cfg(any(
+        all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
+        all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")),
+        all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
+    ))]
+    pub(crate) fn encode(mut commands: &[Self], mut visit: impl FnMut(&Self) -> Result<()>) -> Result<()> {
+        while let Some((first, rest)) = commands.split_first() {
+            if matches!(first, Self::Copy { .. } | Self::Fill { .. })
+                && let Some((merged, extra)) = first.merged(rest)
+            {
+                visit(&merged)?;
+                commands = &rest[extra..];
+            } else {
+                visit(first)?;
+                commands = rest;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Work goes in at one end and is done in order.
 pub trait QueueObject: Send + Sync {
     /// Starts the commands once `waits` are done, and gives a number that
@@ -396,5 +471,28 @@ impl Backends {
             return Err(Error::Unavailable(message));
         }
         Ok(backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use host::HostAllocation;
+
+    #[test]
+    fn joining_transfers_preserves_order_and_extent() {
+        let memory: Arc<dyn Allocation> = Arc::new(HostAllocation::new(128, MemoryLocation::HostWrite).unwrap());
+        let copy = |a, b| Command::Copy { from: (memory.clone(), a), to: (memory.clone(), b), size: 4 };
+        let fill = |offset, value| Command::Fill { memory: memory.clone(), offset, size: 4, value };
+        let first = copy(0, 8);
+        let joined = first.merged(&[copy(4, 12), copy(8, 16)]);
+        assert!(matches!(joined, Some((Command::Copy { size: 8, .. }, 1))));
+        assert!(first.merged(&[Command::Barrier, copy(4, 12)]).is_none());
+        assert!(first.merged(&[copy(4, 16)]).is_none());
+        assert!(first.merged(&[copy(16, 12)]).is_none());
+        assert!(copy(8, 4).merged(&[copy(12, 8)]).is_none());
+        let joined = fill(8, 1).merged(&[fill(12, 1), fill(16, 1), fill(20, 2)]);
+        assert!(matches!(joined, Some((Command::Fill { offset: 8, size: 12, value: 1, .. }, 2))));
+        assert!(fill(8, 1).merged(&[fill(16, 1)]).is_none());
     }
 }

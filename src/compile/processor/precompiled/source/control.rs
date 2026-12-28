@@ -193,6 +193,12 @@ impl<'a> RustWriter<'a> {
     }
 
     pub(super) fn count(&mut self, statement: &Statement, index: ValueID, start: ValueID, end: ValueID, body: &Block) {
+        if let Some((slot, bound, byte)) = self.analysis.byte_fill(index, body) {
+            let mask = self.active_mask();
+            let [start, end, bound, byte] = [start, end, bound, byte].map(|id| self.row(id));
+            self.line(format!("Memory::fill_bytes(p{slot}, {mask}, {start}, {end}, {bound}, {byte});"));
+            return;
+        }
         let scope = self.scope.len();
         let scalar = self.kernel.scalar(index);
         let shape = self.analysis.shape(index);

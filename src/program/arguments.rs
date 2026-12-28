@@ -28,9 +28,9 @@ impl std::ops::Deref for Arguments {
 }
 
 impl Arguments {
-    pub(super) fn new() -> Self {
-        // Enough for the header and six buffers without growing.
-        let mut words = Vec::with_capacity(8);
+    pub(super) fn new(parameters: usize) -> Self {
+        // A buffer takes 16 bytes. Larger arguments grow as needed.
+        let mut words = Vec::with_capacity(Kernel::HEADER as usize / 16 + parameters);
         words.resize(Kernel::HEADER as usize / 16, Word::default());
         Self(words)
     }
@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn headers_and_padding_survive_reallocation_and_cloning() {
-        let mut block = Arguments::new();
+        let mut block = Arguments::new(0);
         let byte = Parameter::Data { offset: 32, size: 1, align: 1 };
         block.write(byte, &[7]);
         let buffer = Parameter::Buffer { offset: 0, element: 4, align: 4, access: Access::Read };

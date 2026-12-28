@@ -10,6 +10,9 @@ of them. What decides is mostly how a kernel uses memory.
 - **Reuse recurring work.** A [plan](devices.md#reusable-plans) pays for argument
   packing, validation and scheduling once. It holds on to its temporary allocations.
   Use `Commands::submit` directly for work that runs just once.
+- **Record adjacent transfers in order.** Backends join copies whose sources and
+  destinations are both contiguous in their respective buffers. Adjacent fills of
+  the same word can also share one operation. A dependency barrier ends the run.
 - **Leave data on the device.** Reading results after every step makes both sides
   wait. `fence.is_done()` asks without waiting.
 - **Make things known early.** `#[constant]` parameters, generic types and `#[unroll]`
@@ -88,7 +91,7 @@ default 8 on the CPU, or 32 where it interprets (`DeviceOptions::cpu_subgroup_si
 | Metal | 8 x 8 x 8 of `f32` or `f16`. From the M5 on also 32 x 32 x 32 of `f16`, and of `i8` and `u8` with sums of 32 bits, and 16 x 32 x 32 of `f32`, which are much faster (macOS 26.2 or newer) |
 | Vulkan | What the driver reports (`VK_KHR_cooperative_matrix`), of floats and 8-bit integers |
 | HIP on AMD's gfx1200 and gfx1201 | 16 x 16 x 16 of `f16` with sums of `f32`, and of `i8` with sums of `i32` |
-| CPU with AVX2 and FMA, or AArch64, or any that interprets | 12 x 64 x 32 of `f32`, and of `f16` with sums of `f32`. On Apple's systems first 32 x 64 x 64 of `f32`, which Accelerate computes |
+| CPU with AVX2 and FMA, or AArch64, or any that interprets | 12 x 64 x 32 and 8 x 64 x 16 of `f32`, and of `f16` with sums of `f32`. On Apple's systems first 32 x 64 x 64 of `f32`, which Accelerate computes |
 | CUDA from `sm_80` on | 16 x 16 x 8 of `f16` with sums of `f32`, and 16 x 32 x 8 of `i8` with sums of `i32` |
 
 There may be none, and shapes need not be cubes. Tiles are loaded fastest if the numbers that
@@ -121,6 +124,11 @@ Products of bytes (`dot4_signed`) are the fastest arithmetic of processors.
 Memory that is read in order of `Global::id().x` is much faster than
 memory that each lane reads from another place.
 
+A loop of the form `for i in start..end { out[i] = byte; }` with a checked
+`u8` buffer, a `u32` index and a byte computed before the loop can use a single
+range fill per active lane in precompiled and JIT kernels. Empty ranges and
+out-of-bounds stores still do nothing.
+
 ## Rendering
 
 Metal and Vulkan draw with the rendering hardware. On CPU, CUDA and HIP a rasterizer
@@ -148,3 +156,21 @@ it alternates their order and reports the median of 11 runs per path, including
 submission and waiting. The first path records afresh each time. The second
 replays a plan, with the one-time recording and scheduling cost shown separately.
 The benchmark checks the final values of all slices.
+
+Use `-- workloads` to compare packed alpha compositing and byte run-length
+coding with per-channel and per-byte kernels. The input to the latter is a
+4 MiB mask with runs of 1 to 64 bytes. It also measures a list of 1,024
+adjoining 4 KiB copies. Use `-- video` for two 1920 by 1080 workloads.
+
+- Compare straight BGRA over white converted to luma with a handwritten
+  kernel and time a separate round trip including upload and readback.
+- Encode a screen update by taking the bitwise difference from the previous
+  frame and storing its runs. Decode by expanding and applying the same
+  difference again. A 256 by 96 rectangle changes. Reading the run count
+  between the two plans is outside the timings.
+
+These measurements include submission of a recorded plan and waiting for it.
+They report the median and 95th percentile of 101 samples after ten warmups,
+alternating between implementations. The benchmark verifies complete outputs
+outside the timed sections. Use `MIBRI_BACKEND=cpu` and an additional
+`precompiled` or `jit` argument to compare CPU engines.

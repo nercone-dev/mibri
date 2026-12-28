@@ -483,7 +483,7 @@ impl QueueObject for VulkanQueue {
             });
         }
         self.run(waits, begun, Frames::Open(&frames), |encoder| {
-            commands.iter().try_for_each(|command| encoder.encode(command))
+            Command::encode(&commands, |command| encoder.encode(command))
         })
     }
 

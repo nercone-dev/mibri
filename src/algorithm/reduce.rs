@@ -5,7 +5,7 @@ use crate::buffer::Buffer;
 use crate::commands::{Commands, Dispatch};
 use crate::device::Device;
 use crate::error::Result;
-use crate::kernel::{Flow, Group, Local, Number, Subgroup, Variable};
+use crate::kernel::{Flow, Group, Language, Local, Number, Subgroup, Variable};
 use mibri_macros::kernel;
 
 /// Puts all elements of a buffer together into one.
@@ -94,12 +94,15 @@ impl Reduce {
         for step in 0..whole {
             #[unroll]
             for (i, sum) in (0u32..).zip(sums) {
-                let next = input[first + step * row + i * lanes + Subgroup::lane()];
+                let at = first + step * row + i * lanes + Subgroup::lane();
+                // SAFETY: `whole` counts only complete rows of four subgroups.
+                // A block ends at or below 2^31.
+                let next = unsafe { Language::unchecked(|| input[at]) };
                 sum.set(operation.combine(sum.get(), next));
             }
             // As few after each other as an invocation of `block` takes: a
             // small float is lost in a large sum.
-            if step % Reduce::ITEMS == Reduce::ITEMS - 1 {
+            if host!(T::SCALAR.is_float()) && step % Reduce::ITEMS == Reduce::ITEMS - 1 {
                 #[unroll]
                 for (sum, total) in sums.into_iter().zip(totals) {
                     total.set(operation.combine(total.get(), sum.get()));

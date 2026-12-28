@@ -132,13 +132,9 @@ impl QueueObject for MetalQueue {
                 }
             }
             let mut encoder = Encoder { context: &self.context, buffer: &buffer, current: Current::None };
-            for command in commands.iter() {
-                if let Err(error) = encoder.encode(command) {
-                    encoder.end();
-                    return Err(error);
-                }
-            }
+            let encoded = Command::encode(&commands, |command| encoder.encode(command));
             encoder.end();
+            encoded?;
             let mut state = Lock::get(&self.state);
             state.last += 1;
             let submission = state.last;

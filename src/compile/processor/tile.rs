@@ -19,30 +19,30 @@ pub(super) type Multiply = unsafe extern "C" fn(sum: *mut f32, a: *const f32, b:
 pub(super) type Transfer = unsafe extern "C" fn(tile: *mut f32, memory: *mut u8, stride: u64) -> u64;
 
 /// Writes a function that multiplies tiles with one kind of vectors, of `$lanes`
-/// numbers. `$rows` and `$vectors` of columns are what the registers can hold
+/// numbers. `STEP` and `$vectors` of columns are what the registers can hold
 /// the sums of. The instructions are named, and loops count by themselves:
 /// whether the compiler finds vectors in plainer code depends on how a program
 /// is built.
 macro_rules! multiply {
     (
-        $(#[$feature:meta])* $name:ident, $register:ty, $lanes:literal, $rows:literal x $vectors:literal,
+        $(#[$feature:meta])* $name:ident, $register:ty, $lanes:literal, $vectors:literal,
         $zero:expr, $load:expr, $splat:expr, $add_product:expr, $add:expr, $store:expr
     ) => {
         $(#[$feature])*
-        unsafe extern "C" fn $name(sum: *mut f32, a: *const f32, b: *const f32) -> u64 {
+        unsafe extern "C" fn $name<const ROWS: usize, const COLUMNS: usize, const STEP: usize>(sum: *mut f32, a: *const f32, b: *const f32) -> u64 {
             const WIDTH: usize = $lanes * $vectors;
-            const { assert!(ProcessorTile::ROWS.is_multiple_of($rows) && ProcessorTile::COLUMNS.is_multiple_of(WIDTH)) };
+            const { assert!(ROWS.is_multiple_of(STEP) && COLUMNS.is_multiple_of(WIDTH)) };
             let (mut row, mut column) = (0, 0);
-            while column < ProcessorTile::COLUMNS {
+            while column < COLUMNS {
                 // SAFETY: the caller gives three whole tiles, and the processor
                 // has the instructions.
                 unsafe {
-                    let mut held: [[$register; $vectors]; $rows] = [[$zero; $vectors]; $rows];
+                    let mut held: [[$register; $vectors]; STEP] = [[$zero; $vectors]; STEP];
                     let mut k = 0;
                     while k < ProcessorTile::INNER {
-                        let right = b.add(k * ProcessorTile::COLUMNS + column);
+                        let right = b.add(k * COLUMNS + column);
                         let mut r = 0;
-                        while r < $rows {
+                        while r < STEP {
                             let left = $splat(*a.add((row + r) * ProcessorTile::INNER + k));
                             let mut v = 0;
                             while v < $vectors {
@@ -54,15 +54,15 @@ macro_rules! multiply {
                         k += 1;
                     }
                     let mut n = 0;
-                    while n < $rows * $vectors {
+                    while n < STEP * $vectors {
                         let (r, v) = (n / $vectors, n % $vectors);
-                        let place = sum.add((row + r) * ProcessorTile::COLUMNS + column + v * $lanes);
+                        let place = sum.add((row + r) * COLUMNS + column + v * $lanes);
                         $store(place, $add($load(place), held[r][v]));
                         n += 1;
                     }
                 }
-                row += $rows;
-                if row == ProcessorTile::ROWS {
+                row += STEP;
+                if row == ROWS {
                     row = 0;
                     column += WIDTH;
                 }
@@ -76,10 +76,10 @@ macro_rules! multiply {
 pub(super) struct ProcessorTile;
 
 impl ProcessorTile {
-    const ROWS: usize = 12;
     const INNER: usize = 64;
-    const COLUMNS: usize = 32;
-    const NARROW: [usize; 2] = [Self::ROWS, Self::COLUMNS];
+    const NARROW: [usize; 2] = [12, 32];
+    /// For short batches and products with fewer than 32 columns.
+    const SMALL: [usize; 2] = [8, 16];
     /// Rows and columns of the products that Apple's own library computes. Its
     /// matrix units need larger tiles.
     const WIDE: [usize; 2] = [32, 64];
@@ -87,7 +87,7 @@ impl ProcessorTile {
     /// The products there is code for, the fastest first; some only where the
     /// system has Apple's library.
     pub fn shapes(apple: bool) -> Vec<TileShape> {
-        let sizes: &[_] = if apple { &[Self::WIDE, Self::NARROW] } else { &[Self::NARROW] };
+        let sizes: &[_] = if apple { &[Self::WIDE, Self::NARROW, Self::SMALL] } else { &[Self::NARROW, Self::SMALL] };
         let shape = |[rows, columns]: [usize; 2], a| TileShape {
             rows: rows as u32,
             inner: Self::INNER as u32,
@@ -122,26 +122,46 @@ impl ProcessorTile {
         if [shape.rows, shape.columns] == Self::WIDE.map(|n| n as u32) {
             return Self::multiply_wide;
         }
-        debug_assert_eq!([shape.rows, shape.columns], [Self::ROWS as u32, Self::COLUMNS as u32]);
+        let small = [shape.rows, shape.columns] == Self::SMALL.map(|n| n as u32);
+        debug_assert!(small || [shape.rows, shape.columns] == Self::NARROW.map(|n| n as u32));
+        macro_rules! product {
+            ($name:ident, $step:literal, $short:literal) => {
+                if small {
+                    Self::$name::<{ Self::SMALL[0] }, { Self::SMALL[1] }, $short>
+                } else {
+                    Self::$name::<{ Self::NARROW[0] }, { Self::NARROW[1] }, $step>
+                }
+            };
+        }
         cfg_select! {
             any(target_arch = "x86", target_arch = "x86_64") => {
-                match Self::has_vectors() {
-                    #[cfg(target_arch = "x86_64")]
-                    true if std::arch::is_x86_feature_detected!("avx512f") => Self::multiply_avx512,
-                    true => Self::multiply_avx2,
-                    false => Self::multiply_any,
+                if !Self::has_vectors() {
+                    return product!(multiply_any, 2, 2);
                 }
+                #[cfg(target_arch = "x86_64")]
+                if !small && std::arch::is_x86_feature_detected!("avx512f") {
+                    return Self::multiply_avx512::<{Self::NARROW[0]}, {Self::NARROW[1]}, 12>;
+                }
+                #[cfg(target_arch = "x86_64")]
+                { product!(multiply_avx2, 6, 4) }
+                #[cfg(target_arch = "x86")]
+                { product!(multiply_avx2, 3, 2) }
             }
-            target_arch = "aarch64" => { Self::multiply_neon }
-            _ => { Self::multiply_any }
+            target_arch = "aarch64" => { product!(multiply_neon, 6, 4) }
+            _ => { product!(multiply_any, 2, 2) }
         }
     }
 
     // Few sums at a time: some processors have eight registers.
     #[cfg(not(target_arch = "aarch64"))]
     multiply!(
-        multiply_any, [f32; 4], 4, 2 x 2,
-        [0.0; 4], |from: *const f32| from.cast::<[f32; 4]>().read(), |value: f32| [value; 4],
+        multiply_any,
+        [f32; 4],
+        4,
+        2,
+        [0.0; 4],
+        |from: *const f32| from.cast::<[f32; 4]>().read(),
+        |value: f32| [value; 4],
         |sum: [f32; 4], a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| sum[i] + a[i] * b[i]),
         |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i] + b[i]),
         |to: *mut f32, value: [f32; 4]| to.cast::<[f32; 4]>().write(value)
@@ -149,33 +169,62 @@ impl ProcessorTile {
 
     #[cfg(target_arch = "aarch64")]
     multiply!(
-        multiply_neon, float32x4_t, 4, 6 x 4,
-        vdupq_n_f32(0.0), vld1q_f32, vdupq_n_f32, vfmaq_f32, vaddq_f32, vst1q_f32
+        multiply_neon,
+        float32x4_t,
+        4,
+        4,
+        vdupq_n_f32(0.0),
+        vld1q_f32,
+        vdupq_n_f32,
+        vfmaq_f32,
+        vaddq_f32,
+        vst1q_f32
     );
 
     #[cfg(target_arch = "x86_64")]
     multiply!(
         #[target_feature(enable = "avx2,fma")]
-        multiply_avx2, __m256, 8, 6 x 2,
-        _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
-        |sum, a, b| _mm256_fmadd_ps(a, b, sum), _mm256_add_ps, _mm256_storeu_ps
+        multiply_avx2,
+        __m256,
+        8,
+        2,
+        _mm256_setzero_ps(),
+        _mm256_loadu_ps,
+        _mm256_set1_ps,
+        |sum, a, b| _mm256_fmadd_ps(a, b, sum),
+        _mm256_add_ps,
+        _mm256_storeu_ps
     );
 
     // (With 32 bits there are only eight registers.)
     #[cfg(target_arch = "x86")]
     multiply!(
         #[target_feature(enable = "avx2,fma")]
-        multiply_avx2, __m256, 8, 3 x 2,
-        _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
-        |sum, a, b| _mm256_fmadd_ps(a, b, sum), _mm256_add_ps, _mm256_storeu_ps
+        multiply_avx2,
+        __m256,
+        8,
+        2,
+        _mm256_setzero_ps(),
+        _mm256_loadu_ps,
+        _mm256_set1_ps,
+        |sum, a, b| _mm256_fmadd_ps(a, b, sum),
+        _mm256_add_ps,
+        _mm256_storeu_ps
     );
 
     #[cfg(target_arch = "x86_64")]
     multiply!(
         #[target_feature(enable = "avx512f")]
-        multiply_avx512, __m512, 16, 12 x 2,
-        _mm512_setzero_ps(), _mm512_loadu_ps, _mm512_set1_ps,
-        |sum, a, b| _mm512_fmadd_ps(a, b, sum), _mm512_add_ps, _mm512_storeu_ps
+        multiply_avx512,
+        __m512,
+        16,
+        2,
+        _mm512_setzero_ps(),
+        _mm512_loadu_ps,
+        _mm512_set1_ps,
+        |sum, a, b| _mm512_fmadd_ps(a, b, sum),
+        _mm512_add_ps,
+        _mm512_storeu_ps
     );
 
     #[cfg(target_vendor = "apple")]
@@ -235,9 +284,9 @@ impl ProcessorTile {
         }
         // Factors and sums of every shape.
         if Self::has_vectors() {
-            choose!(f16: 12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64)
+            choose!(f16: 12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64, 8 x 64, 64 x 16, 8 x 16)
         } else {
-            choose!(PlainHalf: 12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64)
+            choose!(PlainHalf: 12 x 64, 64 x 32, 12 x 32, 32 x 64, 64 x 64, 8 x 64, 64 x 16, 8 x 16)
         }
     }
 

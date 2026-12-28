@@ -2,6 +2,7 @@
 
 use super::super::super::analysis::{Analysis, Shape};
 use super::super::super::tile::ProcessorTile;
+use super::host::Host;
 use super::{Data, Emitter, Loop, Next};
 use crate::ir::*;
 use cranelift_codegen::ir::{Block as Label, InstBuilder, types};
@@ -209,6 +210,22 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn count(&mut self, statement: &Statement, index: ValueID, start: ValueID, end: ValueID, body: &Block) {
+        if let Some((slot, bound, byte)) = self.analysis.byte_fill(index, body) {
+            let base = self.parameters[slot as usize].expect("the parameter is a buffer");
+            let active = self.active_mask();
+            let [start, end, bound, byte] = [start, end, bound, byte].map(|id| self.varying(id));
+            // Inactive lanes get an empty range, even if their other inputs
+            // are undefined. Narrow integers are held in 32-bit lanes.
+            let end = self.both(&active, &end);
+            for lane in 0..self.lanes {
+                let [start, end, bound, byte] = [&start, &end, &bound, &byte].map(|row| {
+                    let value = self.lane(Scalar::U32, row, lane);
+                    self.b.ins().uextend(types::I64, value)
+                });
+                self.call_host(Host::fill as *const () as usize, &[base, start, end, bound, byte], types::I64);
+            }
+            return;
+        }
         let scope = self.scope.len();
         let scalar = self.kernel.scalar(index);
         let shape = self.analysis.shape(index);

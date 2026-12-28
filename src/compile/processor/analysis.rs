@@ -62,6 +62,23 @@ impl<'a> Analysis<'a> {
         analysis
     }
 
+    /// A checked, unit-stride byte store is the entire loop. Its value
+    /// and bound are then invariant. Other addresses, side effects and
+    /// loop-carried state must keep the ordinary masked loop.
+    pub fn byte_fill(&self, index: ValueID, body: &Block) -> Option<(u32, ValueID, ValueID)> {
+        let [Statement::Store { address, value }] = body.as_slice() else { return None };
+        let Address { root: Root::Parameter(slot), base: None, index: at, stride: 1, offset: 0, bound: Some(bound) } =
+            *address
+        else {
+            return None;
+        };
+        (at == index
+            && bound != index
+            && self.kernel.scalar(index) == Scalar::U32
+            && self.kernel.scalar(*value) == Scalar::U8)
+            .then_some((slot, bound, *value))
+    }
+
     /// How much is known to differ. It only ever becomes more.
     fn facts(&self) -> (usize, usize, bool) {
         let locals = self.varying_locals.iter().filter(|varying| **varying).count();

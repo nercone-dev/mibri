@@ -1,6 +1,9 @@
 //! What is measured. The build script goes through it, too, to find the kernels.
 
-use mibri::algorithm::{MatMul, Operation, Reduce, Scan, Sort};
+#[path = "workloads.rs"]
+mod workloads;
+
+use mibri::algorithm::{Luma, MatMul, Operation, PixelOrder, Reduce, Scan, Sort};
 use mibri::half::f16;
 use mibri::prelude::*;
 use mibri::{Commands, DeviceKind, Result};
@@ -133,6 +136,69 @@ impl Benchmark {
         Ok(())
     }
 
+    /// One camera frame. Compare a layout-specific kernel with Luma, and
+    /// measure the same operation including host transfers separately.
+    fn video(&self) -> Result<()> {
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+        const RUNS: usize = 101;
+        let pixels = (WIDTH * HEIGHT) as usize;
+        let frame: Vec<_> = (0..4 * pixels).map(|i| ((i as u32).wrapping_mul(2654435761) >> 24) as u8).collect();
+        let input = self.device.buffer_from(&frame)?;
+        let output = self.device.buffer::<u8>(pixels)?;
+        let mut custom = self.device.commands();
+        custom.dispatch(bgra_luma(&input, &output), WIDTH * HEIGHT)?;
+        let mut fused = self.device.commands();
+        Luma::new(WIDTH, HEIGHT, PixelOrder::BGRA).over_white().record(&mut fused, &input, &output)?;
+        if self.is_rehearsal {
+            custom.submit()?;
+            fused.submit()?;
+            return Ok(());
+        }
+        let (custom, fused) = (custom.finish(), fused.finish());
+        let expected: Vec<u8> = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                let over = |c: u8| 255 - ((255 - c as u32) * p[3] as u32 + 127) / 255;
+                ((299 * over(p[2]) + 587 * over(p[1]) + 114 * over(p[0]) + 500) / 1000) as u8
+            })
+            .collect();
+        let mut host = vec![0; pixels];
+        for plan in [&custom, &fused] {
+            output.write(&vec![0; pixels])?;
+            plan.submit()?.wait()?;
+            output.read_into(&mut host)?;
+            assert!(host == expected);
+        }
+        let mut times = [[0.0; RUNS]; 3];
+        for i in 0..RUNS + 10 {
+            for j in 0..3 {
+                let mode = (i + j) % 3;
+                let start = Instant::now();
+                if mode == 2 {
+                    input.write(&frame)?;
+                }
+                let plan = if mode == 0 { &custom } else { &fused };
+                plan.submit()?.wait()?;
+                if mode == 2 {
+                    output.read_into(&mut host)?;
+                }
+                if i >= 10 {
+                    times[mode][i - 10] = start.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+        }
+        assert!(host == expected);
+        println!("  1080p BGRA over white to luma, {RUNS} frames");
+        for (name, mut samples) in ["handwritten", "Luma", "Luma with upload and readback"].into_iter().zip(times) {
+            samples.sort_by(f64::total_cmp);
+            println!("  {name:<31} median {:.3} ms, p95 {:.3} ms", samples[RUNS / 2], samples[95]);
+        }
+        Ok(())
+    }
+
     /// Many small pieces of work: what the library itself costs.
     fn many(&self) -> Result<()> {
         let values = self.device.buffer_from(&[1.0f32; 64])?;
@@ -220,6 +286,13 @@ impl Benchmark {
 
     /// An argument selects a single benchmark.
     pub fn run(&self) -> Result<()> {
+        if Self::is_asked("workloads") {
+            return self.workloads();
+        }
+        if Self::is_asked("video") {
+            self.video()?;
+            return self.delta();
+        }
         if Self::is_asked("plans") {
             return self.plans();
         }
@@ -252,6 +325,9 @@ impl Benchmark {
         let seconds = self.time(|commands| Sort::ascending().record(commands, &part))?;
         Self::report("sort, 1 Mi u32", (1 << 20) as f64 * 1e-6, "M/s   ", seconds);
 
+        self.workloads()?;
+        self.video()?;
+        self.delta()?;
         self.products()?;
         self.many()?;
         self.plans()?;
@@ -325,4 +401,16 @@ fn scattered() -> (Float4, Float3) {
 #[fragment]
 fn shaded(#[input] color: Float3) -> Float4 {
     color.extend(1.0)
+}
+
+/// A single pass, specialized for tightly packed BGRA, one pixel per lane.
+#[kernel]
+fn bgra_luma(input: &[u8], out: &mut [u8]) {
+    let i = Global::id().x;
+    let alpha = input[i * 4 + 3] as u32;
+    let white = 255 * (255 - alpha) + 127;
+    let red = (input[i * 4 + 2] as u32 * alpha + white) / 255;
+    let green = (input[i * 4 + 1] as u32 * alpha + white) / 255;
+    let blue = (input[i * 4] as u32 * alpha + white) / 255;
+    out[i] = ((299 * red + 587 * green + 114 * blue + 500) / 1000) as u8;
 }

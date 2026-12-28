@@ -54,6 +54,14 @@ impl WorkgroupSize for [u32; 3] {
     }
 }
 
+/// Bodies without captures live in the program itself. Only a closure
+/// carrying specialization constants needs shared ownership.
+#[derive(Clone)]
+enum Body {
+    Static(&'static (dyn Fn() + Send + Sync)),
+    Shared(Arc<dyn Fn() + Send + Sync>),
+}
+
 /// A kernel or shader together with its arguments, ready to be dispatched or
 /// drawn with. Functions marked `#[kernel]`, `#[vertex]` and `#[fragment]`
 /// give one; it can also be put together by hand.
@@ -70,7 +78,7 @@ pub struct Invocation {
     /// The device of the arguments, and whether another one is among them.
     device: Option<WeakDevice>,
     is_mixed: bool,
-    body: Arc<dyn Fn() + Send + Sync>,
+    body: Body,
     error: Option<String>,
 }
 
@@ -85,17 +93,30 @@ impl Invocation {
     /// kernels whose bodies have the same type but do different things, as
     /// function pointers can: compiled programs are found by it.
     pub fn new(stage: Stage, name: &'static str, location: &'static str) -> Self {
+        Self::with_arguments(stage, name, location, 4, 0)
+    }
+
+    /// The macros know how many parameters and slices are in the
+    /// signature. Handles and custom arguments can bind more resources.
+    #[doc(hidden)]
+    pub fn with_arguments(
+        stage: Stage,
+        name: &'static str,
+        location: &'static str,
+        parameters: usize,
+        buffers: usize,
+    ) -> Self {
         let workgroup = if stage == Stage::Compute { [64, 1, 1] } else { [1; 3] };
         Self {
             stage,
             name,
             key: ProgramKey { body: TypeId::of::<()>(), location, constants: String::new(), workgroup },
-            block: Arguments::new(),
-            parameters: Vec::with_capacity(4),
-            resources: Vec::new(),
+            block: Arguments::new(parameters),
+            parameters: Vec::with_capacity(parameters),
+            resources: Vec::with_capacity(buffers),
             device: None,
             is_mixed: false,
-            body: Arc::new(|| ()),
+            body: Body::Static(&|| ()),
             error: None,
         }
     }
@@ -126,7 +147,14 @@ impl Invocation {
     /// take its parameters in the order the arguments were given.
     pub fn body<F: Fn() + Send + Sync + 'static>(&mut self, body: F) {
         self.key.body = TypeId::of::<F>();
-        self.body = Arc::new(body);
+        self.body = Body::Shared(Arc::new(body));
+    }
+
+    /// Like [`body`](Self::body), for the macros when nothing is captured.
+    #[doc(hidden)]
+    pub fn static_body<F: Fn() + Send + Sync + 'static>(&mut self, body: &'static F) {
+        self.key.body = TypeId::of::<F>();
+        self.body = Body::Static(body);
     }
 
     /// Adds a parameter behind the others, whatever its offset is.
@@ -291,7 +319,10 @@ impl Invocation {
 
     /// Runs the body as part of a kernel that is already being built.
     pub(crate) fn describe(&self) {
-        (self.body)();
+        match &self.body {
+            Body::Static(body) => body(),
+            Body::Shared(body) => body(),
+        }
     }
 
     /// The kernel for a target.

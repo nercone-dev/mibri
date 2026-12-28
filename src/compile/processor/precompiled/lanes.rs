@@ -169,6 +169,42 @@ impl Memory {
         std::ptr::with_exposed_provenance_mut(place as usize)
     }
 
+    /// # Safety
+    ///
+    /// The exposed address points to the start of a writable byte buffer
+    /// with at least `bound` elements.
+    #[inline(always)]
+    pub(crate) unsafe fn fill_range(base: u64, start: u32, end: u32, bound: u32, byte: u8) {
+        let end = end.min(bound);
+        if start < end {
+            // SAFETY: the nonempty range is wholly inside the buffer.
+            unsafe { Self::pointer::<u8>(base).add(start as usize).write_bytes(byte, (end - start) as usize) };
+        }
+    }
+
+    /// Fill one contiguous range per active lane, clipping checked stores.
+    ///
+    /// # Safety
+    ///
+    /// For each active lane, `base` must expose a writable byte buffer
+    /// of at least the indicated length.
+    #[inline(always)]
+    pub unsafe fn fill_bytes<const N: usize>(
+        base: u64,
+        mask: Mask<N>,
+        start: Lanes<u32, N>,
+        end: Lanes<u32, N>,
+        bound: Lanes<u32, N>,
+        byte: Lanes<u8, N>,
+    ) {
+        for i in 0..N {
+            if mask.0[i] != 0 {
+                // SAFETY: the caller vouches for active lanes.
+                unsafe { Self::fill_range(base, start.0[i], end.0[i], bound.0[i], byte.0[i]) };
+            }
+        }
+    }
+
     #[inline(always)]
     fn or_nothing(is_inside: bool, place: u64) -> u64 {
         if is_inside { place } else { NOTHING.0.as_ptr().expose_provenance() as u64 }
