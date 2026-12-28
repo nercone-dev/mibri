@@ -241,6 +241,34 @@ impl ProcessorTile {
         }
     }
 
+    /// # Safety
+    ///
+    /// `N` elements lie at `from`, which may be any address.
+    #[inline(always)]
+    unsafe fn widen_line<T: Stored, const N: usize>(from: *const T, to: &mut [f32; N]) {
+        let from = from.cast::<[T; N]>();
+        // SAFETY: the caller vouches for the elements, and a reference is only made if it is
+        // aligned.
+        unsafe { if from.is_aligned() { T::widen(&*from, to) } else { T::widen(&from.read_unaligned(), to) } }
+    }
+
+    /// # Safety
+    ///
+    /// `N` elements can be written to `to`, which may be any address.
+    #[inline(always)]
+    unsafe fn narrow_line<T: Stored, const N: usize>(from: &[f32; N], to: *mut T) {
+        let to = to.cast::<[T; N]>();
+        if to.is_aligned() {
+            // SAFETY: the caller vouches for the elements, and any bits are right for them.
+            T::narrow(from, unsafe { &mut *to });
+        } else {
+            let mut line = [T::default(); N];
+            T::narrow(from, &mut line);
+            // SAFETY: as above.
+            unsafe { to.write_unaligned(line) };
+        }
+    }
+
     unsafe extern "C" fn load<T: Stored, const R: usize, const C: usize, const TRANSPOSED: bool>(
         tile: *mut f32,
         from: *mut u8,
@@ -248,21 +276,20 @@ impl ProcessorTile {
     ) -> u64 {
         let from = from.cast::<T>();
         // SAFETY: the caller gives a tile of this size, and memory where all of
-        // its rows, or columns, can be read. Elements are at multiples of their
-        // size.
+        // its rows, or columns, can be read.
         unsafe {
             let tile = &mut *tile.cast::<[[f32; C]; R]>();
             if TRANSPOSED {
                 for column in 0..C {
                     let mut line = [0.0f32; R];
-                    T::widen(std::slice::from_raw_parts(from.add(column * stride as usize), R), &mut line);
+                    Self::widen_line(from.wrapping_add(column * stride as usize), &mut line);
                     for (row, value) in tile.iter_mut().zip(line) {
                         row[column] = value;
                     }
                 }
             } else {
                 for (row, line) in tile.iter_mut().enumerate() {
-                    T::widen(std::slice::from_raw_parts(from.add(row * stride as usize), C), line);
+                    Self::widen_line(from.wrapping_add(row * stride as usize), line);
                 }
             }
         }
@@ -282,11 +309,11 @@ impl ProcessorTile {
                 #[allow(clippy::needless_range_loop)]
                 for column in 0..C {
                     let line: [f32; R] = std::array::from_fn(|row| tile[row][column]);
-                    T::narrow(&line, std::slice::from_raw_parts_mut(to.add(column * stride as usize), R));
+                    Self::narrow_line(&line, to.wrapping_add(column * stride as usize));
                 }
             } else {
                 for (row, line) in tile.iter().enumerate() {
-                    T::narrow(line, std::slice::from_raw_parts_mut(to.add(row * stride as usize), C));
+                    Self::narrow_line(line, to.wrapping_add(row * stride as usize));
                 }
             }
         }
@@ -325,7 +352,7 @@ mod blas {
 }
 
 /// What a tile in memory is made of.
-trait Stored: Copy {
+trait Stored: Copy + Default {
     fn widen(from: &[Self], to: &mut [f32]);
     fn narrow(from: &[f32], to: &mut [Self]);
 }
@@ -353,7 +380,7 @@ impl Stored for f16 {
 }
 
 /// A half on all other processors.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(transparent)]
 struct PlainHalf(f16);
 

@@ -142,12 +142,14 @@ fn files_of_others_stay() {
     let directory = Directory::new("others");
     let code = directory.0.join("mibri");
     std::fs::create_dir_all(code.join("src")).unwrap();
-    let (own, others) = (code.join("0123456789abcdef".repeat(4)), [code.join("notes"), code.join("src/lib.rs")]);
-    std::fs::write(&own, "old").unwrap();
+    let name = "0123456789abcdef".repeat(4);
+    let (own, kernel) = (code.join(&name), code.join(format!("{name}.rs")));
+    let others = [code.join("notes"), code.join("src/lib.rs"), code.join("lib.rs")];
+    [&own, &kernel].iter().for_each(|file| std::fs::write(file, "old").unwrap());
     others.iter().for_each(|file| std::fs::write(file, "precious").unwrap());
     Precompiler::new(&directory.0).finish().unwrap();
     assert!(others.iter().all(|file| std::fs::read(file).unwrap() == b"precious"));
-    assert!(!own.exists(), "what an earlier run left");
+    assert!(!own.exists() && !kernel.exists(), "what an earlier run left");
 }
 
 /// Every target of Rust gives processors, and they build all kernels.
@@ -166,11 +168,18 @@ fn processors_of_targets() {
             let mut precompiler = Precompiler::new(&directory.0);
             precompiler.record(Profile::processor(processor, lanes).unwrap(), Program::run).unwrap();
             precompiler.finish().unwrap();
-            let text = std::fs::read_to_string(directory.0.join("mibri.rs")).unwrap();
-            assert_eq!(text.matches("fn run(").count(), precompiler.len());
+            let read = || std::fs::read_to_string(directory.0.join("mibri/kernels.rs")).unwrap();
+            let text = read();
+            // Each has a file of its own.
+            for fingerprint in precompiler.fingerprints() {
+                assert!(text.contains(&format!("include!(\"{fingerprint}.rs\")")));
+                let kernel = std::fs::read_to_string(directory.0.join(format!("mibri/{fingerprint}.rs"))).unwrap();
+                assert_eq!(kernel.matches("fn run(").count(), 1);
+            }
+            assert_eq!(text.matches("ProcessorCode::new(").count(), precompiler.len());
             // The same again gives the same file, so that nothing is compiled anew.
             precompiler.finish().unwrap();
-            assert_eq!(std::fs::read_to_string(directory.0.join("mibri.rs")).unwrap(), text);
+            assert_eq!(read(), text);
         }
     }
 }
@@ -250,9 +259,10 @@ fn missing_compilers_do_not_end_the_build() {
     precompiler.record(Profile::hip("gfx1200").unwrap(), run).unwrap();
     precompiler.record(Profile::cuda(80).unwrap(), run).unwrap();
     precompiler.finish().unwrap();
-    let text = std::fs::read_to_string(directory.0.join("mibri.rs")).unwrap();
+    let read = || std::fs::read_to_string(directory.0.join("mibri/kernels.rs")).unwrap();
+    let text = read();
     assert_eq!((precompiler.len(), text.matches("include_bytes!").count()), (2, 1));
     // The second time nothing is left to try.
     precompiler.finish().unwrap();
-    assert_eq!(std::fs::read_to_string(directory.0.join("mibri.rs")).unwrap(), text);
+    assert_eq!(read(), text);
 }

@@ -1,4 +1,4 @@
-use super::super::scalar::{Element, Flag, Half};
+use super::super::scalar::{Anywhere, Element, Flag, Half};
 use super::{Interpreter, Registers, Row, Slot};
 use crate::ir::{AtomicOp, Scalar};
 use std::sync::atomic::*;
@@ -32,6 +32,8 @@ pub(super) struct Place {
     pub offset: u32,
     pub apart: u32,
     pub reach: Reach,
+    /// Whether elements lie at multiples of their size. A pointer may lead anywhere.
+    pub is_aligned: bool,
 }
 
 pub(super) type Load = unsafe fn(Registers, &Place, to: Slot, mask: Slot);
@@ -137,35 +139,44 @@ impl Place {
 pub(super) struct Memory;
 
 impl Memory {
-    pub fn load(scalar: Scalar) -> Load {
-        match scalar {
-            Scalar::Bool => Self::load_row::<Flag>,
-            Scalar::I8 | Scalar::U8 => Self::load_row::<u8>,
-            Scalar::I16 | Scalar::U16 => Self::load_row::<u16>,
-            Scalar::F16 => Self::load_row::<Half>,
-            Scalar::I32 | Scalar::U32 | Scalar::F32 => Self::load_row::<u32>,
-            Scalar::I64 | Scalar::U64 | Scalar::F64 => Self::load_row::<u64>,
+    /// `is_aligned` says whether elements lie at multiples of their size.
+    pub fn load(scalar: Scalar, is_aligned: bool) -> Load {
+        match (scalar, is_aligned) {
+            (Scalar::Bool, _) => Self::load_row::<Flag>,
+            (Scalar::I8 | Scalar::U8, _) => Self::load_row::<u8>,
+            (Scalar::I16 | Scalar::U16, true) => Self::load_row::<u16>,
+            (Scalar::I16 | Scalar::U16, false) => Self::load_row::<Anywhere<u16>>,
+            (Scalar::F16, true) => Self::load_row::<Half>,
+            (Scalar::F16, false) => Self::load_row::<Anywhere<Half>>,
+            (Scalar::I32 | Scalar::U32 | Scalar::F32, true) => Self::load_row::<u32>,
+            (Scalar::I32 | Scalar::U32 | Scalar::F32, false) => Self::load_row::<Anywhere<u32>>,
+            (Scalar::I64 | Scalar::U64 | Scalar::F64, true) => Self::load_row::<u64>,
+            (Scalar::I64 | Scalar::U64 | Scalar::F64, false) => Self::load_row::<Anywhere<u64>>,
         }
     }
 
-    pub fn store(scalar: Scalar) -> Store {
-        match scalar {
-            Scalar::Bool => Self::store_row::<Flag>,
-            Scalar::I8 | Scalar::U8 => Self::store_row::<u8>,
-            Scalar::I16 | Scalar::U16 => Self::store_row::<u16>,
-            Scalar::F16 => Self::store_row::<Half>,
-            Scalar::I32 | Scalar::U32 | Scalar::F32 => Self::store_row::<u32>,
-            Scalar::I64 | Scalar::U64 | Scalar::F64 => Self::store_row::<u64>,
+    /// As for [`load`](Self::load).
+    pub fn store(scalar: Scalar, is_aligned: bool) -> Store {
+        match (scalar, is_aligned) {
+            (Scalar::Bool, _) => Self::store_row::<Flag>,
+            (Scalar::I8 | Scalar::U8, _) => Self::store_row::<u8>,
+            (Scalar::I16 | Scalar::U16, true) => Self::store_row::<u16>,
+            (Scalar::I16 | Scalar::U16, false) => Self::store_row::<Anywhere<u16>>,
+            (Scalar::F16, true) => Self::store_row::<Half>,
+            (Scalar::F16, false) => Self::store_row::<Anywhere<Half>>,
+            (Scalar::I32 | Scalar::U32 | Scalar::F32, true) => Self::store_row::<u32>,
+            (Scalar::I32 | Scalar::U32 | Scalar::F32, false) => Self::store_row::<Anywhere<u32>>,
+            (Scalar::I64 | Scalar::U64 | Scalar::F64, true) => Self::store_row::<u64>,
+            (Scalar::I64 | Scalar::U64 | Scalar::F64, false) => Self::store_row::<Anywhere<u64>>,
         }
     }
 
     /// # Safety
     ///
     /// The slots hold what their names say, and every lane of the mask whose
-    /// index is below the bound has a place that can be read.
+    /// index is below the bound has a place that can be read, aligned as `T` is.
     unsafe fn load_row<T: Element>(registers: Registers, place: &Place, to: Slot, mask: Slot) {
-        // SAFETY: the caller vouches for the slots and the memory. The
-        // elements are aligned as the types of the host are.
+        // SAFETY: the caller vouches for the slots and the memory.
         unsafe {
             let to = registers.row_mut::<T::Held>(to);
             if place.reach == Reach::Same {

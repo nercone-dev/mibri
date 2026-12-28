@@ -5,7 +5,7 @@
 //! lanes into vectors. A row of `bool` is a mask: all bits of a lane are equal.
 
 pub use super::super::Frame;
-pub use super::super::scalar::{Convert, Element, Flag, Float, Half, Integer, Number, Reinterpret, Word};
+pub use super::super::scalar::{Anywhere, Convert, Element, Flag, Float, Half, Integer, Number, Reinterpret, Word};
 use super::super::tile::ProcessorTile;
 #[cfg(target_arch = "x86_64")]
 pub use super::vectors::AVX2;
@@ -159,7 +159,8 @@ static NOTHING: Nothing = Nothing([0; 64]);
 /// Other threads may write to what a kernel reads. The value is of no use then,
 /// but an index has to be the same when it is compared and when it is used:
 /// such values are read with the functions called `fetch`, which the compiler
-/// can neither repeat nor split.
+/// can neither repeat nor split. (A processor that only loads aligned numbers takes one of
+/// [`Anywhere`] byte by byte, each of them once.)
 pub struct Memory;
 
 impl Memory {
@@ -199,7 +200,7 @@ impl Memory {
     /// # Safety
     ///
     /// An element of the argument block, or of the buffers and arrays of the
-    /// kernel, lies there.
+    /// kernel, lies there, aligned as its type is ([`Anywhere`] needs nothing).
     #[inline(always)]
     pub unsafe fn read<E: Element>(place: u64) -> E::Held {
         // SAFETY: the caller vouches for the place.
@@ -269,11 +270,11 @@ impl Memory {
             use std::arch::x86_64::__m128i as Words;
             let mut row = std::mem::MaybeUninit::<[E; N]>::uninit();
             // SAFETY: the caller vouches for the place, whose elements have the
-            // size of four words together. (Such a pointer needs their alignment
-            // only: the read is one of an unaligned wrapper.)
+            // size of four words together. (The reads are of an unaligned wrapper: they
+            // need no alignment.)
             unsafe {
                 #[derive(Clone, Copy)]
-                #[repr(C, packed(4))]
+                #[repr(C, packed)]
                 struct Unaligned(Words);
                 for part in 0..N / 4 {
                     let words = Self::pointer::<Unaligned>(place).add(part).read_volatile();

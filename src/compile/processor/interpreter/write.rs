@@ -211,7 +211,7 @@ impl<'a> Writer<'a> {
         }
         let place = self.argument(self.kernel.parameters[index as usize].offset());
         let (slot, mask) = (self.new_slot(8), self.alive);
-        self.fixed.push(Step::Load { run: Memory::load(Scalar::U64), to: slot, mask, place });
+        self.fixed.push(Step::Load { run: Memory::load(Scalar::U64, place.is_aligned), to: slot, mask, place });
         self.parameters.insert(index, slot);
         self.steady.insert(slot);
         slot
@@ -219,7 +219,17 @@ impl<'a> Writer<'a> {
 
     fn argument(&mut self, offset: u32) -> Box<Place> {
         let (root, index) = (self.start(Start::Arguments, 0), self.number(4, 0));
-        Box::new(Place { root, base: None, index, bound: None, stride: 0, offset, apart: 0, reach: Reach::Same })
+        Box::new(Place {
+            root,
+            base: None,
+            index,
+            bound: None,
+            stride: 0,
+            offset,
+            apart: 0,
+            reach: Reach::Same,
+            is_aligned: true,
+        })
     }
 
     fn value(&self, id: ValueID) -> Slot {
@@ -276,6 +286,7 @@ impl<'a> Writer<'a> {
             offset: address.offset,
             apart: 0,
             reach,
+            is_aligned: pointer.is_none(),
         })
     }
 
@@ -286,7 +297,17 @@ impl<'a> Writer<'a> {
             _ => Reach::Lanes,
         };
         let (root, index) = (self.shared[id.0 as usize], self.value(index));
-        Box::new(Place { root, base: None, index, bound: None, stride: scalar.size(), offset: 0, apart: 0, reach })
+        Box::new(Place {
+            root,
+            base: None,
+            index,
+            bound: None,
+            stride: scalar.size(),
+            offset: 0,
+            apart: 0,
+            reach,
+            is_aligned: true,
+        })
     }
 
     /// An element of a private array: a row of them for each index.
@@ -295,11 +316,21 @@ impl<'a> Writer<'a> {
         let reach = if self.analysis.shape(index) == Shape::Uniform { Reach::WholeRow } else { Reach::Lanes };
         let (root, index) = (self.locals[id.0 as usize], self.value(index));
         let stride = size * Interpreter::LANES as u32;
-        Box::new(Place { root, base: None, index, bound: None, stride, offset: 0, apart: size, reach })
+        Box::new(Place {
+            root,
+            base: None,
+            index,
+            bound: None,
+            stride,
+            offset: 0,
+            apart: size,
+            reach,
+            is_aligned: true,
+        })
     }
 
     fn store(&mut self, place: Box<Place>, value: ValueID) {
-        let run = Memory::store(self.kernel.scalar(value));
+        let run = Memory::store(self.kernel.scalar(value), place.is_aligned);
         self.steps.push(Step::Store { run, from: self.value(value), mask: self.active, place });
     }
 
@@ -401,22 +432,27 @@ impl<'a> Writer<'a> {
             Op::Builtin(_) => unreachable!("these are there already"),
             Op::Load(address) => {
                 let place = self.address(address, scalar);
-                self.steps.push(Step::Load { run: Memory::load(scalar), to, mask, place });
+                self.steps.push(Step::Load { run: Memory::load(scalar, place.is_aligned), to, mask, place });
                 return Ok(());
             }
             Op::Argument(offset) => {
                 let place = self.argument(*offset);
-                self.steps.push(Step::Load { run: Memory::load(scalar), to, mask, place });
+                self.steps.push(Step::Load { run: Memory::load(scalar, place.is_aligned), to, mask, place });
                 return Ok(());
             }
             Op::LoadLocal { id, index: Some(index) } => {
                 let place = self.private(*id, *index);
-                self.steps.push(Step::Load { run: Memory::load(Self::held(scalar)), to, mask, place });
+                self.steps.push(Step::Load {
+                    run: Memory::load(Self::held(scalar), place.is_aligned),
+                    to,
+                    mask,
+                    place,
+                });
                 return Ok(());
             }
             Op::LoadShared { id, index } => {
                 let place = self.shared(*id, *index, scalar);
-                self.steps.push(Step::Load { run: Memory::load(scalar), to, mask, place });
+                self.steps.push(Step::Load { run: Memory::load(scalar, place.is_aligned), to, mask, place });
                 return Ok(());
             }
             Op::Atomic { op, place, value } => {

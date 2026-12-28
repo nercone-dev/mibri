@@ -52,12 +52,12 @@ type Seen = BTreeMap<Fingerprint, (Format, Kernel)>;
 pub struct Precompiler {
     directory: PathBuf,
     seen: Arc<Mutex<Seen>>,
-    /// The kernels of GPUs that were compiled, and whether there is code: `false`
-    /// where the compiler is not installed.
+    /// The kernels that files were written for, and whether there is code: `false`
+    /// where the compiler for a GPU is not installed.
     written: Option<BTreeMap<Fingerprint, bool>>,
 }
 
-/// What the compilers of GPUs gave.
+/// What was written for kernels.
 #[derive(Default)]
 struct Compiled {
     /// Whether there is code for a kernel.
@@ -75,12 +75,16 @@ impl fmt::Debug for Precompiler {
 }
 
 impl Precompiler {
-    /// The file that [`precompiled!`](crate::precompiled) looks for.
+    /// The file with an expression, which [`precompiled!`](crate::precompiled) gives as a value.
     const FILE: &'static str = "mibri.rs";
-    /// The directory beside it with what GPUs run.
+    /// The directory beside it with a file for each kernel.
     const CODE: &'static str = "mibri";
+    /// The file there that puts them together, which
+    /// [`precompiled!`](crate::precompiled) makes a module of.
+    const MODULE: &'static str = "kernels.rs";
 
-    /// Writes to a directory.
+    /// Writes to a directory: the file `mibri.rs`, and beside it the directory `mibri` with
+    /// `kernels.rs` and a file for each kernel.
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self { directory: directory.into(), seen: Arc::default(), written: None }
     }
@@ -169,26 +173,24 @@ impl Precompiler {
         let mut processors: Vec<(Instructions, u32)> = Vec::new();
         let (mut functions, mut entries) = (String::new(), String::new());
         for (index, (fingerprint, (format, kernel))) in seen.iter().enumerate() {
-            let refused = |backend, message| Error::Compile { backend, kernel: kernel.name.clone(), message };
             let code = if let Format::Processor { instructions, lanes } = format {
                 if !processors.contains(&(*instructions, *lanes)) {
                     processors.push((*instructions, *lanes));
                 }
+                // Compilers divide their work by modules, and the time that Rust's takes for a file
+                // grows with the square of its size.
                 let name = format!("kernel_{index}");
-                let source = format.rust("run", kernel).map_err(|message| refused(BackendKind::CPU, message))?;
-                // (Compilers divide their work by modules.)
                 let _ = writeln!(
                     functions,
-                    "/// {}\nmod {name} {{\nuse super::*;\n{}}}",
-                    kernel.name.escape_debug(),
-                    source.text
+                    "/// {}\nmod {name} {{\n    use super::*;\n    include!(\"{fingerprint}.rs\");\n}}",
+                    kernel.name.escape_debug()
                 );
-                format!("Processor(ProcessorCode::new({name}::run, {}, {is_optimized}))", source.context_size)
+                format!("Processor(ProcessorCode::new({name}::run, {name}::CONTEXT_SIZE, {is_optimized}))")
             } else if written.get(fingerprint) == Some(&false) {
                 continue;
             } else {
                 // (Rust looks beside the file that says so.)
-                format!("Bytes(include_bytes!(\"{}/{fingerprint}\"))", Self::CODE)
+                format!("Bytes(include_bytes!(\"{fingerprint}\"))")
             };
             let _ = writeln!(
                 entries,
@@ -200,10 +202,8 @@ impl Precompiler {
             .into_iter()
             .map(|(instructions, lanes)| format!("(Instructions::{instructions:?}, {lanes})"))
             .collect();
-        let path = self.directory.join(Self::FILE);
-        let text = format!(
-            "// Written by Mibri.\n{{\n\
-             #[allow(warnings, clippy::all, clippy::pedantic, clippy::restriction)]\nmod kernels {{\n\
+        let module = format!(
+            "// Written by Mibri.\n\
              use ::mibri::compile::processor::Instructions;\n\
              use ::mibri::compile::processor::precompiled::{{ProcessorCode, lanes::*}};\n\
              use ::mibri::precompile::{{Fingerprint, Precompiled, PrecompiledCode, PrecompiledKernel}};\n\n\
@@ -212,11 +212,21 @@ impl Precompiler {
              // SAFETY: the functions were written for the kernels with these fingerprints.\n\
              const KERNELS: &[PrecompiledKernel] = unsafe {{ &[\n{entries}] }};\n\
              // SAFETY: as above.\n\
-             pub const PRECOMPILED: Precompiled = unsafe {{ Precompiled::new(PROCESSORS, KERNELS) }};\n\
-             }}\nkernels::PRECOMPILED\n}}\n",
+             pub const PRECOMPILED: Precompiled = unsafe {{ Precompiled::new(PROCESSORS, KERNELS) }};\n",
             processors.join(", ")
         );
-        std::fs::write(&path, text).map_err(|error| Self::failed(&path, error))
+        let expression = format!(
+            "// Written by Mibri.\n{{\n\
+             #[allow(warnings, unused, unreachable_pub, unsafe_code, unsafe_op_in_unsafe_fn)]\n\
+             #[allow(clippy::all, clippy::pedantic, clippy::restriction)]\n\
+             mod kernels {{\n    include!(\"{}/{}\");\n}}\nkernels::PRECOMPILED\n}}\n",
+            Self::CODE,
+            Self::MODULE
+        );
+        for (path, text) in [(code.join(Self::MODULE), module), (self.directory.join(Self::FILE), expression)] {
+            std::fs::write(&path, text).map_err(|error| Self::failed(&path, error))?;
+        }
+        Ok(())
     }
 
     /// Removes the code of kernels from a directory, and nothing else: it may be
@@ -226,7 +236,7 @@ impl Precompiler {
             let entry = entry?;
             let name = entry.file_name();
             let is_ours = name.to_str().is_some_and(|name| {
-                let name = name.trim_end_matches(".metallib").trim_end_matches(".metal");
+                let name = [".metallib", ".metal", ".rs"].iter().find_map(|end| name.strip_suffix(end)).unwrap_or(name);
                 name.len() == 2 * size_of::<Fingerprint>() && name.bytes().all(|byte| byte.is_ascii_hexdigit())
             });
             if is_ours && entry.file_type()?.is_file() {
@@ -240,16 +250,14 @@ impl Precompiler {
         Error::File(format!("{}: {error}", path.display()))
     }
 
-    /// Writes a file for each kernel of a GPU. Some compilers take a good part of a
+    /// Writes a file for each kernel. Some compilers for GPUs take a good part of a
     /// second for each, so several run at once.
     fn compile_all(
         seen: &Seen,
         written: &BTreeMap<Fingerprint, bool>,
         directory: &Path,
     ) -> Result<BTreeMap<Fingerprint, bool>> {
-        let is_wanted = |(fingerprint, (format, _)): &(&Fingerprint, &(Format, Kernel))| {
-            !matches!(format, Format::Processor { .. }) && !written.contains_key(*fingerprint)
-        };
+        let is_wanted = |(fingerprint, _): &(&Fingerprint, &(Format, Kernel))| !written.contains_key(*fingerprint);
         let kernels: Vec<_> = seen.iter().filter(is_wanted).collect();
         let next = AtomicUsize::new(0);
         let compiled = Mutex::new(Compiled::default());
@@ -269,6 +277,8 @@ impl Precompiler {
                     result => Some(result?),
                 };
                 if let Some(bytes) = &bytes {
+                    let is_rust = matches!(format, Format::Processor { .. });
+                    let path = if is_rust { path.with_extension("rs") } else { path };
                     std::fs::write(&path, bytes).map_err(|error| Self::failed(&path, error))?;
                 }
                 Lock::get(&compiled).written.insert(**fingerprint, bytes.is_some());
@@ -291,10 +301,16 @@ impl Precompiler {
         Ok(written)
     }
 
-    /// What a driver takes with the least left to do.
+    /// What the compiler of the program takes for a processor, and a driver with the least left to do.
     /// [`Error::Unavailable`] if there is no compiler, and `complain` is told if there is
     /// something in its place.
     fn compile(format: &Format, kernel: &Kernel, path: &Path, complain: impl Fn(&str)) -> Result<Vec<u8>> {
+        if let Format::Processor { .. } = format {
+            let refused = |message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message };
+            let source = format.rust("run", kernel).map_err(refused)?;
+            let size = source.context_size;
+            return Ok(format!("pub const CONTEXT_SIZE: u32 = {size};\n{}", source.text).into_bytes());
+        }
         let source = format.write(kernel);
         let source = source.map_err(|message| Error::Kernel(format!("{}: {message}", kernel.name)))?;
         match format {

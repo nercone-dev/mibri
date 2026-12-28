@@ -74,7 +74,7 @@ impl<'a> Writer<'a> {
             }
             Statement::StoreLocal { id, index: Some(index), value } => {
                 let place = self.private(*id, *index);
-                let run = Memory::store(Self::held(self.kernel.scalar(*value)));
+                let run = Memory::store(Self::held(self.kernel.scalar(*value)), place.is_aligned);
                 self.steps.push(Step::Store { run, from: self.value(*value), mask: self.active, place });
             }
             Statement::StoreShared { id, index, value } => {

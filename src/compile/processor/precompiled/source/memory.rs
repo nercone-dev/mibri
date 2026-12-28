@@ -168,8 +168,17 @@ impl<'a> RustWriter<'a> {
         }
     }
 
+    /// The types of an element in one lane and in a row. A buffer is aligned, but a pointer
+    /// may lead anywhere.
+    fn elements(address: &Address, scalar: Scalar) -> [String; 2] {
+        [Self::element(scalar), Self::row_element(scalar)].map(|element| match address.root {
+            Root::Pointer(_) if scalar.size() > 1 => format!("Anywhere<{element}>"),
+            _ => element.to_owned(),
+        })
+    }
+
     pub(super) fn load(&self, id: ValueID, address: &Address, scalar: Scalar) -> Data {
-        let (element, row_element, read) = (Self::element(scalar), Self::row_element(scalar), self.reading(id));
+        let ([element, row_element], read) = (Self::elements(address, scalar), self.reading(id));
         let each = || {
             let (places, mask) = self.lane_places(address);
             format!("Memory::{read}_each::<{row_element}, {}>({mask}, {places})", self.lanes)
@@ -194,17 +203,13 @@ impl<'a> RustWriter<'a> {
         Data::Varying(Self::seen(scalar, true, row))
     }
 
-    fn write_each(&self, scalar: Scalar, (places, mask): (String, String), value: &str) -> String {
-        format!(
-            "Memory::write_each::<{}, {}>({mask}, {places}, {value}, context)",
-            Self::row_element(scalar),
-            self.lanes
-        )
+    fn write_each(&self, element: &str, (places, mask): (String, String), value: &str) -> String {
+        format!("Memory::write_each::<{element}, {}>({mask}, {places}, {value}, context)", self.lanes)
     }
 
     pub(super) fn store(&mut self, address: &Address, value: ValueID) {
         let scalar = self.kernel.scalar(value);
-        let (element, row_element) = (Self::element(scalar), Self::row_element(scalar));
+        let [element, row_element] = Self::elements(address, scalar);
         let reach = self.reach(address, scalar.size());
         if let (Reach::Same(place, inside), Some(value)) = (&reach, self.uniform(value)) {
             let value = Self::stored(scalar, false, value);
@@ -214,7 +219,7 @@ impl<'a> RustWriter<'a> {
             });
         }
         let row = Self::stored(scalar, true, self.row(value));
-        let each = self.write_each(scalar, self.lane_places(address), &row);
+        let each = self.write_each(&row_element, self.lane_places(address), &row);
         let text = match reach {
             Reach::Row(place, inside) => {
                 let fast = format!("Memory::write_row::<{row_element}, {}>({place}, {row})", self.lanes);
@@ -258,7 +263,7 @@ impl<'a> RustWriter<'a> {
             return self.line(format!("Memory::write::<{element}>({place}, {value});"));
         }
         let row = Self::stored(scalar, true, self.row(value));
-        let each = self.write_each(scalar, self.shared_places(id, index), &row);
+        let each = self.write_each(row_element, self.shared_places(id, index), &row);
         let text = match data {
             Data::Linear(first, 1) => {
                 let place = format!("Memory::place({base}, {first}, {})", scalar.size());

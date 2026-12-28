@@ -10,9 +10,9 @@
 mod benchmark;
 
 use benchmark::Benchmark;
-use mibri::{Device, DeviceOptions, Engine, Engines, Precompiled, Result};
+use mibri::{Device, DeviceOptions, Engine, Engines, Result};
 
-static KERNELS: Precompiled = mibri::precompiled!();
+mibri::precompiled!(static KERNELS);
 
 fn main() -> Result<()> {
     let wanted = std::env::var("MIBRI_BACKEND").ok();

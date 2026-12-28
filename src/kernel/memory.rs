@@ -698,7 +698,9 @@ impl<T: Element> PointerValue<T> {
     /// # Safety
     ///
     /// When the kernel runs, the pointer must lead to that many elements (at
-    /// least one) of a live buffer that the invocation was told it uses.
+    /// least one) of a live buffer that the invocation was told it uses. On a GPU
+    /// each number in an element has to lie at a multiple of its size. Processors
+    /// read and write numbers at any address, but for atomic operations they, too, need this.
     pub unsafe fn view(self, length: impl IntoValue<u32>) -> View<T> {
         let length = length.into_value().id();
         Builder::with(|b| View::new(b, ViewRoot::Buffer(Root::Pointer(self.address.id())), length))

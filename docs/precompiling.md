@@ -23,10 +23,10 @@ Mibri has to be a dependency of the build script, too, where it needs no backend
 
 ```toml
 [dependencies]
-mibri = "1"
+mibri = "1.0.1"
 
 [build-dependencies]
-mibri = { version = "1", default-features = false }
+mibri = { version = "1.0.1", default-features = false }
 ```
 
 The build script needs the source of the kernels: as a module of its own, or in a crate that both depend on.
@@ -71,12 +71,14 @@ fn main() -> Result<()> {
 The program takes the kernels from there:
 
 ```rust,ignore
-use mibri::{Device, DeviceOptions, Precompiled};
+use mibri::{Device, DeviceOptions};
 
-static KERNELS: Precompiled = mibri::precompiled!();
+mibri::precompiled!(static KERNELS);
 
 let device = Device::with_options(DeviceOptions { precompiled: vec![&KERNELS], ..DeviceOptions::default() })?;
 ```
+
+`precompiled!()` with nothing in the parentheses gives a value instead, for places where no `static` fits.
 
 [examples/benchmark](../examples/benchmark) is a whole program that does this.
 
@@ -128,7 +130,17 @@ debug = false
 
 Without the second line a kernel of some thousand operations takes many times as long to compile.
 
-(Not 1: the compiler of Rust 1.101 was seen to crash there, for one of 700 random kernels.)
+(Not `opt-level = 1`: the compiler of Rust 1.101 was seen to crash there, for one of 700 random kernels.)
+
+Hundreds of kernels are compiled faster by several threads. `codegen-units` says how many, which programs often
+set to 1 for a release. Kernels lose nothing by it, as each is a function of its own:
+
+```toml
+[profile.release.package.my-kernels]
+codegen-units = 16
+```
+
+It takes `precompiled!(static KERNELS)` for that. Rust makes one unit of all that lies inside of a value, as of `precompiled!()`.
 
 The code of the kernels is `unsafe` inside. A crate with `#![forbid(unsafe_code)]` cannot hold it, which is another
 reason for a crate of its own.

@@ -458,6 +458,28 @@ impl Element for Flag {
     }
 }
 
+/// An element that does not have to lie at a multiple of its size, as what a kernel reaches
+/// through a pointer.
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+pub struct Anywhere<E>(E);
+
+impl<E: Element> Element for Anywhere<E> {
+    type Held = E::Held;
+
+    #[inline(always)]
+    fn held(self) -> E::Held {
+        // (A copy: there are no references to fields that are not aligned.)
+        let Self(element) = self;
+        element.held()
+    }
+
+    #[inline(always)]
+    fn stored(value: E::Held) -> Self {
+        Self(E::stored(value))
+    }
+}
+
 /// An `f16`, which is computed with as `f32`.
 #[derive(Clone, Copy)]
 #[repr(transparent)]

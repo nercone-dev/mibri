@@ -338,7 +338,9 @@ through a pointer:
 
 - `kernel.uses(&buffer, access)` on the invocation tells which buffers the kernel
   reaches through pointers, so that they stay alive and are waited for.
-- `pointer.view(length)` in the kernel is `unsafe`: there must be so many elements.
+- `pointer.view(length)` in the kernel is `unsafe`: there must be so many elements. On GPUs their numbers have to lie at multiples of
+  their size, which those of a buffer do. An address that you count out yourself (`Pointer::from_address`) may be any other on processors
+  only, and not for atomic operations.
 
 ```rust
 use mibri::prelude::*;

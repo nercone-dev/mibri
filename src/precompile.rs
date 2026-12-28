@@ -94,8 +94,18 @@ impl PartialEq for Precompiled {
     }
 }
 
-/// The kernels that the build script of this crate compiled, as a
-/// [`Precompiled`](crate::Precompiled) for a `static`:
+/// The kernels that the build script of this crate compiled, as a `static`:
+///
+/// ```ignore
+/// mibri::precompiled!(static KERNELS);
+/// ```
+///
+/// Attributes and a visibility can be written before it, as `pub static KERNELS`. There is
+/// also a private module of the same name then, so `#[cfg]` belongs in front of the whole macro, and
+/// a crate that forbids names like this one for modules needs the other form.
+///
+/// Without anything in the parentheses it is a value, a [`Precompiled`](crate::Precompiled). That takes longer
+/// to build, because Rust's compiler cannot divide what lies inside of a value among threads:
 ///
 /// ```ignore
 /// static KERNELS: mibri::Precompiled = mibri::precompiled!();
@@ -108,5 +118,16 @@ impl PartialEq for Precompiled {
 macro_rules! precompiled {
     () => {
         include!(concat!(env!("OUT_DIR"), "/mibri.rs"))
+    };
+    ($(#[$attribute:meta])* $visibility:vis static $name:ident $(;)?) => {
+        // (`warnings` are only those that the crate has not made errors.)
+        #[allow(warnings, nonstandard_style, unused, unreachable_pub, unsafe_code, unsafe_op_in_unsafe_fn)]
+        #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
+        mod $name {
+            include!(concat!(env!("OUT_DIR"), "/mibri/kernels.rs"));
+        }
+
+        $(#[$attribute])*
+        $visibility static $name: $crate::Precompiled = $name::PRECOMPILED;
     };
 }

@@ -51,6 +51,11 @@ a scalar or a row, `Lanes<T, N>`.
 - What another thread writes may change between two reads. Compilers may read twice where the source reads once, and
   then an index could pass the comparison and be another one afterwards. `Indices` finds the loads whose values
   say where memory is reached. These are volatile (`Memory::fetch`); all others are not, as that would cost vectors.
+- A pointer may lead to any address, and what it leads to is read and written as `Anywhere<T>`, a packed structure. The compiler
+  would otherwise take each address for a multiple of the number's size, which is undefined behaviour if it is not, however well
+  today's code works. Buffers are always aligned and stay without it: a processor that only loads aligned numbers, as most of
+  RISC-V, would read them byte by byte. The interpreter has the same two ways (`Place::is_aligned`), tiles look at the address when they
+  are moved, and Cranelift assumes no alignment but for atomic operations.
 
 Rows are arrays, not vectors of the processor: Rust has no portable ones in its stable version. The compiler makes vectors of
 loops over arrays, but gives up on long chains: 128 products and sums in a row became 2048 scalar
@@ -62,7 +67,10 @@ On x86-64 there are two versions of each kernel, chosen when the device is opene
 `#[inline(always)]` without features of its own, and gets those of the kernel. `type V` in the kernel says which instructions
 `vectors.rs` takes. AVX-512 is only used for matrix tiles, which are chosen at run time.
 
-Each kernel is a module: the compiler divides its work by modules.
+Each kernel is a module with a file of its own. The compiler divides its work by modules, but takes what lies inside of a value as one
+part, whatever `codegen-units` says. So `precompiled!(static KERNELS)` writes the modules beside the `static`, which
+`precompiled!()` as a value cannot. And its time for one file grows with the square of the size: 407 kernels of ErtLM, a program for
+language models, took more than ten minutes as one file inside of a value, and 40 seconds on an M5 like this.
 
 ### JIT
 

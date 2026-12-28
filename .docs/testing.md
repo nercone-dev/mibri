@@ -21,6 +21,7 @@ then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is 
 | `tests/failures.rs` | Failures of the device reach the program |
 | `tests/engines.rs` | Which engine a device takes, and that it takes no other |
 | `tests/precompile.rs` | Build scripts find the kernels that devices ask for |
+| `tests/pointers.rs` | Pointers of processors that lead to any address |
 | `tests/random.rs` | Random kernels, against a simple interpreter of the representation |
 | Documentation | Every example of `README.md` and `docs/` |
 
@@ -122,6 +123,27 @@ the interpreter at a time, with a time limit for each run: a wrong subtraction m
 
 It takes the remainder of floats from the kernel language: like `Atan2` and `Exp`, `BinaryOp::Rem` of floats is no operation of
 Vulkan and CUDA, and `Format::write` refuses it there. This test found that Vulkan got the remainder of integers for it instead.
+
+## Undefined behaviour
+
+A test passes when the compiler happens to do what was meant. Whether it had to shows in [Miri](https://github.com/rust-lang/miri), which
+runs a program step by step. It knows no driver, no code that is made while the program runs, and no inline assembly, so take a
+target that Mibri has none for. It needs no such machine:
+
+```bash
+export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-permissive-provenance -Zmiri-ignore-leaks" MIBRI_BACKEND=cpu
+cargo +nightly miri test --target riscv64gc-unknown-linux-gnu --no-default-features --features cpu --test pointers
+```
+
+That is the interpreter. For kernels that are compiled ahead, note them first, and compile them into the test:
+
+```bash
+MIBRI_TEST_RECORD=$PWD/target/kernels cargo test --test pointers
+MIBRI_TEST_KERNELS=$PWD/target/kernels RUSTFLAGS="--cfg mibri_precompiled" cargo +nightly miri test --target riscv64gc-unknown-linux-gnu --no-default-features --features cpu --test pointers
+```
+
+Each takes some minutes. Both ended with an error before addresses were read as `Anywhere`, while the same tests passed without Miri. The second
+one says nothing of tiles, which compiled kernels only have on some processors. They are moved by the same function in both.
 
 ## Measuring small programs
 
