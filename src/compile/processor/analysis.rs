@@ -41,7 +41,7 @@ impl<'a> Analysis<'a> {
             lanes,
             constants: kernel.constants(),
             shapes: vec![Shape::Uniform; kernel.values.len()],
-            varying_locals: kernel.locals.iter().map(|local| local.length.is_some()).collect(),
+            varying_locals: kernel.locals.iter().map(|local| local.length.is_some() && lanes > 1).collect(),
             divergent_loops: HashSet::new(),
             divergent_return: false,
             whole_stores: HashSet::new(),
@@ -272,6 +272,9 @@ impl<'a> Analysis<'a> {
     }
 
     fn operation(&self, id: ValueID, op: &Op) -> Shape {
+        if self.lanes == 1 {
+            return Shape::Uniform;
+        }
         let constant = |v: ValueID| self.constant(v).map(|c| c.bits as u32);
         let mut op = *op;
         match op {

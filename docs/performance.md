@@ -21,8 +21,10 @@ of them. What decides is mostly how a kernel uses memory.
 - **Prefer subgroups to shared memory, and both to atomic operations** on buffers.
 - **Pick the narrowest type that suffices.** `f16`, `u8` and `u16` in buffers save
   memory traffic even where the arithmetic uses 32 bits.
-- **Give indices a chance.** Checks are left out where Mibri sees that an index fits.
-  In tight inner loops over memory, `Language::unchecked` can help; measure first.
+- **Give indices a chance.** Checks are left out where Mibri sees that an index fits. Of an index that is
+  a sum of positions, numbers of loops and values from outside of the loop, times constants, it is asked once before the loop
+  whether it stays inside. So `row * width + x` is better than an index that is counted up in a variable, and
+  `for` better than `while`. `Language::unchecked` hardly helps any more; measure first.
 - **Keep checked stores out of inner loops** where you can: a checked load costs a
   comparison, a checked store or atomic operation also a branch.
 - **Do not let lanes read shared memory a power of two apart.** The memory is made of
@@ -31,6 +33,9 @@ of them. What decides is mostly how a kernel uses memory.
   again.
 - **Use the algorithms.** `MatMul` uses the matrix units of the device. `Tile` gives
   kernels of your own the same units.
+- **Let the size of a dispatch say how much there is to do,** and not loops of your own over
+  invocations. Kernels whose invocations need nothing of each other are divided for you: a processor goes
+  through whole rows of them in one loop, and a GPU fills its lanes, also with `workgroup = 1`.
 - **Discard what a pass leaves over.** Depths, and samples that were averaged, need not go to memory
   ([rendering.md](rendering.md#targets)).
 - **Do not draw for a window that nobody sees** ([rendering.md](rendering.md#windows)).
@@ -100,7 +105,10 @@ are multiplied with each other are neighbours in memory: the rows of the left fa
 
 ## The CPU backend
 
-Lanes of a subgroup become lanes of the processor's vectors, and workgroups are spread
+Kernels without barriers, shared memory, subgroup operations, `Subgroup::lane()` and a `return` inside of a loop become plain loops over all
+invocations of a row, as you would write them by hand, and are about as fast as that. The first and last rounds, where an index leaves its
+buffer or a `min`, `max` or `if` for the edge of a picture matters, are divided from the rest, which does without. For all
+other kernels, lanes of a subgroup become lanes of the processor's vectors. Workgroups are spread
 over threads, one for each core (`DeviceOptions::threads`). A dispatch starts on one thread, and
 others are asked for only if its work, as far as the last run of the kernel or the first workgroups
 tell, lasts long enough for them (some ten microseconds each), so small dispatches cost little.
@@ -122,7 +130,10 @@ which are as fast as ever.
 
 Products of bytes (`dot4_signed`) are the fastest arithmetic of processors.
 Memory that is read in order of `Global::id().x` is much faster than
-memory that each lane reads from another place.
+memory that each lane reads from another place. Even distances are fine, too: fields of structures, channels of
+pixels (`i * 4 + 2`), and pixels that share a colour with the next one (`x / 2 * 2`). Sums of integers in a loop
+inside of a kernel become vectors. Sums of floats do not, as their order matters: let each invocation
+have a sum of its own there.
 
 A loop of the form `for i in start..end { out[i] = byte; }` with a checked
 `u8` buffer, a `u32` index and a byte computed before the loop can use a single

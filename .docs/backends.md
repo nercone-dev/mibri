@@ -21,7 +21,7 @@ this: its base has to keep to the same limit.
 
 There are three engines, each in a module of `compile/processor`: machine code that was compiled with the program
 (`precompiled`), machine code that Cranelift makes now (`jit`), and an interpreter (`interpreter`). All run a
-subgroup at a time, and share the analysis, the tiles, the loop over the subgroups of a workgroup, and what
+subgroup at a time (machine code also many of them in one call, see below), and share the analysis, the tiles, the loop over the subgroups of a workgroup, and what
 each operation means for one lane (`scalar.rs`). Their results differ in the last bits of functions like `sin`, and where only
 one of them has `Target::fma`.
 
@@ -32,8 +32,30 @@ interpreted with the target of machine code. That is slower for them than with 3
 
 ### Compiled with the program
 
-`compile/processor/precompiled/source.rs` (`RustWriter`) writes a function for a kernel. A subgroup is one call, and each value is
+Before either engine for machine code sees a kernel, `Rows` (`compile/processor/rows.rs`) turns it into a loop:
+
+- If invocations need nothing of each other (`Rows::are_joined`), one run goes through all workgroups of a row that the thread took
+  (`Frame::groups`, `Builtin::GroupsInRow`). A call for every eight lanes read the arguments and asked for all lengths again.
+- `Divider` takes the questions out of most rounds ([architecture.md](architecture.md#loops-ask-before-they-start)).
+- `Divider::form` chooses how the loop is written. `Plain` is a single lane, for which `RustWriter` writes what a person
+  would, and LLVM finds the vectors. It narrows numbers to the bytes that are needed, and loads structures with one instruction. It
+  gives up on indices that come from memory, conditions around loads, sums of floats and more than eight comparisons of
+  buffers, and takes one register at a time where operations wait for each other. For these there are `Lanes` as below, or
+  16 of them (`Chains`). Nobody can see how many there are, as such a kernel uses no subgroups.
+- Two positions become one round where a kernel divides them by two or four (`Joiner::together`), so that pixels which share a colour
+  are at even distances.
+- `Bundler` gives rounds of a loop that adds up integers to 16 lanes. Cranelift finds no vectors, and LLVM does not know that four products of
+  bytes are one instruction (`Dot4`).
+
+Kernels grow by at most 400 statements and four times their size, and by no more than 8000 (`Divider::ROOM`). If one is too large for the JIT then,
+it is compiled as it was. An index is only looked at if it is made of few values (`Middle::VALUES`): a hash that uses each number twice took half a
+minute to compile, and a sum of 6500 numbers all of the stack. `ProcessorCode` therefore knows how many numbers the written kernel has, for its stack.
+
+`compile/processor/precompiled/source.rs` (`RustWriter`) writes a function for a kernel. Unless rows are joined, a subgroup is one call, and each value is
 a scalar or a row, `Lanes<T, N>`.
+
+- Places in memory are pointers with something added. Once they were numbers that became pointers at the end. LLVM cannot tell then
+  whether two of them meet, and makes no vectors of the loop.
 
 - `Analysis` finds values that are the same in all lanes (kept as one scalar) or grow
   by a constant from lane to lane (indices, so that memory is read as whole vectors).
@@ -225,6 +247,18 @@ should have been written gets to know (`Losses`).
 
 An address whose start is the same in all lanes is computed once, and only the index taken out of
 its vector (`lane_addresses`).
+
+## Small workgroups on GPUs
+
+A GPU gives a workgroup at least one subgroup. `#[kernel(workgroup = 1)]` is natural for work that is one long loop, but there
+one lane of 32 worked. `ir::Gatherer` counts the invocations of such kernels through and starts them in workgroups
+of 64. Each computes from its number where it would have been, so `Global::id`, `Group::id` and `Local::id` stay the same. A search for motion in a
+picture went from 7.4 to 0.3 ms on an M5. The interpreter gains for the same reason.
+
+It is done for workgroups below 32 invocations that have no barrier, shared memory or subgroup operations. With
+`Dispatch::Indirect` the number of workgroups would have to be changed in memory, so these run as they are written, and
+`Compiled` exists for both. Devices that note kernels compile both at once (`Backend::is_recorded`): a rehearsal cannot
+know how the program will start them.
 
 ## Metal
 

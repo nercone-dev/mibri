@@ -22,6 +22,9 @@ kernel::*           records          an ir::Kernel when the kernel is first used
 ir::Validator       checks           types, visibility, placement
 ir::Optimizer       cleans up        what every target gains from
       |
+ir::Gatherer        rearranges       small workgroups for GPUs (`Device::variant`)
+ir::loops           divides          loops, so that most rounds have nothing to ask
+      |
 compile::*          translates       to Rust, steps, MSL, HIP C++, PTX or SPIR-V
       |
 engine::*           chooses          compiled with the program, compiled now, or interpreted
@@ -36,7 +39,7 @@ for immediate submission or a reusable `Plan`. The same queue code submits both.
 | Module | Role |
 |---|---|
 | `kernel` | The kernel language: `Expr`, `Place`, `View`, control flow, textures |
-| `ir` | The kernel as data, its builder, validator, optimizer and constant evaluation |
+| `ir` | The kernel as data, its builder, validator, optimizer and constant evaluation. `ir::loops` and `Gatherer` rearrange kernels |
 | `compile` | One translator for each target language. `c.rs` writes both MSL and HIP C++, and `processor` has the three engines of the CPU, in a module each |
 | `engine` | The ways a kernel gets to run (`Engine`), which of them a device may use (`Engines`), and where it finds code (`Supply`) |
 | `precompile` | Kernels that are compiled with a program: `Precompiler` for build scripts, `Precompiled` in the program, `Profile` and `Format` of devices, `Fingerprint` of kernels |
@@ -173,6 +176,51 @@ which Vulkan 1.3 guarantees.
   `#[derive(KernelType)]` makes do without, and are silent about it in crates that ask for the same.
 - The code that macros write calls parts of `mibri::kernel` that are no interface for people. So `mibri-macros` has to be of the
   same version as `mibri`.
+
+### Loops ask before they start
+
+A check costs little by itself, but a loop with one in each round is no loop that compilers make vectors of. In December 2026
+kernels were compared with the same work in plain Rust and in MSL, written by hand. On one thread of an M5 the kernels of the CPU backend took up to
+35 times as long. The checks were one reason, and the others were calls (one for eight lanes) and
+fields of structures, which each lane loaded by itself. On Metal it was up to 30 times, for kernels with one invocation in a workgroup.
+
+`ir::loops::Divider` changes the kernel, not the code that is made of it, so that all engines and backends gain:
+
+- **The middle of a loop** (`middle.rs`), for processors. An index that is a `Line` (fixed terms, a constant, and a step
+  for each round and lane) is inside of its buffer between two rounds, which are computed before the loop. So are the ones where a
+  `min`, a `max` or a comparison changes. Between the latest start and the first end nothing is asked. What is before and
+  after stays as it was, and gives zeros for what is outside.
+- **Whole nests** (`nest.rs`). Dividing a loop of 16 rounds takes longer than the loop, and a compiler does not
+  know the number of its rounds any more. A nest is asked once instead whether all of its indices are inside, by their
+  least and largest numbers, and there is a second one with checks.
+- **Several rounds at once** (`unroll.rs`), for GPUs. Mesa's compiler waits for the load of each round before the next one. A sum over
+  bytes took 0.16 ms through Vulkan and 0.03 through HIP, whose compiler puts rounds together itself.
+  Now it is 0.05, and products with vectors got twice as fast with both.
+
+What must hold for this to be safe:
+
+- The limits are computed with 64 bits, where nothing wraps, and an index is only taken for what it is in 32 bits if that is the
+  same number. `Nest` keeps factors below 2^31, products below 2^32 and sums few (`DEEPEST`).
+- The same values say where the middle is and where memory is reached. In code for processors, `Indices` makes the loads that
+  they come from volatile, as before.
+- Kernels are found by a hash of their contents, so nothing may depend on the order of a hash table.
+
+- Lanes must not part where they work together: on a GPU a nest with subgroup operations or tiles is left as it is. Lanes at the end of a
+  buffer took the other way once, and the sums of both groups were wrong.
+- A constant can be written inside of a loop, so what is computed before the loop writes it again (`Values::before`).
+
+`tests/nests.rs` compares random nests with the interpreter, for which nothing is rearranged. It came from an audit that found what no test had
+seen: a loop from -10 to -3 with an index that does not change wrote behind the end of a buffer, from safe code.
+`tests/loops.rs` puts a wall around each buffer: a read of the element before the first one gives zero often enough by
+chance. Single mistakes in the limits were made on purpose, and each of them had to be noticed. Two were not at first: several conditions
+in one kernel hid each other.
+
+Considered and not chosen:
+
+- **Checking on the host** whether a dispatch stays inside, and a second program without checks: two programs for each kernel, and
+  time for each small dispatch. On GPUs what is left costs less than a tenth for the shortest kernels.
+- **Assuming that indices are inside**, as shading languages do: safe code could read what is not its own.
+- **Leaving it to the compiler.** LLVM divides loops for one condition, not for ten that may wrap.
 
 ### Checked by default
 

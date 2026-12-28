@@ -600,6 +600,11 @@ mod neon {
 
         #[inline(always)]
         unsafe fn dot4_signed<const N: usize>(a: Lanes<u32, N>, b: Lanes<u32, N>) -> Lanes<i32, N> {
+            // (Not every processor has it, but every one of Apple's.)
+            #[cfg(target_feature = "dotprod")]
+            return registers!(4: |a: int8x16_t, b: int8x16_t| -> int32x4_t { vdotq_s32(vdupq_n_s32(0), a, b) },
+                a.zip(b, Word::dot4_signed));
+            #[cfg(not(target_feature = "dotprod"))]
             registers!(4: |a: int8x16_t, b: int8x16_t| -> int32x4_t {
                 vpaddq_s32(
                     vpaddlq_s16(vmull_s8(vget_low_s8(a), vget_low_s8(b))),
@@ -610,6 +615,11 @@ mod neon {
 
         #[inline(always)]
         unsafe fn dot4_unsigned<const N: usize>(a: Lanes<u32, N>, b: Lanes<u32, N>) -> Lanes<u32, N> {
+            // (Not every processor has it, but every one of Apple's.)
+            #[cfg(target_feature = "dotprod")]
+            return registers!(4: |a: uint8x16_t, b: uint8x16_t| -> uint32x4_t { vdotq_u32(vdupq_n_u32(0), a, b) },
+                a.zip(b, Word::dot4_unsigned));
+            #[cfg(not(target_feature = "dotprod"))]
             registers!(4: |a: uint8x16_t, b: uint8x16_t| -> uint32x4_t {
                 vpaddq_u32(
                     vpaddlq_u16(vmull_u8(vget_low_u8(a), vget_low_u8(b))),

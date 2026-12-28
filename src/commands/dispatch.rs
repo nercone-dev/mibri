@@ -6,7 +6,7 @@ use crate::backend::{Command, GroupCount, Resource, Writes};
 use crate::buffer::Buffer;
 use crate::device::QueueKind;
 use crate::error::{Error, Result};
-use crate::ir::Access;
+use crate::ir::{Access, Gatherer};
 use crate::kernel::{UInt3, Vector};
 use crate::program::{Arguments, Invocation};
 use mibri_macros::kernel;
@@ -74,11 +74,12 @@ impl Commands {
         size: impl Into<Dispatch>,
         writes: Writes,
     ) -> Result<&mut Self> {
-        let compiled = self.device.compiled(&invocation)?;
-        let workgroup = invocation.key.workgroup;
+        let size = size.into();
+        let mut compiled = self.device.compiled(&invocation, !matches!(size, Dispatch::Indirect(_)))?;
+        let mut workgroup = invocation.key.workgroup;
         let mut resources = std::mem::take(&mut invocation.resources);
         let too_many = || Error::Invalid(format!("{}: more than 2^32 invocations along an axis", invocation.name));
-        let (groups, invocations) = match size.into() {
+        let (mut groups, invocations) = match size {
             Dispatch::Invocations(size) => {
                 if size.contains(&0) {
                     return Ok(self);
@@ -117,6 +118,14 @@ impl Commands {
                 (GroupCount::Indirect(buffer.memory, buffer.offset), None)
             }
         };
+        if compiled.is_gathered
+            && let GroupCount::Direct(asked) = &mut groups
+        {
+            match Gatherer::groups(*asked, workgroup.iter().product()) {
+                Some(gathered) => (*asked, workgroup) = (gathered, compiled.workgroup),
+                None => compiled = self.device.compiled(&invocation, false)?,
+            }
+        }
         let program = compiled.program;
         let resources: Arc<[(Resource, Access)]> = resources.into();
         let part = |arguments: Arguments, groups: GroupCount| Command::Dispatch {

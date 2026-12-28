@@ -15,6 +15,10 @@ impl JITCode {
         Err("no machine code can be made for this processor or system".to_owned())
     }
 
+    pub fn joins_groups(&self) -> bool {
+        match *self {}
+    }
+
     pub unsafe fn run(&self, _frame: &Frame, _state: u32) -> u32 {
         match *self {}
     }

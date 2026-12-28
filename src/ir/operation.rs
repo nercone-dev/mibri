@@ -21,6 +21,9 @@ pub enum Builtin {
     SubgroupID,
     /// Subgroups in the workgroup.
     SubgroupCount,
+    /// Workgroups along x that one run goes through, from this one on. One, except where machine
+    /// code for processors joins them.
+    GroupsInRow,
     /// Vertex shaders: the vertex, after the index buffer.
     VertexIndex,
     /// Vertex shaders: the instance, a number of the range that is drawn.

@@ -61,6 +61,10 @@ impl<F: Fn(&Kernel) + Send + Sync + 'static> Backend for Recorder<F> {
         self.backend.compile(kernel)
     }
 
+    fn is_recorded(&self) -> bool {
+        true
+    }
+
     fn queue(&self, kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
         self.backend.queue(kind)
     }

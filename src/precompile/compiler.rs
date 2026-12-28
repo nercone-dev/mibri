@@ -3,6 +3,7 @@ use crate::backend::Backend;
 use crate::backend::idle::IdleBackend;
 use crate::backend::recorder::Recorder;
 use crate::compile::c::CWriter;
+use crate::compile::processor::precompiled::RustSource;
 use crate::compile::processor::{Instructions, Processor};
 use crate::device::{BackendKind, Device, DeviceOptions, Lock};
 use crate::error::{Error, Result};
@@ -185,7 +186,9 @@ impl Precompiler {
                     "/// {}\nmod {name} {{\n    use super::*;\n    include!(\"{fingerprint}.rs\");\n}}",
                     kernel.name.escape_debug()
                 );
-                format!("Processor(ProcessorCode::new({name}::run, {name}::CONTEXT_SIZE, {is_optimized}))")
+                format!(
+                    "Processor(ProcessorCode::new({name}::run, {name}::CONTEXT_SIZE, {name}::NUMBERS, {is_optimized}))"
+                )
             } else if written.get(fingerprint) == Some(&false) {
                 continue;
             } else {
@@ -308,8 +311,10 @@ impl Precompiler {
         if let Format::Processor { .. } = format {
             let refused = |message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message };
             let source = format.rust("run", kernel).map_err(refused)?;
-            let size = source.context_size;
-            return Ok(format!("pub const CONTEXT_SIZE: u32 = {size};\n{}", source.text).into_bytes());
+            let RustSource { text, context_size, numbers } = source;
+            let constants =
+                format!("pub const CONTEXT_SIZE: u32 = {context_size};\npub const NUMBERS: u32 = {numbers};\n");
+            return Ok((constants + &text).into_bytes());
         }
         let source = format.write(kernel);
         let source = source.map_err(|message| Error::Kernel(format!("{}: {message}", kernel.name)))?;

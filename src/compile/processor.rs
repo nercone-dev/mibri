@@ -11,12 +11,15 @@
 //!   this library.
 //!
 //! All of them run one subgroup at a time, and come back at each barrier until
-//! every subgroup of the workgroup has come so far ([`ProcessorProgram`]). They
+//! every subgroup of the workgroup has come so far ([`ProcessorProgram`]). Machine
+//! code goes through whole rows of workgroups at once if their invocations need
+//! nothing of each other (`rows`). They
 //! share what is known about the values of a kernel (`analysis`), what operations
 //! mean for one lane ([`scalar`]) and the products of matrices (`tile`).
 
 mod analysis;
 mod interpreter;
+mod rows;
 cfg_select! {
     all(
         feature = "jit",
@@ -51,9 +54,10 @@ pub use precompiled::ProcessorCode;
 use crate::device::BackendKind;
 use crate::engine::Engine;
 use crate::error::{Error, Result};
-use crate::ir::{Block, HalfCast, Kernel, Statement, Target, TextureModel};
+use crate::ir::{HalfCast, Kernel, Statement, Target, TextureModel};
 use interpreter::Interpreter;
 use jit::JITCode;
+use rows::Rows;
 use tile::ProcessorTile;
 
 /// What a run of the code gets: a subgroup of a workgroup.
@@ -71,6 +75,9 @@ pub struct Frame {
     pub group: [u32; 3],
     pub count: [u32; 3],
     pub subgroup: u32,
+    /// Workgroups along x to go through, from `group` on. More than one only if the program
+    /// [joins them](ProcessorProgram::groups_at_once).
+    pub groups: u32,
 }
 
 /// Instructions that a kernel uses beyond those the program is built for.
@@ -219,6 +226,7 @@ pub struct ProcessorProgram {
     context_size: usize,
     shared_size: usize,
     subgroups: u32,
+    groups_at_once: u32,
     stack: usize,
 }
 
@@ -283,20 +291,6 @@ impl ProcessorProgram {
         Ok(())
     }
 
-    /// Bytes of stack that a kernel may take that was compiled with the program. Without
-    /// optimization each value has a place, and so has each that lies between
-    /// the functions which it is made of. That was some 400 bytes with eight lanes for
-    /// arithmetic, and 1600 for reading memory at another place in each lane. With it, values
-    /// are there that find no register.
-    fn stack_of(kernel: &Kernel, lanes: u32, is_optimized: bool) -> usize {
-        let copies = if is_optimized { 4 } else { 64 };
-        fn count(block: &Block) -> usize {
-            let of = |s: &Statement| 1 + s.blocks().into_iter().flatten().map(count).sum::<usize>();
-            block.iter().map(of).sum()
-        }
-        count(&kernel.body) * lanes as usize * 4 * copies
-    }
-
     fn prepared(
         kernel: &Kernel,
         lanes: u32,
@@ -310,15 +304,22 @@ impl ProcessorProgram {
 
     fn new(kernel: &Kernel, lanes: u32, code: Code, context_size: u32) -> Self {
         let stack = match code {
-            Code::Precompiled(code) => Self::stack_of(kernel, lanes, code.is_optimized()),
+            Code::Precompiled(code) => code.stack(),
             Code::JIT(_) | Code::Interpreted(_) => Self::USUAL_STACK,
+        };
+        let joins_groups = match &code {
+            Code::Precompiled(_) => Rows::are_joined(kernel),
+            Code::JIT(code) => code.joins_groups(),
+            Code::Interpreted(_) => false,
         };
         Self {
             code,
             stack,
             context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
             shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
-            subgroups: kernel.workgroup.iter().product::<u32>().div_ceil(lanes),
+            subgroups: if joins_groups { 1 } else { kernel.workgroup.iter().product::<u32>().div_ceil(lanes) },
+            // (All of their invocations are counted with 32 bits.)
+            groups_at_once: if joins_groups { ((1 << 31) / kernel.workgroup[0].max(1)).max(1) } else { 1 },
         }
     }
 
@@ -344,7 +345,13 @@ impl ProcessorProgram {
         self.stack
     }
 
-    /// Subgroups in a workgroup.
+    /// Workgroups along x that one [`run`](Self::run) goes through at most.
+    pub fn groups_at_once(&self) -> u32 {
+        self.groups_at_once
+    }
+
+    /// Subgroups that need a context of their own. Joined workgroups are gone through one
+    /// subgroup after the other, in the same context.
     pub fn subgroups(&self) -> u32 {
         self.subgroups
     }
@@ -374,7 +381,7 @@ impl ProcessorProgram {
         }
     }
 
-    /// Runs one workgroup. `false` if its subgroups came to different
+    /// Runs one workgroup, or as many as `frame` says if they are joined. `false` if its subgroups came to different
     /// barriers, or some to none: then the rest of the kernel did not run.
     ///
     /// # Safety

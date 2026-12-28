@@ -18,7 +18,7 @@ impl<'a> RustWriter<'a> {
     }
 
     pub(super) fn tile(&self, id: TileID) -> String {
-        format!("context + {}", self.tiles[id.0 as usize])
+        format!("context.add({})", self.tiles[id.0 as usize])
     }
 
     /// Loads or stores a tile, with what the first lane says: all have to say the
@@ -34,7 +34,7 @@ impl<'a> RustWriter<'a> {
         let memory = match place {
             MemoryPlace::Buffer(address) => {
                 let root = match address.root {
-                    Root::Pointer(pointer) => self.first_lane(pointer),
+                    Root::Pointer(pointer) => format!("Memory::start({})", self.first_lane(pointer)),
                     Root::Parameter(index) => format!("p{index}"),
                 };
                 let base = address.base.map(|base| self.first_lane(base));
@@ -61,15 +61,22 @@ impl<'a> RustWriter<'a> {
             Some(base) => format!("Memory::displaced({root}, {base}, {})", address.stride),
             None => root.to_owned(),
         };
-        if address.offset == 0 { start } else { format!("{start}.wrapping_add({})", address.offset) }
+        if address.offset == 0 { start } else { format!("{start}.wrapping_add({}usize)", address.offset) }
     }
 
+    /// Where a buffer starts, as a pointer or a row of them.
     fn root(&self, address: &Address) -> Data {
         match address.root {
-            Root::Pointer(pointer) => self.data(pointer),
+            Root::Pointer(pointer) => match self.data(pointer) {
+                Data::Uniform(start) | Data::Linear(start, _) => Data::Uniform(format!("Memory::start({start})")),
+                Data::Varying(row) => Data::Varying(format!("{row}.map(Memory::start)")),
+            },
             Root::Parameter(index) => Data::Uniform(format!("p{index}")),
         }
     }
+
+    /// Bytes between lanes that are taken for a distance, and not for a number below zero.
+    const MOST_STEP: u64 = 1 << 20;
 
     /// Finds out how the lanes reach memory.
     pub(super) fn reach(&self, address: &Address, size: u32) -> Reach {
@@ -91,6 +98,13 @@ impl<'a> RustWriter<'a> {
                 let inside = bound.map(|bound| format!("Memory::has_row::<{}>({first}, {bound})", self.lanes));
                 Reach::Row(place(&first), inside)
             }
+            // (If the last lane is inside, and its index did not wrap, all are.)
+            Data::Linear(first, step) if step as u64 * address.stride as u64 <= Self::MOST_STEP => {
+                let last = step as u64 * (self.lanes as u64 - 1);
+                let bound = bound.map_or("(1u64 << 32)".to_owned(), |bound| format!("({bound} as u64)"));
+                let inside = format!("{first} as u32 as u64 + {last} < {bound}");
+                Reach::Strided(place(&first), step * address.stride, Some(inside))
+            }
             _ => Reach::Lanes,
         }
     }
@@ -99,20 +113,23 @@ impl<'a> RustWriter<'a> {
     /// inside.
     pub(super) fn lane_places(&self, address: &Address) -> (String, String) {
         let index = self.row(address.index);
-        let wide = |data: Data| match data {
+        let splat = |start: &str| format!("<Lanes<*mut u8, {}>>::splat({start})", self.lanes);
+        let bases = |data: Data| match data {
             Data::Uniform(value) => self.splat(Scalar::U64, &value),
             Data::Linear(..) => unreachable!("only numbers of 32 bits are linear"),
             Data::Varying(row) => row,
         };
+        let roots = |data: Data| match data {
+            Data::Uniform(start) | Data::Linear(start, _) => splat(&start),
+            Data::Varying(row) => row,
+        };
         let start = match (self.root(address), address.base.map(|base| self.data(base))) {
-            (Data::Uniform(root), None) => self.splat(Scalar::U64, &Self::displaced(address, &root, None)),
-            (Data::Uniform(root), Some(Data::Uniform(base))) => {
-                self.splat(Scalar::U64, &Self::displaced(address, &root, Some(&base)))
-            }
-            (root, None) => format!("{}.map(|root| {})", wide(root), Self::displaced(address, "root", None)),
+            (Data::Uniform(root), None) => splat(&Self::displaced(address, &root, None)),
+            (Data::Uniform(root), Some(Data::Uniform(base))) => splat(&Self::displaced(address, &root, Some(&base))),
+            (root, None) => format!("{}.map(|root| {})", roots(root), Self::displaced(address, "root", None)),
             (root, Some(base)) => {
                 let start = Self::displaced(address, "root", Some("base"));
-                format!("{}.zip({}, |root, base| {start})", wide(root), wide(base))
+                format!("{}.zip({}, |root, base| {start})", roots(root), bases(base))
             }
         };
         let places = format!("Memory::places({start}, {index}, {})", address.stride);
@@ -130,12 +147,12 @@ impl<'a> RustWriter<'a> {
     /// in all active lanes.
     pub(super) fn shared_places(&self, id: SharedID, index: ValueID) -> (String, String) {
         let (scalar, base) = self.shared_array(id);
-        let start = self.splat(Scalar::U64, &base);
+        let start = format!("<Lanes<*mut u8, {}>>::splat({base})", self.lanes);
         (format!("Memory::places({start}, {}, {})", self.row(index), scalar.size()), self.active_mask())
     }
 
     fn shared_array(&self, id: SharedID) -> (Scalar, String) {
-        (self.kernel.shared[id.0 as usize].scalar, format!("(shared + {})", self.shared[id.0 as usize]))
+        (self.kernel.shared[id.0 as usize].scalar, format!("shared.add({})", self.shared[id.0 as usize]))
     }
 
     /// Does the usual thing if all of the conditions hold, and otherwise the
@@ -197,6 +214,11 @@ impl<'a> RustWriter<'a> {
                 let active = if inside.is_some() { None } else { self.all_active() };
                 Self::fast_or_slow([inside, active], &fast, &each())
             }
+            Reach::Strided(place, bytes, inside) => {
+                let fast = format!("Memory::{read}_strided::<{row_element}, {}>({place}, {bytes})", self.lanes);
+                let active = if address.bound.is_some() { None } else { self.all_active() };
+                Self::fast_or_slow([inside, active], &fast, &each())
+            }
             Reach::Lanes => each(),
         };
         let row = if matches!(scalar, Scalar::Bool | Scalar::F16) { format!("({{ {row} }})") } else { row };
@@ -223,6 +245,11 @@ impl<'a> RustWriter<'a> {
         let text = match reach {
             Reach::Row(place, inside) => {
                 let fast = format!("Memory::write_row::<{row_element}, {}>({place}, {row})", self.lanes);
+                Self::fast_or_slow([inside, self.all_active()], &fast, &each)
+            }
+            Reach::Strided(place, bytes, inside) => {
+                let lanes = self.lanes;
+                let fast = format!("Memory::write_strided::<{row_element}, {lanes}>({place}, {bytes}, {row})");
                 Self::fast_or_slow([inside, self.all_active()], &fast, &each)
             }
             _ => each,
@@ -280,9 +307,10 @@ impl<'a> RustWriter<'a> {
         let size = Self::lane_size(self.kernel.locals[id.0 as usize].scalar);
         let stride = size * self.lanes;
         if let Some(index) = self.uniform(index) {
-            return Ok(format!("Memory::place(context + {offset}, {index}, {stride})"));
+            return Ok(format!("Memory::place(context.add({offset}), {index}, {stride})"));
         }
-        let start = format!("Mask::<{}>::count(0, {size}).map(|lane| context + {offset} + lane as u64)", self.lanes);
+        let start =
+            format!("Mask::<{}>::count(0, {size}).map(|lane| context.add({offset} + lane as usize))", self.lanes);
         Err((format!("Memory::places({start}, {}, {stride})", self.row(index)), self.active_mask()))
     }
 

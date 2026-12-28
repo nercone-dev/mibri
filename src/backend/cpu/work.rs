@@ -284,8 +284,11 @@ impl Work<'_> {
             let row = groups.start / width as u64;
             [(groups.start % width as u64) as u32, (row % height as u64) as u32, (row / height as u64) as u32]
         };
-        for _ in groups {
-            let frame = Frame { group, ..frame };
+        let at_once = self.program.code.groups_at_once();
+        let mut left = groups.end - groups.start;
+        while left > 0 {
+            let in_row = left.min(at_once.min(width - group[0]) as u64) as u32;
+            let frame = Frame { group, groups: in_row, ..frame };
             // SAFETY: the frame was prepared, and the frontend keeps the
             // buffers alive.
             if !unsafe { self.program.code.run(frame) } {
@@ -294,7 +297,8 @@ impl Work<'_> {
                 Lock::get(&self.failure).get_or_insert(Worker::failed(message));
                 return false;
             }
-            group[0] += 1;
+            left -= in_row as u64;
+            group[0] += in_row;
             if group[0] == width {
                 group[0] = 0;
                 group[1] += 1;
@@ -311,7 +315,7 @@ impl Work<'_> {
     fn with_scratch(&self, f: impl FnOnce(Frame)) -> Result<()> {
         let run = |shared, context| {
             let arguments = self.arguments.as_ptr();
-            let frame = Frame { arguments, shared, context, group: [0; 3], count: self.count, subgroup: 0 };
+            let frame = Frame { arguments, shared, context, group: [0; 3], count: self.count, subgroup: 0, groups: 1 };
             // SAFETY: the frontend made the arguments for this kernel and
             // keeps its buffers alive; the memory has the sizes the program
             // asks for, and was zero when it was new.

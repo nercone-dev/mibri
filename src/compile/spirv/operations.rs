@@ -211,6 +211,7 @@ impl<'a> SPIRVWriter<'a> {
             Builtin::SubgroupSize => self.builtin_input(BuiltIn::SubgroupSize, None),
             Builtin::SubgroupID => self.builtin_input(BuiltIn::SubgroupId, None),
             Builtin::SubgroupCount => self.builtin_input(BuiltIn::NumSubgroups, None),
+            Builtin::GroupsInRow => self.constant(Constant::u32(1)),
             Builtin::VertexIndex => self.builtin_input(BuiltIn::VertexIndex, None),
             Builtin::InstanceIndex => self.builtin_input(BuiltIn::InstanceIndex, None),
         }

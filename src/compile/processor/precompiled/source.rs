@@ -1,6 +1,7 @@
 //! Kernels as Rust, for the compiler that builds a program.
 //!
-//! A subgroup is one call of a function. Every value that differs between its
+//! A subgroup is one call of a function, or a round of the loop in it where a call goes
+//! through many ([`Rows`]). Every value that differs between its
 //! lanes becomes a row of [`Lanes`](super::lanes::Lanes), and every value that
 //! does not stays a scalar. Conditions that differ between lanes turn into
 //! masks. A barrier ends the function, which the caller enters again at that
@@ -20,8 +21,10 @@ mod values;
 
 use super::super::ProcessorProgram;
 use super::super::analysis::Analysis;
+use super::super::rows::Rows;
 use super::super::tile::ProcessorTile;
 use super::super::uses::{Span, Uses};
+use crate::ir::loops::Divider;
 use crate::ir::*;
 use indices::Indices;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +37,8 @@ pub struct RustSource {
     pub text: String,
     /// Bytes of context that it needs for each subgroup.
     pub context_size: u32,
+    /// Numbers that its values are made of, about.
+    pub numbers: u32,
 }
 
 /// The type of a variable of the function.
@@ -105,6 +110,8 @@ enum Reach {
     Same(String, Option<String>),
     /// At neighbouring addresses, from this one on.
     Row(String, Option<String>),
+    /// At addresses that grow by so many bytes.
+    Strided(String, u32, Option<String>),
     /// Each for itself.
     Lanes,
 }
@@ -160,8 +167,15 @@ impl<'a> RustWriter<'a> {
     /// Writes a compute kernel for subgroups of `lanes`, a power of two from 4
     /// to 32, as a function called `name`. The processor has the `features`
     /// when it is called.
-    pub fn write(kernel: &'a Kernel, lanes: u32, name: &str, features: &str) -> Result<RustSource, String> {
+    pub fn write(kernel: &Kernel, lanes: u32, name: &str, features: &str) -> Result<RustSource, String> {
         ProcessorProgram::check(kernel, lanes)?;
+        let rows = Rows::of(kernel, lanes, true);
+        Ok(RustWriter::write_rows(&rows, name, features))
+    }
+
+    fn write_rows(rows: &'a Rows, name: &str, features: &str) -> RustSource {
+        let Rows { kernel, lanes } = rows;
+        let lanes = *lanes;
         let mut shared = Vec::new();
         let mut size = 0;
         for array in &kernel.shared {
@@ -201,7 +215,9 @@ impl<'a> RustWriter<'a> {
         if writer.block(&kernel.body) {
             writer.line("return 0;");
         }
-        Ok(RustSource { text: writer.function(name, features), context_size: writer.context_size })
+        // (A single lane has pointers and lengths beside its number.)
+        let numbers = Divider::size(&kernel.body) as u32 * lanes.max(4);
+        RustSource { text: writer.function(name, features), context_size: writer.context_size, numbers }
     }
 
     fn function(&mut self, name: &str, features: &str) -> String {
@@ -211,13 +227,14 @@ impl<'a> RustWriter<'a> {
         }
         let _ = writeln!(text, "pub unsafe fn {name}(frame: &Frame, state: u32) -> u32 {{");
         let _ = writeln!(text, "    type V = {};", if features.is_empty() { "Usual" } else { "AVX2" });
-        text += "    let arguments = frame.arguments.expose_provenance() as u64;\n";
-        text += "    let shared = frame.shared.expose_provenance() as u64;\n";
-        text += "    let context = frame.context.expose_provenance() as u64;\n";
+        text += "    let arguments = frame.arguments.cast_mut();\n";
+        text += "    let shared = frame.shared;\n";
+        text += "    let context = frame.context;\n";
         let _ = writeln!(text, "    let first = frame.subgroup * {};", self.lanes);
         for (index, parameter) in self.kernel.parameters.iter().enumerate() {
             if let Parameter::Buffer { offset, .. } = parameter {
-                let _ = writeln!(text, "    let p{index} = Memory::read::<u64>(arguments + {offset});");
+                let _ =
+                    writeln!(text, "    let p{index} = Memory::start(Memory::read::<u64>(arguments.add({offset})));");
             }
         }
         // (If no barrier can be reached, there is one part, which may be written as a machine.)

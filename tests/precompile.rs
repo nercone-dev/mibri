@@ -249,6 +249,28 @@ fn what_is_written_is_read_without_the_device() {
     }
 }
 
+#[kernel(workgroup = 1)]
+fn alone(values: &mut [f32]) {
+    let i = Global::id().x;
+    values[i] += 1.0;
+}
+
+/// A GPU runs small workgroups in another way if it reads their number from memory. A build script
+/// that comes across one way finds the kernels of both.
+#[test]
+fn small_workgroups_are_compiled_for_every_dispatch() {
+    let kernels = |size: fn(&Device) -> Result<Dispatch>| {
+        let mut precompiler = Precompiler::new("alone");
+        let run = |device: &Device| device.run(alone(&device.buffer::<f32>(1)?), size(device)?).map(|_| ());
+        precompiler.record(Profile::metal(false), run).unwrap();
+        precompiler.fingerprints()
+    };
+    let direct = kernels(|_| Ok(1.into()));
+    let indirect = kernels(|device| Ok(Dispatch::Indirect(device.buffer_from(&[1u32, 1, 1])?)));
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct, indirect);
+}
+
 /// Without a compiler for a GPU its kernels are left to the device, and all others are there.
 #[test]
 #[cfg(not(all(feature = "hip", any(target_os = "linux", windows))))]

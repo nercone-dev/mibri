@@ -609,6 +609,7 @@ impl<'a> CWriter<'a> {
                 Builtin::SubgroupSize => "subgroup_size",
                 Builtin::SubgroupID => "subgroup_id",
                 Builtin::SubgroupCount => "subgroup_count",
+                Builtin::GroupsInRow => "1u",
                 Builtin::VertexIndex => "vertex_index",
                 Builtin::InstanceIndex => "instance_index",
             };
@@ -627,6 +628,7 @@ impl<'a> CWriter<'a> {
             Builtin::SubgroupSize => "MIBRI_LANES",
             Builtin::SubgroupID => "mibri_local_index() / MIBRI_LANES",
             Builtin::SubgroupCount => "(blockDim.x * blockDim.y * blockDim.z + MIBRI_LANES - 1) / MIBRI_LANES",
+            Builtin::GroupsInRow => "1u",
             Builtin::VertexIndex | Builtin::InstanceIndex => "0",
         }
     }

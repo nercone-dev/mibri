@@ -11,6 +11,7 @@ mod emit;
 mod memory;
 
 use super::analysis::Analysis;
+use super::rows::Rows;
 use super::{Frame, ProcessorProgram};
 use crate::ir::{Block, Kernel, Stage, Statement};
 use cranelift_codegen::Context;
@@ -40,6 +41,8 @@ impl Drop for CodeModule {
 /// Compiled code of a kernel.
 pub(super) struct JITCode {
     _module: CodeModule,
+    /// Whether it goes through several workgroups at once ([`Rows::are_joined`]).
+    joins_groups: bool,
     entry: extern "C" fn(*const Frame, u32) -> u32,
 }
 
@@ -145,6 +148,14 @@ impl JITCode {
     /// Compiles a kernel for subgroups of `lanes`, a power of two from 4 on, and
     /// tells how many bytes of context the code needs.
     pub fn compile(kernel: &Kernel, lanes: u32) -> Result<(Self, u32), String> {
+        // (Cranelift makes no vectors by itself.)
+        let rows = Rows::of(kernel, lanes, false);
+        let analysis = Analysis::new(&rows.kernel, rows.lanes);
+        if let Ok(Some((mut code, size))) = Self::attempt(&rows.kernel, &analysis, rows.lanes, true) {
+            code.joins_groups = Rows::are_joined(kernel);
+            return Ok((code, size));
+        }
+        // As it is, a kernel may be small enough.
         let analysis = Analysis::new(kernel, lanes);
         if let Some(optimized) = Self::attempt(kernel, &analysis, lanes, true)? {
             return Ok(optimized);
@@ -195,7 +206,12 @@ impl JITCode {
         // SAFETY: the function was defined with this signature, and the module
         // that holds its code is kept as long as the pointer.
         let entry = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const Frame, u32) -> u32>(start) };
-        Ok(Some((Self { _module: code, entry }, context_size)))
+        Ok(Some((Self { _module: code, joins_groups: false, entry }, context_size)))
+    }
+
+    /// Whether one run goes through as many workgroups as the [`Frame`] says.
+    pub fn joins_groups(&self) -> bool {
+        self.joins_groups
     }
 
     /// Runs a subgroup from `state` on, 0 at first, and gives the state at the

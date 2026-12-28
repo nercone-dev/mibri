@@ -164,21 +164,22 @@ static NOTHING: Nothing = Nothing([0; 64]);
 pub struct Memory;
 
 impl Memory {
+    /// The start of memory with this address.
     #[inline(always)]
-    fn pointer<T>(place: u64) -> *mut T {
-        std::ptr::with_exposed_provenance_mut(place as usize)
+    pub fn start(address: u64) -> *mut u8 {
+        std::ptr::with_exposed_provenance_mut(address as usize)
     }
 
     /// # Safety
     ///
-    /// The exposed address points to the start of a writable byte buffer
+    /// The address is that of the start of a writable byte buffer
     /// with at least `bound` elements.
     #[inline(always)]
-    pub(crate) unsafe fn fill_range(base: u64, start: u32, end: u32, bound: u32, byte: u8) {
+    pub(crate) unsafe fn fill_range(base: *mut u8, start: u32, end: u32, bound: u32, byte: u8) {
         let end = end.min(bound);
         if start < end {
             // SAFETY: the nonempty range is wholly inside the buffer.
-            unsafe { Self::pointer::<u8>(base).add(start as usize).write_bytes(byte, (end - start) as usize) };
+            unsafe { base.add(start as usize).write_bytes(byte, (end - start) as usize) };
         }
     }
 
@@ -186,11 +187,11 @@ impl Memory {
     ///
     /// # Safety
     ///
-    /// For each active lane, `base` must expose a writable byte buffer
+    /// For each active lane, `base` is the start of a writable byte buffer
     /// of at least the indicated length.
     #[inline(always)]
     pub unsafe fn fill_bytes<const N: usize>(
-        base: u64,
+        base: *mut u8,
         mask: Mask<N>,
         start: Lanes<u32, N>,
         end: Lanes<u32, N>,
@@ -206,25 +207,27 @@ impl Memory {
     }
 
     #[inline(always)]
-    fn or_nothing(is_inside: bool, place: u64) -> u64 {
-        if is_inside { place } else { NOTHING.0.as_ptr().expose_provenance() as u64 }
+    fn or_nothing(is_inside: bool, place: *mut u8) -> *mut u8 {
+        if is_inside { place } else { NOTHING.0.as_ptr().cast_mut() }
     }
 
     /// The address of each lane's element.
     #[inline(always)]
-    pub fn places<const N: usize>(start: Lanes<u64, N>, index: Lanes<u32, N>, stride: u32) -> Lanes<u64, N> {
+    pub fn places<const N: usize>(start: Lanes<*mut u8, N>, index: Lanes<u32, N>, stride: u32) -> Lanes<*mut u8, N> {
         start.zip(index, |start, index| Self::place(start, index, stride))
     }
 
+    /// (Compilers follow a pointer and what is added to it, but not a number that becomes a
+    /// pointer in the end.)
     #[inline(always)]
-    pub fn place(start: u64, index: u32, stride: u32) -> u64 {
-        start.wrapping_add(index as u64 * stride as u64)
+    pub fn place(start: *mut u8, index: u32, stride: u32) -> *mut u8 {
+        start.wrapping_add((index as u64 * stride as u64) as usize)
     }
 
     /// Where the elements of a buffer start that has some before them.
     #[inline(always)]
-    pub fn displaced(start: u64, base: u64, stride: u32) -> u64 {
-        start.wrapping_add(base.wrapping_mul(stride as u64))
+    pub fn displaced(start: *mut u8, base: u64, stride: u32) -> *mut u8 {
+        start.wrapping_add(base.wrapping_mul(stride as u64) as usize)
     }
 
     /// Whether all lanes have an index below `bound`, if they count from `first`.
@@ -238,9 +241,9 @@ impl Memory {
     /// An element of the argument block, or of the buffers and arrays of the
     /// kernel, lies there, aligned as its type is ([`Anywhere`] needs nothing).
     #[inline(always)]
-    pub unsafe fn read<E: Element>(place: u64) -> E::Held {
+    pub unsafe fn read<E: Element>(place: *mut u8) -> E::Held {
         // SAFETY: the caller vouches for the place.
-        unsafe { Self::pointer::<E>(place).read() }.held()
+        unsafe { place.cast::<E>().read() }.held()
     }
 
     /// Zero if it is not inside.
@@ -249,7 +252,7 @@ impl Memory {
     ///
     /// As for [`read`](Self::read), if it is inside.
     #[inline(always)]
-    pub unsafe fn read_if<E: Element>(is_inside: bool, place: u64) -> E::Held {
+    pub unsafe fn read_if<E: Element>(is_inside: bool, place: *mut u8) -> E::Held {
         // SAFETY: the caller vouches for the place, and nothing can be read.
         unsafe { Self::read::<E>(Self::or_nothing(is_inside, place)) }
     }
@@ -258,9 +261,20 @@ impl Memory {
     ///
     /// As for [`read`](Self::read), with an element for each lane.
     #[inline(always)]
-    pub unsafe fn read_row<E: Element, const N: usize>(place: u64) -> Lanes<E::Held, N> {
+    pub unsafe fn read_row<E: Element, const N: usize>(place: *mut u8) -> Lanes<E::Held, N> {
         // SAFETY: the caller vouches for the place.
-        Lanes(unsafe { Self::pointer::<[E; N]>(place).read() }).map(E::held)
+        Lanes(unsafe { place.cast::<[E; N]>().read() }).map(E::held)
+    }
+
+    /// An element for each lane, so many bytes from one to the next.
+    ///
+    /// # Safety
+    ///
+    /// As for [`read`](Self::read), in all lanes.
+    #[inline(always)]
+    pub unsafe fn read_strided<E: Element, const N: usize>(place: *mut u8, bytes: usize) -> Lanes<E::Held, N> {
+        // SAFETY: the caller vouches for the places.
+        Lanes(from_fn(|lane| unsafe { place.wrapping_add(lane * bytes).cast::<E>().read() })).map(E::held)
     }
 
     /// Zero in lanes that are not in the mask.
@@ -269,7 +283,7 @@ impl Memory {
     ///
     /// As for [`read`](Self::read), in the lanes of the mask.
     #[inline(always)]
-    pub unsafe fn read_each<E: Element, const N: usize>(mask: Mask<N>, places: Lanes<u64, N>) -> Lanes<E::Held, N> {
+    pub unsafe fn read_each<E: Element, const N: usize>(mask: Mask<N>, places: Lanes<*mut u8, N>) -> Lanes<E::Held, N> {
         // SAFETY: the caller vouches for the places.
         mask.zip(places, |mask, place| unsafe { Self::read_if::<E>(mask != 0, place) })
     }
@@ -278,16 +292,16 @@ impl Memory {
     ///
     /// As for [`read`](Self::read).
     #[inline(always)]
-    pub unsafe fn fetch<E: Element>(place: u64) -> E::Held {
+    pub unsafe fn fetch<E: Element>(place: *mut u8) -> E::Held {
         // SAFETY: the caller vouches for the place.
-        unsafe { Self::pointer::<E>(place).read_volatile() }.held()
+        unsafe { place.cast::<E>().read_volatile() }.held()
     }
 
     /// # Safety
     ///
     /// As for [`read_if`](Self::read_if).
     #[inline(always)]
-    pub unsafe fn fetch_if<E: Element>(is_inside: bool, place: u64) -> E::Held {
+    pub unsafe fn fetch_if<E: Element>(is_inside: bool, place: *mut u8) -> E::Held {
         // SAFETY: as there.
         unsafe { Self::fetch::<E>(Self::or_nothing(is_inside, place)) }
     }
@@ -296,7 +310,7 @@ impl Memory {
     ///
     /// As for [`read_row`](Self::read_row).
     #[inline(always)]
-    pub unsafe fn fetch_row<E: Element, const N: usize>(place: u64) -> Lanes<E::Held, N> {
+    pub unsafe fn fetch_row<E: Element, const N: usize>(place: *mut u8) -> Lanes<E::Held, N> {
         // Four words at a time, where the processor has registers for them.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if size_of::<E>() == 4 && N.is_multiple_of(4) {
@@ -313,21 +327,24 @@ impl Memory {
                 #[repr(C, packed)]
                 struct Unaligned(Words);
                 for part in 0..N / 4 {
-                    let words = Self::pointer::<Unaligned>(place).add(part).read_volatile();
+                    let words = place.cast::<Unaligned>().add(part).read_volatile();
                     row.as_mut_ptr().cast::<Unaligned>().add(part).write(words);
                 }
                 return Lanes(row.assume_init()).map(E::held);
             }
         }
         // SAFETY: the caller vouches for the place.
-        Lanes(from_fn(|lane| unsafe { Self::fetch::<E>(place + (lane * size_of::<E>()) as u64) }))
+        Lanes(from_fn(|lane| unsafe { Self::fetch::<E>(place.wrapping_add(lane * size_of::<E>())) }))
     }
 
     /// # Safety
     ///
     /// As for [`read_each`](Self::read_each).
     #[inline(always)]
-    pub unsafe fn fetch_each<E: Element, const N: usize>(mask: Mask<N>, places: Lanes<u64, N>) -> Lanes<E::Held, N> {
+    pub unsafe fn fetch_each<E: Element, const N: usize>(
+        mask: Mask<N>,
+        places: Lanes<*mut u8, N>,
+    ) -> Lanes<E::Held, N> {
         // SAFETY: as there.
         mask.zip(places, |mask, place| unsafe { Self::fetch_if::<E>(mask != 0, place) })
     }
@@ -336,9 +353,9 @@ impl Memory {
     ///
     /// As for [`read`](Self::read), and the kernel may write there.
     #[inline(always)]
-    pub unsafe fn write<E: Element>(place: u64, value: E::Held) {
+    pub unsafe fn write<E: Element>(place: *mut u8, value: E::Held) {
         // SAFETY: the caller vouches for the place.
-        unsafe { Self::pointer::<E>(place).write(E::stored(value)) };
+        unsafe { place.cast::<E>().write(E::stored(value)) };
     }
 
     /// Writes to the `sink` if it is not inside.
@@ -347,7 +364,7 @@ impl Memory {
     ///
     /// As for [`write`](Self::write), and the sink has room for an element.
     #[inline(always)]
-    pub unsafe fn write_if<E: Element>(is_inside: bool, place: u64, value: E::Held, sink: u64) {
+    pub unsafe fn write_if<E: Element>(is_inside: bool, place: *mut u8, value: E::Held, sink: *mut u8) {
         // SAFETY: the caller vouches for both places.
         unsafe { Self::write::<E>(if is_inside { place } else { sink }, value) };
     }
@@ -356,9 +373,31 @@ impl Memory {
     ///
     /// As for [`write`](Self::write), with an element for each lane.
     #[inline(always)]
-    pub unsafe fn write_row<E: Element, const N: usize>(place: u64, value: Lanes<E::Held, N>) {
+    pub unsafe fn write_row<E: Element, const N: usize>(place: *mut u8, value: Lanes<E::Held, N>) {
         // SAFETY: the caller vouches for the place.
-        unsafe { Self::pointer::<[E; N]>(place).write(value.map(E::stored).0) };
+        unsafe { place.cast::<[E; N]>().write(value.map(E::stored).0) };
+    }
+
+    /// # Safety
+    ///
+    /// As for [`write`](Self::write), in all lanes.
+    #[inline(always)]
+    pub unsafe fn write_strided<E: Element, const N: usize>(place: *mut u8, bytes: usize, value: Lanes<E::Held, N>) {
+        for (lane, value) in value.map(E::stored).0.into_iter().enumerate() {
+            // SAFETY: the caller vouches for the places.
+            unsafe { place.wrapping_add(lane * bytes).cast::<E>().write(value) };
+        }
+    }
+
+    /// The same, but the compiler can neither repeat nor split it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`read_strided`](Self::read_strided).
+    #[inline(always)]
+    pub unsafe fn fetch_strided<E: Element, const N: usize>(place: *mut u8, bytes: usize) -> Lanes<E::Held, N> {
+        // SAFETY: as there.
+        Lanes(from_fn(|lane| unsafe { Self::fetch::<E>(place.wrapping_add(lane * bytes)) }))
     }
 
     /// One lane after the other; those that are not in the mask write to the
@@ -370,15 +409,15 @@ impl Memory {
     #[inline(always)]
     pub unsafe fn write_each<E: Element, const N: usize>(
         mask: Mask<N>,
-        places: Lanes<u64, N>,
+        places: Lanes<*mut u8, N>,
         value: Lanes<E::Held, N>,
-        sink: u64,
+        sink: *mut u8,
     ) {
         let value = value.map(E::stored);
         for lane in 0..N {
             let place = if mask.0[lane] != 0 { places.0[lane] } else { sink };
             // SAFETY: the caller vouches for the places.
-            unsafe { Self::pointer::<E>(place).write(value.0[lane]) };
+            unsafe { place.cast::<E>().write(value.0[lane]) };
         }
     }
 
@@ -388,9 +427,9 @@ impl Memory {
     ///
     /// As for [`write_if`](Self::write_if).
     #[inline(always)]
-    pub unsafe fn atomic_if<T: Default>(is_inside: bool, place: u64, value: T, f: unsafe fn(*mut T, T) -> T) -> T {
+    pub unsafe fn atomic_if<T: Default>(is_inside: bool, place: *mut u8, value: T, f: unsafe fn(*mut T, T) -> T) -> T {
         // SAFETY: the caller vouches for the place.
-        if is_inside { unsafe { f(Self::pointer(place), value) } } else { T::default() }
+        if is_inside { unsafe { f(place.cast(), value) } } else { T::default() }
     }
 
     /// The same for the lanes of a mask, one after the other. Others get zero.
@@ -401,7 +440,7 @@ impl Memory {
     #[inline(always)]
     pub unsafe fn atomic_each<T: Copy + Default, const N: usize>(
         mask: Mask<N>,
-        places: Lanes<u64, N>,
+        places: Lanes<*mut u8, N>,
         value: Lanes<T, N>,
         f: unsafe fn(*mut T, T) -> T,
     ) -> Lanes<T, N> {
@@ -417,7 +456,7 @@ impl Memory {
     #[inline(always)]
     pub unsafe fn exchange_each<T: Atomic, const N: usize>(
         mask: Mask<N>,
-        places: Lanes<u64, N>,
+        places: Lanes<*mut u8, N>,
         expected: Lanes<T, N>,
         value: Lanes<T, N>,
     ) -> Lanes<T, N> {
@@ -426,7 +465,7 @@ impl Memory {
                 return T::default();
             }
             // SAFETY: the caller vouches for the places.
-            unsafe { T::compare_exchange(Self::pointer(places.0[lane]), expected.0[lane], value.0[lane]) }
+            unsafe { T::compare_exchange(places.0[lane].cast(), expected.0[lane], value.0[lane]) }
         }))
     }
 
@@ -436,18 +475,18 @@ impl Memory {
     ///
     /// The context of the kernel has room for it there.
     #[inline(always)]
-    pub unsafe fn keep<T>(place: u64, value: T) {
+    pub unsafe fn keep<T>(place: *mut u8, value: T) {
         // SAFETY: the caller vouches for the place.
-        unsafe { Self::pointer::<T>(place).write_unaligned(value) };
+        unsafe { place.cast::<T>().write_unaligned(value) };
     }
 
     /// # Safety
     ///
     /// Such a value was [kept](Self::keep) there.
     #[inline(always)]
-    pub unsafe fn recall<T>(place: u64) -> T {
+    pub unsafe fn recall<T>(place: *mut u8) -> T {
         // SAFETY: the caller vouches for the place.
-        unsafe { Self::pointer::<T>(place).read_unaligned() }
+        unsafe { place.cast::<T>().read_unaligned() }
     }
 }
 
@@ -531,9 +570,9 @@ impl Tiles {
     ///
     /// Such a tile lies there.
     #[inline(always)]
-    pub unsafe fn clear(tile: Tile, place: u64) {
+    pub unsafe fn clear(tile: Tile, place: *mut u8) {
         // SAFETY: the caller vouches for the tile.
-        unsafe { ProcessorTile::clear(Memory::pointer(place), (tile.rows() * tile.columns()) as u64) };
+        unsafe { ProcessorTile::clear(place.cast(), (tile.rows() * tile.columns()) as u64) };
     }
 
     /// Reads a tile from memory, or writes it there. The stride is in elements.
@@ -543,10 +582,10 @@ impl Tiles {
     /// Such a tile lies there, and all of its rows, or columns if it is
     /// transposed, are in memory that the kernel can reach.
     #[inline(always)]
-    pub unsafe fn transfer(tile: Tile, place: u64, memory: u64, stride: u32, transposed: bool, is_load: bool) {
+    pub unsafe fn transfer(tile: Tile, place: *mut u8, memory: *mut u8, stride: u32, transposed: bool, is_load: bool) {
         let transfer = ProcessorTile::transfer(&tile, is_load, transposed);
         // SAFETY: the caller vouches for the tile and the memory.
-        unsafe { transfer(Memory::pointer(place), Memory::pointer(memory), stride as u64) };
+        unsafe { transfer(place.cast(), memory.cast(), stride as u64) };
     }
 
     /// `sum += a * b`
@@ -555,9 +594,9 @@ impl Tiles {
     ///
     /// The tiles of the product lie there.
     #[inline(always)]
-    pub unsafe fn multiply(shape: TileShape, sum: u64, a: u64, b: u64) {
+    pub unsafe fn multiply(shape: TileShape, sum: *mut u8, a: *mut u8, b: *mut u8) {
         let multiply = ProcessorTile::multiply(&shape);
         // SAFETY: the caller vouches for the tiles.
-        unsafe { multiply(Memory::pointer(sum), Memory::pointer(a), Memory::pointer(b)) };
+        unsafe { multiply(sum.cast(), a.cast(), b.cast()) };
     }
 }

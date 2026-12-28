@@ -349,7 +349,11 @@ impl Device {
 
     /// Compiles the kernel of an invocation now instead of at its first use.
     pub fn prepare(&self, invocation: &Invocation) -> Result<()> {
-        self.compiled(invocation).map(|_| ())
+        // It may be started in both ways later.
+        if self.compiled(invocation, true)?.is_gathered {
+            self.compiled(invocation, false)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn raster_memory(&self) -> u64 {

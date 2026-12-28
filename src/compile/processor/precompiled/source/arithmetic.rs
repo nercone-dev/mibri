@@ -5,7 +5,18 @@ use super::{Data, RustWriter};
 use crate::ir::*;
 
 impl<'a> RustWriter<'a> {
+    /// What an operation gives. With a single lane nothing varies: a row of it is one value.
     pub(super) fn operation(&mut self, id: ValueID, op: &Op) -> Data {
+        match self.operation_of_lanes(id, op) {
+            Data::Varying(row) if self.lanes == 1 && self.kernel.scalar(id) == Scalar::Bool => {
+                Data::Uniform(format!("({row}.lane(0) != 0)"))
+            }
+            Data::Varying(row) if self.lanes == 1 => Data::Uniform(format!("{row}.lane(0)")),
+            data => data,
+        }
+    }
+
+    fn operation_of_lanes(&mut self, id: ValueID, op: &Op) -> Data {
         let scalar = self.kernel.scalar(id);
         match op {
             Op::Load(address) => return self.load(id, address, scalar),
@@ -17,7 +28,7 @@ impl<'a> RustWriter<'a> {
             }
             Op::Builtin(builtin) => return self.builtin(id, *builtin),
             Op::Argument(offset) => {
-                let value = format!("Memory::read::<{}>(arguments + {offset})", Self::element(scalar));
+                let value = format!("Memory::read::<{}>(arguments.add({offset}))", Self::element(scalar));
                 return Data::Uniform(Self::seen(scalar, false, value));
             }
             Op::Subgroup(op @ (SubgroupOp::ExclusiveAdd | SubgroupOp::InclusiveAdd), a) => {
@@ -47,6 +58,7 @@ impl<'a> RustWriter<'a> {
             Builtin::GroupID(axis) => Data::Uniform(format!("frame.group[{axis}]")),
             Builtin::GroupCount(axis) => Data::Uniform(format!("frame.count[{axis}]")),
             Builtin::SubgroupID => Data::Uniform("frame.subgroup".to_owned()),
+            Builtin::GroupsInRow => Data::Uniform("frame.groups".to_owned()),
             Builtin::Lane => Data::Linear("0".to_owned(), 1),
             Builtin::SubgroupSize => Data::Uniform(self.lanes.to_string()),
             Builtin::SubgroupCount => Data::Uniform(size.iter().product::<u32>().div_ceil(self.lanes).to_string()),

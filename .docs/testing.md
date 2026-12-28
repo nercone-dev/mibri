@@ -14,6 +14,8 @@ then opened with `Engines::only(Engine::Precompiled)`, so that a kernel that is 
 | `tests/scalars.rs` | Arithmetic and conversions of every type, against Rust's own |
 | `tests/compute.rs` | Control flow, workgroups, atomics, structures, queues, errors |
 | `tests/plans.rs` | Cross-queue waits, simultaneous submissions, replay of kernels, scans, transfers and render passes |
+| `tests/loops.rs` | Indices at and beyond the ends of buffers, in loops of every kind, and small workgroups |
+| `tests/nests.rs` | Random loops inside of each other, against the interpreter. `MIBRI_TEST_SEEDS=<first>,<count>` tries others |
 | `tests/textures.rs` | Formats, sampling, storage, handles |
 | `tests/render.rs` | Coverage, interpolation, depth, blending, multisampling |
 | `tests/algorithms.rs` | `mibri::algorithm`, against simple code on the host |
@@ -149,6 +151,17 @@ MIBRI_TEST_KERNELS=$PWD/target/kernels RUSTFLAGS="--cfg mibri_precompiled" cargo
 
 Each takes some minutes. Both ended with an error before addresses were read as `Anywhere`, while the same tests passed without Miri. The second
 one says nothing of tiles, which compiled kernels only have on some processors. They are moved by the same function in both.
+
+## Comparing with code written by hand
+
+The benchmark compares kernels of Mibri with each other, which says nothing about both. Write the same work as plain Rust
+with threads, or in the language of the GPU, and compare on one thread first: that shows the code alone. What to take care of:
+
+- Build plain Rust for x86-64 with the features that Mibri uses (`avx2,fma,f16c`). Without, `mul_add` is a call of the C library,
+  and everything looks fast beside it.
+- A factor of zero in the source is removed together with the work. Pass it as an argument.
+- A number of rounds that is a constant in one version has to be one in the other.
+- Record a kernel some 20 times in a row for a GPU, so that starting and waiting does not count.
 
 ## Measuring small programs
 

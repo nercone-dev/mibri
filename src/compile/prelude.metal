@@ -39,13 +39,14 @@ inline uint mibri_trailing_zeros(uint x) { return ctz(x); }
 inline uint mibri_reverse_bits(uint x) { return reverse_bits(x); }
 
 inline int mibri_dot4_signed(uint a, uint b) {
-  const int4 products = int4(as_type<char4>(a)) * int4(as_type<char4>(b));
-  return products.x + products.y + products.z + products.w;
+  // (Each product fits into 16 bits, which is what takes the least time.)
+  const short4 products = short4(as_type<char4>(a)) * short4(as_type<char4>(b));
+  return int(products.x) + int(products.y) + int(products.z) + int(products.w);
 }
 
 inline uint mibri_dot4_unsigned(uint a, uint b) {
-  const uint4 products = uint4(as_type<uchar4>(a)) * uint4(as_type<uchar4>(b));
-  return products.x + products.y + products.z + products.w;
+  const ushort4 products = ushort4(as_type<uchar4>(a)) * ushort4(as_type<uchar4>(b));
+  return uint(products.x) + uint(products.y) + uint(products.z) + uint(products.w);
 }
 
 // The compiler's own division is right for numbers below 2^31.

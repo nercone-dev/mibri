@@ -341,8 +341,8 @@ impl<'a> RustWriter<'a> {
                 self.kept.push((name.clone(), offset));
                 offset
             });
-            self.line(format!("Memory::keep(context + {offset}, {name});"));
-            recalled.push(format!("{name} = Memory::recall(context + {offset});"));
+            self.line(format!("Memory::keep(context.add({offset}), {name});"));
+            recalled.push(format!("{name} = Memory::recall(context.add({offset}));"));
         }
         let resume = self.new_part();
         if let Label::Part(part) = resume {

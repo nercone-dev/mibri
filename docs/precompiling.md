@@ -89,7 +89,8 @@ values of a `#[constant]`, another workgroup size, and for draws without renderi
 blend mode, format, number of samples and pair of shaders. Algorithms choose among kernels by sizes, too: rehearse with
 the sizes that you will use. Buffers cost little there, because no kernel runs. What a buffer gives back is what the
 host wrote or copied there last, and zero elsewhere, whatever kernels should have written: do not decide by results what is done next.
-Textures give zeros.
+Textures give zeros. How a dispatch says its size makes no difference: a kernel with a small workgroup, which GPUs run in another
+way if the size comes from memory, is compiled for both.
 
 To find what is missing, set `DeviceOptions::engines` to `Engines::only(Engine::Precompiled)`: then a device refuses all
 other kernels, and the error names them. Otherwise they go to the next engine, as if there was no build script.
@@ -117,6 +118,10 @@ A program that has all of its kernels can leave Cranelift out, with `default-fea
 without `jit`.
 
 ## Optimization
+
+Loops are written several times: with questions at the ends of buffers and without in between. Expect twice the source of the
+kernels, and executables that are some percent larger.
+
 
 Kernels for processors are compiled as a part of your crate. Without optimization they are slower than
 interpreted ones, and large ones need megabytes of stack. Put them into a crate of their own, which is optimized always:

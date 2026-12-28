@@ -779,6 +779,7 @@ impl<'a> PTXWriter<'a> {
                 self.line(format!("shr.u32 {to}, {index}, {};", Self::LANES.trailing_zeros()));
             }
             Builtin::SubgroupCount => self.line(format!("mov.u32 {to}, {subgroups};")),
+            Builtin::GroupsInRow => self.line(format!("mov.u32 {to}, 1;")),
             Builtin::VertexIndex | Builtin::InstanceIndex => {
                 unreachable!("vertex shaders are parts of kernels for this target")
             }

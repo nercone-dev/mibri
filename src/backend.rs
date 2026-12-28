@@ -334,6 +334,12 @@ pub trait Backend: Send + Sync {
     fn settle(&self) {}
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>>;
+
+    /// Whether kernels are noted for a later run, which may use them in other ways.
+    fn is_recorded(&self) -> bool {
+        false
+    }
+
     fn queue(&self, kind: QueueKind) -> Result<Arc<dyn QueueObject>>;
 
     fn texture(&self, _descriptor: &TextureDescriptor) -> Result<Arc<dyn TextureObject>> {

@@ -487,6 +487,7 @@ impl<'a> Writer<'a> {
             Builtin::SubgroupCount => {
                 return Some(self.number(4, size.iter().product::<u32>().div_ceil(self.lanes) as u64));
             }
+            Builtin::GroupsInRow => return Some(self.number(4, 1)),
             Builtin::GroupCount(axis) => Known::Count(axis),
             Builtin::SubgroupID => Known::Subgroup,
             Builtin::Lane => Known::Lane,

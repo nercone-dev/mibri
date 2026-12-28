@@ -85,6 +85,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Builtin::GroupID(axis) => load(self, offset_of!(Frame, group), axis),
             Builtin::GroupCount(axis) => load(self, offset_of!(Frame, count), axis),
             Builtin::SubgroupID => load(self, offset_of!(Frame, subgroup), 0),
+            Builtin::GroupsInRow => load(self, offset_of!(Frame, groups), 0),
             Builtin::Lane => Data::Linear(self.b.ins().iconst(types::I32, 0), 1),
             Builtin::SubgroupSize => Data::Uniform(self.b.ins().iconst(types::I32, self.lanes as i64)),
             Builtin::SubgroupCount => {

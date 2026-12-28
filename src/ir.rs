@@ -9,7 +9,9 @@
 
 mod builder;
 mod evaluate;
+mod gather;
 mod kernel;
+pub(crate) mod loops;
 mod operation;
 mod optimize;
 mod scalar;
@@ -25,6 +27,7 @@ pub use scalar::{Constant, Scalar};
 pub use statement::{Statement, TileUse};
 
 pub use builder::{Builder, HalfCast, Target, TextureModel, TileShape};
+pub use gather::Gatherer;
 pub use optimize::Optimizer;
 use std::hash::Hash;
 pub use validate::Validator;
