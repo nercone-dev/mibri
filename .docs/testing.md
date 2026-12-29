@@ -15,7 +15,7 @@ In a directory, `main.rs` has what the files beside it share.
 |---|---|
 | `language/` | Kernels mean what the same Rust code means: control flow, functions, structures, constants, atomics, barriers, subgroups, and what the macros make of syntax |
 | `scalars/` | Arithmetic, conversions and functions of every type, against Rust's own |
-| `loops/` | Indices at and beyond the ends of buffers, in loops of every kind, and small workgroups. `nests.rs` has random loops inside of each other, against the interpreter |
+| `loops/` | Indices at and beyond the ends of buffers, in loops of every kind, and small workgroups. `nests.rs` has random loops inside of each other, against the interpreter, `proofs.rs` what decides whether a check is left out, and `sums.rs` what goes from round to round. After a change of `ir::loops`, break a condition there on purpose and see whether `proofs.rs` notices |
 | `random/` | Random kernels, against a simple interpreter of the representation |
 | `pointers.rs` | Pointers that kernels find in memory, and elements at any address |
 | `tiles.rs` | Products of matrix units |
@@ -96,8 +96,10 @@ Metal keeps compiled shaders on disk.
 **CUDA through ZLUDA.** Use v7-preview.27 or a newer one. Before, `threads_that_end_can_wait` ended
 about every third run: ZLUDA looked at a thread-local variable of its own that was gone
 ([fixed](https://github.com/vosen/ZLUDA/commit/9a951904)). ZLUDA accepts PTX that NVIDIA refuses, so
-generated PTX should also go through NVIDIA's `ptxas` (`ptxas --gpu-name sm_70`) for `sm_70` and a
-current architecture.
+generated PTX should also go through NVIDIA's `ptxas` (`ptxas --gpu-name sm_80`) for an old
+and a current architecture. That of CUDA 13 knows none before `sm_75`. The tests write the PTX of all
+their kernels into `MIBRI_TEST_RECORD`; one of them takes as much shared memory as the device says it
+has, which is more with ZLUDA than NVIDIA allows.
 
 ### Few programs at once on an AMD GPU
 
@@ -258,11 +260,19 @@ inputs are larger than those of the tests.
 one pass are other kernels than one draw, for example. What the script did not see is missing, and
 the JIT takes over without a word. Ask for `precompiled` alone to get an error instead.
 
+**A fraction of a second is not enough for a GPU.** `Benchmark::time` takes the best of a third of a
+second. An RX 9060 XT sorted 2^20 numbers in 1.3 ms there and in 0.47 in a longer run. So compare
+old and new in turns, and look whether the kernels differ at all before you look for a reason
+([below](#showing-that-nothing-changed)).
+
 ### Against code written by hand
 
-The benchmark compares kernels of Mibri with each other, which says nothing about both. Write the
-same work as plain Rust with threads, or in the language of the GPU, and compare on one thread
-first: that shows the code alone. What to take care of:
+Most of the benchmark compares kernels of Mibri with each other, which says nothing about both. Its
+part `handwritten` has the same work as plain Rust, on one thread: that shows the code alone.
+Compare with all threads next, as what threads take from each other shows only there: counting bytes
+was fast with one and 85 times too slow with ten. For a GPU, compare with `Device::open_unchecked`,
+which shows what checks cost, or with its own language. When you add a comparison, take care of
+this:
 
 - Build plain Rust for x86-64 with the features that Mibri uses (`avx2,fma,f16c`). Without,
   `mul_add` is a call of the C library, and everything looks fast beside it.

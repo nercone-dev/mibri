@@ -1,11 +1,13 @@
 //! What is known about a kernel before an engine compiles it.
 //!
 //! - [`Divergence`]: which values, loops and returns differ between the lanes of a subgroup.
-//! - [`Uses`]: where values and variables are used, and how values are computed.
+//! - [`Uses`]: where values and variables are used, how values are computed, and between which
+//!   numbers floats are (`ranges`).
 //! - [`ByteFill`]: whether a loop does nothing but fill bytes.
 
 mod divergence;
 mod fill;
+mod ranges;
 mod uses;
 
 pub(super) use divergence::{Divergence, Shape};

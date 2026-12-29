@@ -18,7 +18,7 @@ mod types;
 use crate::ir::*;
 use grammar::{Capability, Decoration, ExecutionMode, GlslStd450Op as GLOp, Op as Code, StorageClass};
 use interface::Arguments;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use types::TypeKey;
 
 /// What the driver allows modules to use.
@@ -101,6 +101,8 @@ pub struct SPIRVWriter<'a> {
 
     // What stands for the parts of the kernel.
     values: Vec<Option<ID>>,
+    /// Halves whose rounding has to be kept when they are converted.
+    rounded: HashSet<ValueID>,
     /// The addresses of the buffers.
     parameters: Vec<Option<ID>>,
     locals: Vec<ID>,
@@ -151,6 +153,7 @@ impl<'a> SPIRVWriter<'a> {
             builtins: BTreeMap::new(),
             images: HashMap::new(),
             values: vec![None; kernel.values.len()],
+            rounded: Self::rounded_halves(kernel),
             locals: Vec::new(),
             nulls: HashMap::new(),
             shared: Vec::new(),

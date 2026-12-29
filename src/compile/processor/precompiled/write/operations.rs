@@ -32,15 +32,18 @@ impl<'a> RustWriter<'a> {
             Op::Any(a) => self.vote(true, *a),
             Op::All(a) => self.vote(false, *a),
             _ => match self.divergence.shape(id) {
-                Shape::Uniform => Data::Uniform(self.compute(false, scalar, op)),
-                Shape::Linear(step) => Data::Linear(self.compute(false, scalar, op), step),
-                Shape::Varying => Data::Varying(self.compute(true, scalar, op)),
+                Shape::Uniform => Data::Uniform(self.compute(false, id, op)),
+                Shape::Linear(step) => Data::Linear(self.compute(false, id, op), step),
+                Shape::Varying => Data::Varying(self.compute(true, id, op)),
             },
         }
     }
 
     /// Computes a pure operation for one lane or a row.
-    fn compute(&self, is_row: bool, scalar: Scalar, op: &Op) -> String {
+    fn compute(&self, is_row: bool, id: ValueID, op: &Op) -> String {
+        let scalar = self.kernel.scalar(id);
+        // (Rows have an order of their own already: a sum in each lane.)
+        let is_free = !is_row && self.free.contains(&id);
         let call = |function: LaneFunction, operands: &[ValueID]| {
             let operands: Vec<_> = operands.iter().map(|id| self.operand(is_row, *id)).collect();
             function.call(is_row, &operands)
@@ -56,6 +59,7 @@ impl<'a> RustWriter<'a> {
                 };
                 format!("({} {operator} {})", self.leading(*a), self.leading(*b))
             }
+            Op::Binary(op, a, b) if is_free => call(Self::freely(scalar, *op), &[*a, *b]),
             Op::Binary(op, a, b) => call(Self::binary(scalar, *op), &[*a, *b]),
             Op::Compare(op, a, b) => self.compare(is_row, *op, *a, *b),
             Op::Select(condition, a, b) => {
@@ -66,7 +70,10 @@ impl<'a> RustWriter<'a> {
                     format!("if {condition} {{ {a} }} else {{ {b} }}")
                 }
             }
-            Op::Fma(a, b, c) => call(LaneFunction::Float { ty: Self::lane_type(scalar), name: "fma" }, &[*a, *b, *c]),
+            Op::Fma(a, b, c) => {
+                let name = if is_free { "fma_freely" } else { "fma" };
+                call(LaneFunction::Float { ty: Self::lane_type(scalar), name }, &[*a, *b, *c])
+            }
             Op::Cast(a) => self.cast(is_row, scalar, *a),
             Op::Bitcast(a) => self.bitcast(is_row, self.kernel.scalar(*a), scalar, &self.operand(is_row, *a)),
             Op::Dot4 { signed, a, b } => {
@@ -129,6 +136,17 @@ impl<'a> RustWriter<'a> {
             BinaryOp::MulHigh if scalar.is_signed() => LaneFunction::Named("Word::mul_high_signed"),
             BinaryOp::MulHigh => LaneFunction::Named("Word::mul_high_unsigned"),
             BinaryOp::Atan2 => LaneFunction::Named("Word::atan2"),
+        }
+    }
+
+    /// The same for a sum of floats that the compiler may rearrange.
+    fn freely(scalar: Scalar, op: BinaryOp) -> LaneFunction {
+        let ty = Self::lane_type(scalar);
+        match op {
+            BinaryOp::Add => LaneFunction::Float { ty, name: "add_freely" },
+            BinaryOp::Sub => LaneFunction::Float { ty, name: "sub_freely" },
+            BinaryOp::Mul => LaneFunction::Float { ty, name: "mul_freely" },
+            _ => Self::binary(scalar, op),
         }
     }
 

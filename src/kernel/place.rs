@@ -204,6 +204,9 @@ impl PlaceBase {
             if found != leaf.scalar {
                 b.error(format!("a {found:?} is written to a place for a {:?}", leaf.scalar));
             }
+            if let Statement::StoreLocal { id, .. } = statement {
+                b.note_assignment(id);
+            }
             b.push(statement);
         });
     }

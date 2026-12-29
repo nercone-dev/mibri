@@ -18,6 +18,7 @@
 //! - `machine`: what happens to a kernel before it becomes machine code. If its invocations need
 //!   nothing of each other, one call goes through a whole row of workgroups.
 //! - [`scalar`]: what each operation means for one lane.
+//! - `tallies`: which buffers are only counted in, so that each thread can do so on its own.
 //! - `tiles`: products of matrices.
 //!
 //! [`Processor`] says what the code is made for: this machine, or those that a program is
@@ -54,8 +55,10 @@ mod machine;
 pub mod precompiled;
 mod program;
 pub mod scalar;
+mod tallies;
 mod tiles;
 
 pub use host::{Instructions, Processor};
 pub use precompiled::ProcessorCode;
 pub use program::{Frame, ProcessorProgram};
+pub use tallies::Tally;

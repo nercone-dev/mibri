@@ -28,11 +28,15 @@ fn main() -> Result<()> {
         if info.backend != BackendKind::CPU && asked.is_some_and(|engine| engine != Engine::JIT) {
             continue;
         }
-        let device =
-            Device::open(&info, DeviceOptions { precompiled: vec![&KERNELS], engines, ..DeviceOptions::default() })?;
+        let options = DeviceOptions { precompiled: vec![&KERNELS], engines, ..DeviceOptions::default() };
+        let device = Device::open(&info, options.clone())?;
+        let alone = match info.backend {
+            BackendKind::CPU => Device::open(&info, DeviceOptions { threads: Some(1), ..options })?,
+            _ => device.clone(),
+        };
         is_measured = true;
         println!("{}: {}, subgroups of {}", info.backend, info.name, device.info().subgroup_size);
-        Benchmark { device, is_rehearsal: false }.run()?;
+        Benchmark { device, alone, is_rehearsal: false }.run()?;
     }
     if is_measured { Ok(()) } else { Err(Error::Unavailable("no device was found for these arguments".to_owned())) }
 }

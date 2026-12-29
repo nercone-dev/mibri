@@ -82,4 +82,10 @@ impl Vectors for Usual {
     unsafe fn i32_to_f32<const N: usize>(a: Lanes<i32, N>) -> Lanes<f32, N> {
         registers!(4: |a: __m128i| -> __m128 { _mm_cvtepi32_ps(a) }, a.map(Convert::convert))
     }
+
+    #[inline(always)]
+    unsafe fn f32_to_i32_unchecked<const N: usize>(a: Lanes<f32, N>) -> Lanes<i32, N> {
+        // SAFETY: passed on to the caller.
+        registers!(4: |a: __m128| -> __m128i { _mm_cvttps_epi32(a) }, a.map(|a| Word::to_i32_unchecked(a)))
+    }
 }

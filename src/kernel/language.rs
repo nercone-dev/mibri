@@ -52,6 +52,33 @@ impl Language {
         Builder::precisely(body)
     }
 
+    /// Computes `body`, whose loops may add up floats in any order, and multiply or compare them.
+    ///
+    /// A sum such as `sum += x[i] * y[i]` in a loop has an order: each addition waits for the one
+    /// before, and is rounded after it. In here a processor may keep many sums at once and add them
+    /// up at the end, as one would write it by hand, which can be eight times as fast. The last bits
+    /// of the result then differ from device to device, and which zero a `min` or `max` of `0.0` and
+    /// `-0.0` gives. It holds for the variables that `body` assigns to.
+    ///
+    /// ```
+    /// use mibri::prelude::*;
+    ///
+    /// #[kernel(workgroup = 1)]
+    /// fn dot(x: &[f32], y: &[f32], out: &mut [f32], width: u32) {
+    ///     let row = Global::id().x;
+    ///     let mut sum = 0.0f32;
+    ///     Language::any_order(|| {
+    ///         for i in 0..width {
+    ///             sum += x[row * width + i] * y[i];
+    ///         }
+    ///     });
+    ///     out[row] = sum;
+    /// }
+    /// ```
+    pub fn any_order<R>(body: impl FnOnce() -> R) -> R {
+        Builder::in_any_order(body)
+    }
+
     /// Computes `body` without checking that its indices are inside of buffers
     /// and arrays.
     ///

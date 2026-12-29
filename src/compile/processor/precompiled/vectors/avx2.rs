@@ -132,6 +132,27 @@ impl Vectors for AVX2 {
     }
 
     #[inline(always)]
+    unsafe fn f32_to_u32<const N: usize>(a: Lanes<f32, N>) -> Lanes<u32, N> {
+        registers!(8: |a: __m256| -> __m256i {{
+            // (The instruction gives its second operand in place of a NaN.)
+            let a = _mm256_max_ps(a, _mm256_setzero_ps());
+            let half = _mm256_set1_ps(2147483648.0);
+            // What is too large for a sign becomes 2^31, and the rest is added.
+            let low = _mm256_cvttps_epi32(a);
+            let high = _mm256_cvttps_epi32(_mm256_sub_ps(a, half));
+            let number = _mm256_or_si256(low, _mm256_and_si256(high, _mm256_srai_epi32::<31>(low)));
+            let too_large = _mm256_cmp_ps::<_CMP_GE_OQ>(a, _mm256_set1_ps(4294967296.0));
+            _mm256_or_si256(number, _mm256_castps_si256(too_large))
+        }}, a.map(Convert::convert))
+    }
+
+    #[inline(always)]
+    unsafe fn f32_to_i32_unchecked<const N: usize>(a: Lanes<f32, N>) -> Lanes<i32, N> {
+        // SAFETY: passed on to the caller.
+        registers!(8: |a: __m256| -> __m256i { _mm256_cvttps_epi32(a) }, a.map(|a| Word::to_i32_unchecked(a)))
+    }
+
+    #[inline(always)]
     unsafe fn halves_to_f32<const N: usize>(a: Lanes<u16, N>) -> Lanes<f32, N> {
         registers!(8: |a: __m128i| -> __m256 { _mm256_cvtph_ps(a) }, a.map(Half::from_word))
     }

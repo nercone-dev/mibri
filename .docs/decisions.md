@@ -103,6 +103,12 @@ on one thread of an M5, and up to 30 times on its GPU.
   nothing is asked. The rounds before and after stay as they were.
 - **Whole nests**, where a loop is too short to be divided. One question before the nest covers all
   of its indices, by their least and largest values, and a second copy of the nest keeps the checks.
+  Of indices that differ by constants, only the first and the last are asked for. (Asked one by one,
+  the 32 numbers of a block of weights were too many, and the loop kept its checks: a product of
+  4-bit weights took three times as long on an RX 9060 XT.)
+- **Blocks without loops**, for GPUs (`ir/loops/block.rs`). The same question at their start, if
+  they reach memory three times or more. A GPU then starts all loads together, and its compiler
+  makes one of neighbours. A transform of blocks of 8 x 8 became 1.7 times as fast through HIP.
 - **Several rounds at once**, for GPUs. Mesa's compiler waits for the load of each round before the
   next. A sum over bytes took 0.16 ms through Vulkan and 0.03 ms through HIP, whose compiler does
   this itself. Now it takes 0.05 ms.
@@ -111,15 +117,19 @@ What makes this safe:
 
 - Limits are computed with 64 bits, where nothing wraps. An index is only trusted if it is the same
   number in 32 bits.
+- What was proven and what addresses are computed from has to be the same number. In a nest for a
+  processor, sums and products are computed anew with 64 bits (`Widener::follows`). Everything else
+  is taken as 32 bits with a sign, so `Spans` requires that it is one. When `clamp`, `min` and `%` were
+  added without that, safe code read 4 GiB before a buffer with more than 2^31 elements.
 - The same values say where the middle is and where memory is reached. In code for processors the
   loads that they come from are volatile, so that another thread cannot change them in between.
 - Lanes that work together (subgroup operations, tiles) must not take different ways. Such nests are
   left as they are.
 - Kernels are found by a hash, so nothing may depend on the order of a hash table.
 
-`tests/loops/` covers this: random nests against the interpreter, for which nothing is rearranged,
-and buffers with a guard on both sides. Without the guard, reading one element too many gives zero
-often enough to pass.
+`tests/loops/` covers this: numbers at the ends of 32 bits (`proofs.rs`), random nests against the
+interpreter, for which nothing is rearranged, and buffers with a guard on both sides. Without the
+guard, reading one element too many gives zero often enough to pass.
 
 Considered and not chosen:
 
@@ -147,6 +157,20 @@ binding slots, sets or layouts. Pointers can be stored in memory. The price is t
 `Device::pair` builds and checks two shaders, compiles them where the hardware draws, and notes how
 many numbers go from one to the other. Devices without rendering hardware use the same table;
 `Rasterizer` makes the shaders a part of its kernels.
+
+### Sums of floats have an order, unless a kernel says otherwise
+
+`sum += x` in a loop means what it means in Rust. Compilers may not rearrange it, which costs a
+processor up to nine tenths of its speed in dot products. `Language::any_order` lets go of the order
+for the variables that are assigned to in it (`Local::any_order`).
+
+- **Always rearranging** was not chosen: results would depend on the engine and on the number of
+  lanes, and a sum that makes up for its own rounding (Kahan's) would lose what it is written for.
+- **An option of the device or of `#[kernel]`** would hold for all of a kernel, also for the parts
+  that need an order.
+- **A function `Language::sum(range, |i| ..)`** would say it more clearly, but loops often do other
+  work as well, as in a softmax that stores what it adds up.
+- `min` and `max` belong to it, too. Their result only depends on the order if there are both zeros.
 
 ## Safety
 

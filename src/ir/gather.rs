@@ -110,7 +110,7 @@ impl<'a> Gatherer<'a> {
         let one = self.number(1);
         let is_row = self.emit(Scalar::Bool, Op::Compare(CompareOp::Eq, others, one));
         let places = [(); 3].map(|()| {
-            self.kernel.locals.push(Local { scalar: Scalar::U32, length: None });
+            self.kernel.locals.push(Local::variable(Scalar::U32));
             LocalID(self.kernel.locals.len() as u32 - 1)
         });
         let store = |values: [ValueID; 3]| -> Block {

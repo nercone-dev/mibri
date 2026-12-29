@@ -13,6 +13,8 @@
 //!   middle nothing is compared, and the rounds before and after it are as they were.
 //! - With several rounds in one ([`unroll`]), for GPUs, if a loop reads without comparisons.
 //!
+//! For GPUs, a [`block`] without loops through memory is written like a nest, too.
+//!
 //! How the middle is found: an index is a [`Line`](line::Line), if it moves by the same distance
 //! in each round. Each comparison with a line holds on one side of a [`Limit`](middle::Limit), and
 //! the limits together say in which rounds the middle starts and ends. For a nest, a
@@ -31,7 +33,9 @@
 //! Compiled kernels are found by a hash of their contents, so nothing here may depend on the
 //! order of a hash table.
 
+mod block;
 mod copy;
+mod cost;
 mod form;
 mod line;
 mod middle;
@@ -57,8 +61,21 @@ pub(crate) struct Divider {
     room: usize,
     /// What suits the loop through the invocations. `None` until that loop is reached.
     form: Option<Form>,
-    /// Whether the kernel is for a processor, whose compiler looks for vectors, and not for a GPU.
+    /// Whether a compiler that finds vectors would find the best ones in that loop.
+    is_plain: bool,
+    /// Whether the kernel is for a processor, and not for a GPU.
     is_for_processor: bool,
+    /// Whether the compiler that comes next makes vectors of plain loops.
+    finds_vectors: bool,
+}
+
+/// A kernel whose loops were divided.
+pub(crate) struct Divided {
+    pub(crate) kernel: Kernel,
+    /// What suits the loop through the invocations.
+    pub(crate) form: Form,
+    /// Whether a compiler that finds vectors would find the best ones in that loop.
+    pub(crate) is_plain: bool,
 }
 
 impl Divider {
@@ -75,8 +92,9 @@ impl Divider {
 
     /// The kernel of a processor with divided loops, and what suits it. `varying` says of each
     /// value whether it differs between the `lanes`, and `is_joined` that the outermost loop goes
-    /// through invocations.
-    pub(crate) fn run(kernel: Kernel, varying: Vec<bool>, lanes: u32, is_joined: bool) -> (Kernel, Form) {
+    /// through invocations. `finds_vectors` says whether the compiler that comes next makes vectors
+    /// of plain loops.
+    pub(crate) fn run(kernel: Kernel, varying: Vec<bool>, lanes: u32, is_joined: bool, finds_vectors: bool) -> Divided {
         let room = Self::ROOM + Self::size(&kernel.body) * Self::GROWTH;
         let mut divider = Self {
             values: Values::of(&kernel, varying),
@@ -84,14 +102,16 @@ impl Divider {
             lanes,
             room: room.min(Self::MOST_ROOM),
             form: (!is_joined).then_some(Form::Lanes),
+            is_plain: false,
             is_for_processor: true,
+            finds_vectors,
         };
         let kernel = divider.change(kernel);
-        (kernel, divider.form.unwrap_or(Form::Lanes))
+        Divided { kernel, form: divider.form.unwrap_or(Form::Lanes), is_plain: divider.is_plain }
     }
 
-    /// The kernel of a GPU, where long loops ask before they start whether all of their indices
-    /// are inside.
+    /// The kernel of a GPU, where long loops and blocks ask before they start whether all of their
+    /// indices are inside.
     pub(crate) fn open_nests(kernel: Kernel) -> Kernel {
         let room = Self::ROOM + Self::size(&kernel.body);
         let mut divider = Self {
@@ -100,9 +120,20 @@ impl Divider {
             lanes: 1,
             room: room.min(Self::MOST_ROOM),
             form: Some(Form::Lanes),
+            is_plain: false,
             is_for_processor: false,
+            finds_vectors: false,
         };
-        divider.change(kernel)
+        let mut kernel = divider.change(kernel);
+        // Lanes that get different answers would not come together any more.
+        if kernel.is_independent() {
+            divider.values = Values::of(&kernel, vec![false; kernel.values.len()]);
+            divider.open_blocks(&mut kernel.body);
+            kernel.values.clone_from(&divider.values.scalars);
+            Optimizer::run(&mut kernel);
+            debug_assert_eq!(Validator::check(&kernel), Ok(()));
+        }
+        kernel
     }
 
     fn change(&mut self, mut kernel: Kernel) -> Kernel {
@@ -157,7 +188,7 @@ impl Divider {
             }
         }
         if is_through_invocations {
-            self.form = Some(Form::of(&self.values, &this));
+            self.choose_form(&this);
         }
         let body = self.block(body);
         if self.is_for_processor {
@@ -182,7 +213,7 @@ impl Divider {
             && self.values.scalar(this.index).is_integer32()
             && ![this.index, start, end].into_iter().any(|id| self.values.is_varying(id))
             && !Loop::is_byte_fill(&self.values, this.index, this.body)
-            && Self::size(this.body) * 3 <= self.room
+            && Self::size(this.body) * if self.is_for_processor { 3 } else { 1 } <= self.room
             && this.runs_through()
     }
 
@@ -201,30 +232,43 @@ impl Divider {
         let (index, mut body) = self.copy_loop(this, Some(middle));
         if is_through_invocations {
             self.rename_variables(&mut body);
-            self.form = Some(Form::of(&self.values, &Loop::new(index, [parts.start, parts.end], &body)));
+            self.choose_form(&Loop::new(index, [parts.start, parts.end], &body));
         }
         let body = self.block(body);
         out.push(Statement::For { index, start: parts.start, end: parts.end, body });
         out.push(Statement::For { index: this.index, start: parts.rest, end, body: this.body.clone() });
     }
 
+    /// Finds out what suits the loop through the invocations.
+    fn choose_form(&mut self, invocations: &Loop<'_>) {
+        self.is_plain = Form::is_plain(&self.values, &self.locals, invocations);
+        self.form = Some(if self.is_plain && self.finds_vectors {
+            Form::Plain
+        } else {
+            Form::without_vectors(&self.values, &self.locals, invocations, self.finds_vectors)
+        });
+    }
+
     /// Gives an invocation variables of its own, which it always writes before it reads them. With
     /// those of the loop it is a copy of, what is known about one would have to hold for both.
     fn rename_variables(&mut self, body: &mut Block) {
-        fn rename(block: &mut Block, names: &mut HashMap<LocalID, LocalID>, locals: &mut Vec<Local>) {
+        fn rename(this: &mut Divider, block: &mut Block, names: &mut HashMap<LocalID, LocalID>) {
             for statement in block {
                 if let Statement::StoreLocal { id, index: None, .. }
                 | Statement::Let(_, Op::LoadLocal { id, index: None }) = statement
                 {
                     *id = *names.entry(*id).or_insert_with(|| {
-                        locals.push(locals[id.0 as usize]);
-                        LocalID(locals.len() as u32 - 1)
+                        this.locals.push(this.locals[id.0 as usize]);
+                        LocalID(this.locals.len() as u32 - 1)
                     });
                 }
-                statement.blocks_mut().into_iter().flatten().for_each(|block| rename(block, names, locals));
+                if let Statement::Let(value, op @ Op::LoadLocal { .. }) = statement {
+                    this.values.definitions[value.0 as usize] = Some(*op);
+                }
+                statement.blocks_mut().into_iter().flatten().for_each(|block| rename(this, block, names));
             }
         }
-        rename(body, &mut HashMap::new(), &mut self.locals);
+        rename(self, body, &mut HashMap::new());
     }
 
     /// The number and body of a loop for another one, with new values, as each is computed only

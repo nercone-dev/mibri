@@ -79,6 +79,7 @@ Every operation has one meaning, which each translator has to reach on its targe
 | `Min`, `Max` | A NaN loses |
 | `Fma` | Rounds once. The builder alone decides where `a * b + c` becomes one; translators turn the target's own contraction off |
 | `Language::precise` | Its products never become part of an `Fma`, not even with a sum outside of it |
+| `Local::any_order` | What a loop adds to the variable may be added in any order (`Language::any_order`). Otherwise one after the other |
 | Private arrays | Undefined at first. The kernel language fills every one it makes, so targets need not |
 | `f16` | Rounded when it goes to memory, is converted or reinterpreted. In between, also in variables, a target without `f16` keeps the precision of `f32` |
 | Order of `bool` | `false` is less. The builder makes it of `Not`, `And` and `Or`, because no target compares them |

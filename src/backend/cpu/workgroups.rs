@@ -4,12 +4,14 @@
 //! and fewer towards the end, so that all threads are done at about the same time. The leading
 //! thread starts alone. It measures how long workgroups take, and asks for as much help as that
 //! seems to be worth. What it measured is kept with the program, and is the first guess the next time.
+//!
+//! Where a kernel only adds to a small buffer, each thread does so in a table of its own ([`Tally`]).
 
 use super::executor::Executor;
 use super::program::CPUProgram;
 use super::team::{Invitations, Team};
 use crate::backend::Arguments;
-use crate::compile::processor::Frame;
+use crate::compile::processor::{Frame, Tally};
 use crate::error::{Error, Result};
 use crate::system::{AlignedMemory, AtomicU64, Lock};
 use std::cell::RefCell;
@@ -29,6 +31,10 @@ pub(super) struct Workgroups<'a> {
     /// The first workgroup that nobody took.
     next: AtomicU64,
     failure: Mutex<Option<Error>>,
+    /// What each thread counts for itself first, and where the buffers for it are.
+    tallies: Vec<(Tally, Range<u64>)>,
+    /// Whether that is all that is changed with atomic operations, so that none are needed.
+    is_alone: bool,
 }
 
 impl Workgroups<'_> {
@@ -46,7 +52,13 @@ impl Workgroups<'_> {
         }
         let threads = (team.size() as u64).min(total);
         let (next, failure) = (AtomicU64::new(0), Mutex::new(None));
-        let work = Workgroups { program, arguments, count, total, threads, next, failure };
+        // (One thread alone gains from these only if it then needs no atomic operations.)
+        let mut tallies = program.code.tallies(arguments, total);
+        let is_alone = program.code.runs_alone() && program.code.has_all_tallies(&tallies);
+        if threads == 1 && !is_alone {
+            tallies.clear();
+        }
+        let work = Workgroups { program, arguments, count, total, threads, next, failure, tallies, is_alone };
         if threads == 1 {
             work.with_frame(|frame| {
                 work.run(0..total, frame);
@@ -107,6 +119,9 @@ impl Workgroups<'_> {
 
     /// What a helper does.
     fn help(&self) -> Result<()> {
+        if self.left() == 0 {
+            return Ok(());
+        }
         self.with_frame(|frame| {
             self.run_rest(frame);
         })
@@ -129,7 +144,12 @@ impl Workgroups<'_> {
 
     /// How many workgroups to take at once if so many threads work.
     fn part(&self, threads: u64) -> u64 {
-        (self.left() / (threads * 4)).max(1)
+        let left = self.left();
+        let part = (left / (threads * 4)).max(1);
+        let together = self.program.code.groups_together() as u64;
+        // (Threads that would each get a few, and leave lanes without work, take as long for them as
+        // half as many threads whose lanes are full.)
+        if part >= together || left >= together * threads / 2 { part.next_multiple_of(together) } else { part }
     }
 
     /// How many more threads are worth calling for what is left, if a workgroup
@@ -156,9 +176,16 @@ impl Workgroups<'_> {
         while left > 0 {
             let in_row = left.min(at_once.min(width - group[0]) as u64) as u32;
             let frame = Frame { group, groups: in_row, ..frame };
-            // SAFETY: the frame was prepared, and the frontend keeps the
-            // buffers alive.
-            if !unsafe { self.program.code.run(frame) } {
+            let is_done = if self.is_alone {
+                // SAFETY: as below, and the thread has tables of its own in place of what it counts in.
+                unsafe { self.program.code.run_alone(&frame) };
+                true
+            } else {
+                // SAFETY: the frame was prepared, and the frontend keeps the
+                // buffers alive.
+                unsafe { self.program.code.run(frame) }
+            };
+            if !is_done {
                 self.next.store(self.total, Ordering::Relaxed);
                 let message = "not all invocations of a workgroup came to the same barrier";
                 Lock::get(&self.failure).get_or_insert(Executor::failed(message));
@@ -191,15 +218,32 @@ impl Workgroups<'_> {
 
     /// Calls `f` with memory that is ready for workgroups, if there is any.
     fn with_frame(&self, f: impl FnOnce(Frame)) -> Result<()> {
+        let mut arguments = None;
+        let mut tables = Vec::new();
+        for (tally, buffer) in &self.tallies {
+            let table = AlignedMemory::new((buffer.end - buffer.start) as usize)?;
+            // SAFETY: the memory was just made for it, and has the alignment of words.
+            let words = unsafe { std::slice::from_raw_parts_mut(table.pointer().as_ptr().cast(), table.size() / 4) };
+            tally.begin(arguments.get_or_insert_with(|| self.arguments.clone()).bytes_mut(), words);
+            tables.push(table);
+        }
+        let arguments = arguments.as_ref().unwrap_or(self.arguments).as_ptr();
         Scratch::with(self.program, |shared, context| {
-            let arguments = self.arguments.as_ptr();
             let frame = Frame { arguments, shared, context, group: [0; 3], count: self.count, subgroup: 0, groups: 1 };
             // SAFETY: the frontend made the arguments for this kernel and
             // keeps its buffers alive; the memory has the sizes the program
             // asks for, and was zero when it was new.
             unsafe { self.program.code.prepare(frame) };
             f(frame);
-        })
+        })?;
+        for ((tally, buffer), table) in self.tallies.iter().zip(&tables) {
+            // SAFETY: as above, and the kernel is done with it.
+            let table = unsafe { std::slice::from_raw_parts(table.pointer().as_ptr().cast(), table.size() / 4) };
+            // SAFETY: the table has as many elements as the buffer, which the frontend keeps alive. All
+            // threads only add to it, and the kernel cannot reach it in another way.
+            unsafe { tally.end(table, buffer.start) };
+        }
+        Ok(())
     }
 }
 

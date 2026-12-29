@@ -17,26 +17,31 @@ use std::fmt;
 #[derive(Clone, Copy)]
 pub struct ProcessorCode {
     run: unsafe fn(&Frame, u32) -> u32,
+    alone: Option<unsafe fn(&Frame, u32) -> u32>,
     context_size: u32,
     numbers: u32,
+    groups_together: u32,
     is_optimized: bool,
 }
 
 impl ProcessorCode {
-    /// `context_size` and `numbers` are those of the [`RustSource`], and `is_optimized` says whether
-    /// the compiler optimizes the function: otherwise it needs much more stack.
+    /// `context_size`, `numbers` and `groups_together` are those of the [`RustSource`], and
+    /// `is_optimized` says whether the compiler optimizes the function: otherwise it needs much more
+    /// stack. `alone` is the second function, if there is one.
     ///
     /// # Safety
     ///
-    /// The function is what [`RustWriter`] wrote for the kernel that it is used
+    /// The functions are what [`RustWriter`] wrote for the kernel that they are used
     /// for, and the numbers what it told.
     pub const unsafe fn new(
         run: unsafe fn(&Frame, u32) -> u32,
+        alone: Option<unsafe fn(&Frame, u32) -> u32>,
         context_size: u32,
         numbers: u32,
+        groups_together: u32,
         is_optimized: bool,
     ) -> Self {
-        Self { run, context_size, numbers, is_optimized }
+        Self { run, alone, context_size, numbers, groups_together, is_optimized }
     }
 
     /// Bytes of stack that the function may take. Without optimization each value has a place, and
@@ -51,12 +56,33 @@ impl ProcessorCode {
         self.context_size
     }
 
+    pub(super) const fn groups_together(&self) -> u32 {
+        self.groups_together
+    }
+
     /// # Safety
     ///
     /// As for [`ProcessorProgram::run`](super::ProcessorProgram::run).
     pub(super) unsafe fn run(&self, frame: &Frame, state: u32) -> u32 {
         // SAFETY: passed on to the caller.
         unsafe { (self.run)(frame, state) }
+    }
+
+    /// Whether there is code for [`run_alone`](Self::run_alone).
+    pub(super) const fn runs_alone(&self) -> bool {
+        self.alone.is_some()
+    }
+
+    /// The same without atomic operations.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ProcessorProgram::run_alone`](super::ProcessorProgram::run_alone).
+    pub(super) unsafe fn run_alone(&self, frame: &Frame) {
+        if let Some(alone) = self.alone {
+            // SAFETY: passed on to the caller.
+            unsafe { alone(frame, 0) };
+        }
     }
 }
 

@@ -25,7 +25,7 @@ impl<'a> SPIRVWriter<'a> {
                 self.result(Code::Select, ty, &operands)
             }
             Op::Fma(a, b, c) => self.fma(scalar, *a, *b, *c),
-            Op::Cast(a) => self.cast(self.kernel.scalar(*a), scalar, self.value(*a)),
+            Op::Cast(a) => self.cast_value(scalar, *a),
             Op::Bitcast(a) => self.bitcast(self.kernel.scalar(*a), scalar, self.value(*a)),
             Op::Dot4 { signed, a, b } => self.dot4(*signed, *a, *b),
             Op::Load(address) => self.load(scalar, address),

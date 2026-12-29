@@ -70,13 +70,35 @@ limits:
 | Form | Lanes | When |
 |---|---|---|
 | `Plain` | 1 | LLVM finds the vectors by itself. The code is what a person would write; LLVM narrows numbers to the bytes that are needed, and loads structures with one instruction |
-| `Lanes` | 8 | LLVM gives up: indices from memory, conditions around loads, sums of floats, more than eight comparisons of buffers |
-| `Chains` | 16 | Most operations wait for the one before, so that a single register would leave the processor idle |
+| `Single` | 1 | LLVM gives up (indices from memory, conditions around loads, sums of floats, more than eight comparisons of buffers), and rows would mostly gather what each lane reads from its own place |
+| `Lanes` | 8 | LLVM gives up, and most of the work is computing |
+| `Chains` | 16 | The same, where most operations wait for the one before, or for the round before, so that a single register would leave the processor idle |
 
 Nobody can see how many lanes there are, as such a kernel uses no subgroups. Cranelift finds no
-vectors, so the JIT gets `Lanes` in place of `Plain`. Kernels whose workgroups have a single
-invocation keep one lane in any case. (The JIT writes rows of whole vectors, so it has the shortest
-one there, of four lanes, and uses the first.)
+vectors, so the JIT never gets `Plain`. (It writes rows of whole vectors, so for `Single` it has the
+shortest one, of four lanes, and uses the first.)
+
+`Estimate` (`ir/loops/cost.rs`) tells the last three apart. It adds up instructions for one
+invocation and for a row, and how long a round has to wait for the one before. Before, everything
+that LLVM gives up on got eight lanes. That was three times too slow for sparse matrices and for
+skinning with a matrix from a table on a Ryzen 9 5900XT, which has no fast way to gather a row. The
+numbers in it were found by writing some 30 kernels in all four ways and measuring each. Where it is
+wrong, a kernel is slower, and nothing else. To see whether it is right for a kernel, measure that
+in all forms: let `MachineKernel::of` take another one.
+
+- **Workgroups of a single invocation** used to keep one lane, because a thread may get fewer of
+  them than there are lanes. Now they have two functions: one with an invocation in each lane, and
+  one (`MachineKernel::rest`) for those that are left. Threads take as many workgroups together as
+  there are lanes, if there are enough for all (`Workgroups::part`). The forces between bodies
+  became four to eight times as fast by this, and checksums of pages three to four times.
+- **Rows never end in another workgroup** than they started in, unless a workgroup is one
+  invocation. With 16 lanes for workgroups of 8, all that depends on the workgroup would differ from
+  lane to lane: a vector times a matrix took ten times as long.
+- **16 lanes** are too many for Cranelift on x86-64, whose vectors have 128 bits.
+
+**Divisions.** `DivisionRemover` replaces a division by a number from outside of the loop with a
+multiplication, whose factor is computed there. Kernels often divide by the width of a picture, and
+no processor has an instruction for that in vectors. LLVM does this for constants only.
 
 **Variables of the parts.** When the loop through the invocations is divided, each part gets
 variables of its own (`Divider::rename_variables`). What holds for those in the middle would
@@ -90,13 +112,19 @@ for none past an exchange. Without that, 4096 places that four threads shared to
 five times as long. Sums of lanes that meet at one place are not put together first as those of
 integers are: the result would be rounded differently.
 
-**Sums of integers.** `SumVectorizer` gives the rounds of a loop that adds up integers to 16 lanes.
+**Sums.** `SumVectorizer` gives the rounds of a loop that adds up integers to 16 lanes, and those of
+floats whose order does not matter (`Local::any_order`).
 Cranelift needs that for every such loop. LLVM needs it only for products of bytes (`Dot4`), as it
 does not know that four of them are one instruction. Everything beside such a loop has a single lane
 then. So the JIT takes this way only if the kernel mostly adds up (`SumVectorizer::is_worth_it`):
 with 200 rounds of arithmetic before a sum of 16 numbers, a kernel took four times as long as with 8
 lanes. Where the two ways are equal was measured on an M5, with a sum of 16 and of 64 numbers beside
 1 to 200 rounds.
+
+For floats in any order, `RustWriter` has a better way: it writes these additions as Rust's
+`algebraic_add` (`precompiled/write/order.rs`), so that LLVM makes vectors of the whole loop, also
+if it stores something. Only `min` and `max` still need `SumVectorizer`, as LLVM does not know what
+a NaN does there.
 
 ## What both kinds of machine code do
 
@@ -125,6 +153,10 @@ the function is one subgroup, and each value is a scalar or a row with an elemen
   last of them.
 - **Loaded `bool`s** count by their lowest bit. Shared memory starts with any bytes, and a mask
   whose bits differ would mix two values, or an index with its limit.
+- **Floats with known limits** become integers without a question whether they fit (`Uses::range`).
+  Rust's `as` saturates, for which x86-64 takes a dozen instructions, and LLVM made no vectors of
+  `f32 as u32` at all. `Word::to_u32` says the same in a way that it does. Pictures with floats
+  became three to four times as fast on a Ryzen 9 5900XT.
 - **Unsigned numbers below 2^31** become floats as signed ones (`Uses::is_below_sign`): x86 has an
   instruction for these alone, and takes eight for the others.
 
@@ -180,9 +212,9 @@ only used for matrix tiles, which are chosen at run time.
 
 ### Halves
 
-Halves are held as `f32`, and rounded when they are stored or converted: with F16C, or with integer
-arithmetic that gives the same. `f64` becomes `f16` by way of an `f32` whose last bit remembers that
-something was lost (rounding to odd). Without that the value would be rounded twice
+Halves are held as `f32`, and rounded when they are stored or converted: with F16C, with NEON, or
+with integer arithmetic that gives the same. `f64` becomes `f16` by way of an `f32` whose last bit
+remembers that something was lost (rounding to odd). Without that the value would be rounded twice
 (`Half::round_double`).
 
 ### Time for compiling
@@ -321,6 +353,30 @@ Dispatches of a single workgroup have nothing to share. `Executor::run_single_gr
 shares a run of them that do not depend on each other: it measures the first four, and asks for help
 with the rest by the same threshold (`Workgroups::WORTH`). All helpers leave before the next
 barrier.
+
+### Counting
+
+A kernel for a histogram adds 1 to an element of a small buffer for each invocation. With all
+threads that took 27 times as long as with one of them on an M5: each addition takes the memory from
+the thread that had it last. `Tally` finds the buffers that a kernel only adds to, or changes in
+another way whose order does not matter, without a look at what was there. Each thread then gets a
+table in place of the buffer (`Workgroups::with_frame` writes its address into a copy of the
+argument block), and adds it to the buffer when no work is left. 4 MiB take 0.23 ms instead of 66
+like this.
+
+- As nobody else reaches the table, the kernel needs no atomic operations. `MachineKernel::alone` is
+  a second version without them, which goes through invocations one after the other: two lanes may
+  meet at one place. It is four times as fast on a Ryzen 9 5900XT, so one thread alone uses it as
+  well.
+- The table pays from some invocations for each element on, and as long as it fits into a cache
+  (`Tally::WORTH`, `MOST_BYTES`).
+- Nothing else in the argument block may lead to the same memory, which is asked for each dispatch
+  (`Tally::worthwhile`). A kernel with pointers has no tallies, as these may lead anywhere.
+- Others may count in the same buffer at the same time, on another queue: the table is added with
+  atomic operations.
+
+An algorithm `Histogram` in `mibri::algorithm` was considered. It would have helped only those who
+know it, and not the kernels that add to a few buffers beside their other work.
 
 ### Waiting for work
 

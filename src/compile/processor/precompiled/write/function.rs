@@ -47,6 +47,7 @@ impl LaneFunction {
             Self::Convert { from: "u32", to: "f32" } => "u32_to_f32",
             Self::Convert { from: "f32", to: "i32" } => "f32_to_i32",
             Self::Convert { from: "f32", to: "u32" } => "f32_to_u32",
+            Self::Named("Word::to_i32_unchecked") => "f32_to_i32_unchecked",
             Self::Named("Half::round") => "round_to_halves",
             Self::Named("Half::to_word") => "f32_to_halves",
             Self::Named("Half::from_word") => "halves_to_f32",

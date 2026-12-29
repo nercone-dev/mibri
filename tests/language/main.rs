@@ -10,6 +10,7 @@ mod functions;
 mod structures;
 mod subgroups;
 mod syntax;
+mod tallies;
 
 use common::Devices;
 use mibri::prelude::*;

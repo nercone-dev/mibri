@@ -1,5 +1,6 @@
 //! How the loop through the invocations of a kernel is best written.
 
+use super::cost::{Cost, Estimate};
 use super::middle::MiddleFinder;
 use super::{Loop, Values};
 use crate::ir::*;
@@ -10,6 +11,9 @@ use std::collections::HashMap;
 pub(crate) enum Form {
     /// As it is: compilers find the vectors.
     Plain,
+    /// As it is, one invocation after the other: there are no vectors, or rows of invocations would
+    /// mostly be busy with putting together what each reads from a place of its own.
+    Single,
     /// With an invocation in each lane of a vector.
     Lanes,
     /// The same with many lanes, as most operations wait for the one before.
@@ -17,17 +21,36 @@ pub(crate) enum Form {
 }
 
 impl Form {
-    /// What suits a loop through invocations: whether a compiler makes vectors of it, or of the
-    /// loops inside of it, that are better than a vector with one invocation in each lane.
-    pub(super) fn of(values: &Values, invocations: &Loop<'_>) -> Self {
-        let is_loop = |s: &Statement| matches!(s, Statement::For { .. } | Statement::While { .. });
-        let has_loops = invocations.body.iter().any(|s| s.contains(&is_loop));
+    /// How many times as fast lanes have to be by the [`Estimate`], which is none too precise.
+    const GAIN: f64 = 1.5;
+
+    /// Whether a compiler makes vectors of a loop through invocations, or of the loops inside of
+    /// it, that are better than a vector with one invocation in each lane.
+    pub(super) fn is_plain(values: &Values, locals: &[Local], invocations: &Loop<'_>) -> bool {
+        let has_loops = invocations.body.iter().any(Survey::has_loop);
+        let mut survey = Survey::new(values, locals, invocations, has_loops);
+        survey.block(invocations.body, None);
+        (has_loops || !Self::is_chain(values, invocations.body)) && survey.finds_vectors()
+    }
+
+    /// What suits a loop through invocations of which the compiler makes no vectors. `finds_vectors`
+    /// says whether it does of others.
+    pub(super) fn without_vectors(
+        values: &Values,
+        locals: &[Local],
+        invocations: &Loop<'_>,
+        finds_vectors: bool,
+    ) -> Self {
+        let has_loops = invocations.body.iter().any(Survey::has_loop);
         if !has_loops && Self::is_chain(values, invocations.body) {
             return Self::Chains;
         }
-        let mut survey = Survey::new(values, invocations, has_loops);
-        survey.block(invocations.body, None);
-        if survey.finds_vectors() { Self::Plain } else { Self::Lanes }
+        match Estimate::of(values, locals, invocations, finds_vectors) {
+            (Cost { single, lanes }, _) if lanes * Self::GAIN >= single => Self::Single,
+            // (More lanes than Cranelift has registers for on x86-64 would be kept in memory.)
+            (_, true) if finds_vectors || cfg!(target_arch = "aarch64") => Self::Chains,
+            _ => Self::Lanes,
+        }
     }
 
     /// Whether most operations of a long block need the result of the one before. A processor
@@ -68,8 +91,9 @@ impl Form {
 
 /// Looks for what keeps a compiler from making vectors of a loop through invocations, and if
 /// there are loops inside of it, for the direction in which memory is read.
-struct Survey<'a> {
+pub(super) struct Survey<'a> {
     values: &'a Values,
+    locals: &'a [Local],
     invocations: &'a Loop<'a>,
     has_loops: bool,
     is_refused: bool,
@@ -86,9 +110,20 @@ impl<'a> Survey<'a> {
     /// vectors. LLVM gives up when there are more than these.
     const COMPARISONS: usize = 8;
 
-    fn new(values: &'a Values, invocations: &'a Loop<'a>, has_loops: bool) -> Self {
+    pub(super) fn new(values: &'a Values, locals: &'a [Local], invocations: &'a Loop<'a>, has_loops: bool) -> Self {
         let (read, written) = (Vec::new(), Vec::new());
-        Self { values, invocations, has_loops, is_refused: false, along: 0, across: 0, read, written }
+        Self { values, locals, invocations, has_loops, is_refused: false, along: 0, across: 0, read, written }
+    }
+
+    /// Whether a statement is a loop or has one in it.
+    pub(super) fn has_loop(statement: &Statement) -> bool {
+        statement.contains(&|s| matches!(s, Statement::For { .. } | Statement::While { .. }))
+    }
+
+    /// Whether the compiler makes vectors of the loops that were looked at, whatever would be
+    /// better.
+    pub(super) fn is_vector_along(&self) -> bool {
+        self.along > 0 && !self.is_refused
     }
 
     fn finds_vectors(&self) -> bool {
@@ -106,7 +141,7 @@ impl<'a> Survey<'a> {
 
     /// Goes through a block. `innermost` is the loop around it inside of the one through the
     /// invocations.
-    fn block(&mut self, block: &Block, innermost: Option<&Loop<'_>>) {
+    pub(super) fn block(&mut self, block: &[Statement], innermost: Option<&Loop<'_>>) {
         for statement in block {
             match statement {
                 Statement::Let(id, Op::Load(address)) => {
@@ -134,6 +169,7 @@ impl<'a> Survey<'a> {
                     self.block(otherwise, innermost);
                 }
                 Statement::For { index, start, end, body } => {
+                    self.is_refused |= Carried::is_in(body);
                     let ends = [*start, *end];
                     self.is_refused |= !ends.into_iter().all(|id| self.invocations.is_fixed(self.values, id));
                     self.block(body, Some(&Loop::new(*index, ends, body)));
@@ -148,8 +184,8 @@ impl<'a> Survey<'a> {
         let scalar = self.values.scalar(id);
         match op {
             Op::Atomic { .. } | Op::CompareExchange { .. } | Op::LoadLocal { index: Some(_), .. } => true,
-            // (A sum of floats has an order, which has to be kept.)
-            Op::LoadLocal { .. } => is_in_loop && scalar.is_float(),
+            // (A sum of floats has an order, which has to be kept unless the kernel says otherwise.)
+            Op::LoadLocal { id, .. } => is_in_loop && scalar.is_float() && !self.locals[id.0 as usize].any_order,
             Op::Unary(op, _) => op.is_transcendental(),
             Op::Binary(BinaryOp::Atan2, ..) => true,
             Op::Binary(BinaryOp::Rem, ..) if scalar.is_float() => true,
@@ -191,5 +227,81 @@ impl<'a> Survey<'a> {
     fn elements(address: &Address, size: u32, step: i32) -> i64 {
         let bytes = step as i64 * address.stride as i64;
         if bytes % size as i64 == 0 { bytes / size as i64 } else { i64::MAX }
+    }
+}
+
+/// How a value depends on what a variable held at the start of a round.
+#[derive(Clone, Copy, PartialEq)]
+enum Carried {
+    No,
+    /// It is that and something added to it: compilers know how to do many rounds at once then.
+    Sum,
+    /// In another way, so that each round has to wait for the one before.
+    Yes,
+}
+
+impl Carried {
+    /// Whether a loop has a variable whose rounds have to wait for each other.
+    fn is_in(body: &Block) -> bool {
+        let mut variables = Vec::new();
+        Statement::walk(body, &mut |statement| {
+            if let Statement::StoreLocal { id, index: None, .. } = statement
+                && !variables.contains(id)
+            {
+                variables.push(*id);
+            }
+        });
+        variables.into_iter().any(|variable| Self::has_chain(body, variable))
+    }
+
+    /// Whether what is written to a variable depends on what it held before in another way than a sum.
+    fn has_chain(body: &Block, variable: LocalID) -> bool {
+        // The values that depend on it, in the order in which they are computed.
+        let mut known: HashMap<ValueID, Self> = HashMap::new();
+        let mut has_chain = false;
+        Statement::walk(body, &mut |statement| match statement {
+            Statement::Let(id, Op::LoadLocal { id: local, index: None }) if *local == variable => {
+                known.insert(*id, Self::Sum);
+            }
+            Statement::Let(id, op) => {
+                let carried = Self::of(op, &known);
+                if carried != Self::No {
+                    known.insert(*id, carried);
+                }
+            }
+            Statement::StoreLocal { id, index: None, value } if *id == variable => {
+                has_chain |= known.get(value) == Some(&Self::Yes);
+            }
+            _ => {}
+        });
+        has_chain
+    }
+
+    fn of(op: &Op, known: &HashMap<ValueID, Self>) -> Self {
+        let mut parts = [Self::No; 3];
+        let (mut count, mut depends) = (0, false);
+        let mut operands = *op;
+        operands.operands(&mut |id| {
+            let part = known.get(id).copied().unwrap_or(Self::No);
+            depends |= part != Self::No;
+            if let Some(slot) = parts.get_mut(count) {
+                *slot = part;
+            }
+            count += 1;
+        });
+        let is_sum = match op {
+            Op::Binary(BinaryOp::Sub, ..) => parts[..2] == [Self::Sum, Self::No],
+            Op::Binary(op, ..) => {
+                !matches!(op, BinaryOp::Div | BinaryOp::Rem | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Atan2)
+                    && matches!(parts[..2], [Self::Sum, Self::No] | [Self::No, Self::Sum])
+            }
+            Op::Fma(..) => parts == [Self::No, Self::No, Self::Sum],
+            _ => false,
+        };
+        match (is_sum, depends) {
+            (true, _) => Self::Sum,
+            (_, false) => Self::No,
+            _ => Self::Yes,
+        }
     }
 }

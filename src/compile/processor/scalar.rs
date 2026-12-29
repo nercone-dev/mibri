@@ -79,6 +79,11 @@ pub trait Float: Number {
     fn rsqrt(a: Self) -> Self;
     /// `a * b + c`, rounded once.
     fn fma(a: Self, b: Self, c: Self) -> Self;
+    /// Sums that the compiler may put into another order, and those of products.
+    fn add_freely(a: Self, b: Self) -> Self;
+    fn sub_freely(a: Self, b: Self) -> Self;
+    fn mul_freely(a: Self, b: Self) -> Self;
+    fn fma_freely(a: Self, b: Self, c: Self) -> Self;
 }
 
 /// Converts as Rust's `as` does.
@@ -114,7 +119,29 @@ macro_rules! casts_to_all {
     };
 }
 
-casts_to_all!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
+casts_to_all!(i8, u8, i16, u16, i32, u32, i64, u64, f64);
+casts!(f32 => i8, i16, i32, i64, u64, f32, f64);
+
+/// Floats as numbers without a sign. Compilers make no vectors of Rust's `as` for x86, which has no
+/// such instruction, but of these.
+macro_rules! casts_without_sign {
+    ($($to:ty: $function:ident),*) => {
+        $(
+            impl Convert<$to> for f32 {
+                #[inline(always)]
+                fn convert(self) -> $to {
+                    if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+                        Word::$function(self)
+                    } else {
+                        self as $to
+                    }
+                }
+            }
+        )*
+    };
+}
+
+casts_without_sign!(u8: to_u8, u16: to_u16, u32: to_u32);
 
 macro_rules! same_size {
     ($($from:ty => $($to:ty),*;)*) => {
@@ -219,6 +246,10 @@ macro_rules! floats {
                     sqrt(a) => a.sqrt();
                     rsqrt(a) => 1.0 / a.sqrt();
                     fma(a, b, c) => a.mul_add(b, c);
+                    add_freely(a, b) => a.algebraic_add(b);
+                    sub_freely(a, b) => a.algebraic_sub(b);
+                    mul_freely(a, b) => a.algebraic_mul(b);
+                    fma_freely(a, b, c) => a.algebraic_mul(b).algebraic_add(c);
                 }
             }
         )*
@@ -240,6 +271,54 @@ impl Word {
     #[inline(always)]
     pub fn mul_high_unsigned(a: u32, b: u32) -> u32 {
         ((a as u64 * b as u64) >> 32) as u32
+    }
+
+    /// Without its fraction, as an integer.
+    ///
+    /// # Safety
+    ///
+    /// It has to be one of the type then.
+    #[inline(always)]
+    pub unsafe fn to_i32_unchecked(a: f32) -> i32 {
+        // SAFETY: passed on to the caller.
+        unsafe { a.to_int_unchecked() }
+    }
+
+    /// The same as `a as u8`.
+    #[inline(always)]
+    pub fn to_u8(a: f32) -> u8 {
+        Self::to_u32_below(a, 255.0) as u8
+    }
+
+    /// The same as `a as u16`.
+    #[inline(always)]
+    pub fn to_u16(a: f32) -> u16 {
+        Self::to_u32_below(a, 65535.0) as u16
+    }
+
+    /// The number or the nearest one from zero to `most`, which is below 2^31.
+    #[inline(always)]
+    fn to_u32_below(a: f32, most: f32) -> i32 {
+        // (A NaN is not above zero.)
+        let a = if a > 0.0 { a } else { 0.0 };
+        let a = if a < most { a } else { most };
+        // SAFETY: it is from zero to `most`.
+        unsafe { Self::to_i32_unchecked(a) }
+    }
+
+    /// The same as `a as u32`.
+    #[inline(always)]
+    pub fn to_u32(a: f32) -> u32 {
+        const HALF: f32 = 2147483648.0;
+        let a = if a > 0.0 { a } else { 0.0 };
+        let is_high = a >= HALF;
+        let low = if is_high { a - HALF } else { a };
+        // (What is too large is no number of 32 bits even so.)
+        let low = if low < HALF { low } else { 0.0 };
+        // SAFETY: it is from zero to 2^31, which is left out.
+        let low = unsafe { Self::to_i32_unchecked(low) } as u32;
+        let number = if is_high { low | 0x8000_0000 } else { low };
+        if a >= 2.0 * HALF { u32::MAX } else { number }
     }
 
     /// The dot product of four bytes with a sign.
@@ -293,5 +372,25 @@ impl Word {
     #[inline(always)]
     pub fn atan2(a: f32, b: f32) -> f32 {
         a.atan2(b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Word;
+
+    /// Rust's `as` says what is right.
+    #[test]
+    fn floats_become_the_same_integers_as_in_rust() {
+        let edges = [0.0f32, 0.5, 1.0, 127.5, 255.0, 255.5, 256.0, 65535.0, 65536.0, 2147483648.0, 4294967296.0];
+        let near = edges.into_iter().flat_map(|edge| [edge.next_down(), edge, edge.next_up()]);
+        let special = [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN_POSITIVE, 3e9, 1e10];
+        // (All exponents, with some digits each.)
+        let others = (0..=u32::MAX >> 14).map(|bits| f32::from_bits(bits << 14 | bits & 0x3fff));
+        for number in near.chain(special).chain(others).flat_map(|number| [number, -number]) {
+            assert_eq!(Word::to_u8(number), number as u8, "{number}");
+            assert_eq!(Word::to_u16(number), number as u16, "{number}");
+            assert_eq!(Word::to_u32(number), number as u32, "{number}");
+        }
     }
 }

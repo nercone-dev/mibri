@@ -8,7 +8,9 @@
 mod common;
 mod indices;
 mod nests;
+mod proofs;
 mod ranges;
+mod sums;
 mod workgroups;
 
 use common::Devices;

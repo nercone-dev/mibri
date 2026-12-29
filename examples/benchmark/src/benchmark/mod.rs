@@ -4,6 +4,7 @@
 //! directory, so it is `mod.rs`: Rust looks for the parts in the same place for both then.)
 
 mod basics;
+mod handwritten;
 mod matrices;
 mod overhead;
 mod plans;
@@ -16,13 +17,15 @@ use std::time::Instant;
 
 pub struct Benchmark {
     pub device: Device,
+    /// The same with a single thread, if it is a processor.
+    pub alone: Device,
     /// Whether nothing is measured, and everything done once.
     pub is_rehearsal: bool,
 }
 
 impl Benchmark {
     /// What can be asked for by name, in the order of a full run.
-    const PARTS: [(&str, fn(&Self) -> Result<()>); 7] = [
+    const PARTS: [(&str, fn(&Self) -> Result<()>); 8] = [
         ("basics", Self::basics),
         ("workloads", Self::workloads),
         ("video", Self::video),
@@ -30,6 +33,7 @@ impl Benchmark {
         ("overhead", Self::overhead),
         ("plans", Self::plans),
         ("triangles", Self::triangles),
+        ("handwritten", Self::handwritten),
     ];
     /// How often alternatives are measured for their latency, and how often they run before.
     const ROUNDS: usize = 101;

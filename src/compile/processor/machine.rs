@@ -5,17 +5,21 @@
 //!
 //! - Invocations that need nothing of each other are not called one subgroup at a time. One
 //!   run goes through all workgroups of a row ([`Joiner`]).
+//! - Divisions by what stays the same in a loop become multiplications ([`DivisionRemover`]).
 //! - Loops, this one among them, are divided, so that most of their rounds have nothing to ask
 //!   ([`Divider`]).
 //! - Loops that add up integers give a round to each lane where the compiler that comes next
 //!   would not find these vectors ([`SumVectorizer`]).
 
+mod divisions;
 mod joiner;
 mod sums;
 
 use super::analysis::{Divergence, Shape};
-use crate::ir::loops::{Divider, Form};
+use super::tallies::Tally;
+use crate::ir::loops::{Divided, Divider, Form};
 use crate::ir::*;
+use divisions::DivisionRemover;
 use joiner::Joiner;
 use sums::SumVectorizer;
 
@@ -25,6 +29,9 @@ pub(super) struct MachineKernel {
     /// Lanes that a subgroup has now. One where the compiler finds vectors in a loop over
     /// invocations by itself.
     pub(super) lanes: u32,
+    /// The same for the workgroups that are left when all lanes have had one of their own: then
+    /// this kernel only runs for multiples of so many workgroups.
+    pub(super) rest: Option<Box<MachineKernel>>,
 }
 
 impl MachineKernel {
@@ -43,29 +50,57 @@ impl MachineKernel {
     /// that comes next makes vectors of plain loops.
     pub(super) fn of(kernel: &Kernel, lanes: u32, finds_vectors: bool) -> Self {
         if !Self::joins_groups(kernel) {
-            return Self { kernel: Self::divide(kernel.clone(), lanes, false).0, lanes };
+            return Self {
+                kernel: Self::divide(kernel.clone(), lanes, false, finds_vectors).kernel,
+                lanes,
+                rest: None,
+            };
         }
-        let (single, form) = Self::divide(Joiner::join(kernel, 1, Joiner::together(kernel)), 1, true);
-        let is_plain = form == Form::Plain || kernel.workgroup[0] == 1;
-        // Compilers know no products of four bytes that they could make of plain code.
-        let has_products = single.uses(&|op| matches!(op, Op::Dot4 { .. }));
-        // (Everything else in the kernel gets a single lane then. A compiler that finds vectors has
-        // no other way for these products.)
-        if is_plain
-            && (if finds_vectors { has_products } else { SumVectorizer::is_worth_it(kernel) })
-            && let Some(kernel) = SumVectorizer::run(&single)
-        {
-            return Self { kernel, lanes: SumVectorizer::LANES };
+        let together = Joiner::join(kernel, 1, Joiner::together(kernel));
+        let Divided { kernel: single, form, is_plain } = Self::divide(together, 1, true, finds_vectors);
+        // Sums that the compiler makes no vectors of are added up in lanes. (Everything else in the
+        // kernel gets a single lane then.)
+        let is_worth_it = if finds_vectors {
+            is_plain && SumVectorizer::is_needed(&single)
+        } else {
+            form == Form::Single || is_plain && SumVectorizer::is_worth_it(kernel)
+        };
+        if is_worth_it && let Some(kernel) = SumVectorizer::run(&single) {
+            return Self { kernel, lanes: SumVectorizer::LANES, rest: None };
         }
-        if finds_vectors && is_plain {
-            return Self { kernel: single, lanes: 1 };
+        if matches!(form, Form::Plain | Form::Single) {
+            return Self::single(single, finds_vectors);
         }
-        // Nobody sees how many lanes there are.
-        let lanes = if form == Form::Chains { lanes.max(Self::LANES_FOR_CHAINS) } else { lanes };
-        // A workgroup of one invocation is one that keeps a processor busy: lanes do not share it,
-        // and there are as few as a row can have.
-        let (sharing, lanes) = if kernel.workgroup[0] == 1 { (1, Self::LEAST_LANES) } else { (lanes, lanes) };
-        Self { kernel: Self::divide(Joiner::join(kernel, sharing, 1), lanes, true).0, lanes }
+        // Nobody sees how many lanes there are. But in rows that end in another workgroup than they
+        // started in, all that depends on the workgroup would differ from lane to lane.
+        let more = lanes.max(Self::LANES_FOR_CHAINS);
+        let has_whole_rows = kernel.workgroup[0] == 1 || kernel.workgroup[0].is_multiple_of(more);
+        let lanes = if form == Form::Chains && has_whole_rows { more } else { lanes };
+        let rows = Self::divide(Joiner::join(kernel, lanes, 1), lanes, true, finds_vectors).kernel;
+        // A workgroup of one invocation is one that keeps a processor busy, so there may be fewer of
+        // them than lanes.
+        let rest = (kernel.workgroup[0] == 1).then(|| Box::new(Self::single(single, finds_vectors)));
+        Self { kernel: rows, lanes, rest }
+    }
+
+    /// The kernel for a thread that has the memory of all of its [tallies](Tally) for itself: it changes
+    /// them without atomic operations, one invocation after the other. `None` if there are other ones.
+    pub(super) fn alone(kernel: &Kernel, finds_vectors: bool) -> Option<Self> {
+        let kernel = Tally::without_atomics(kernel).filter(Self::joins_groups)?;
+        let together = Joiner::join(&kernel, 1, Joiner::together(&kernel));
+        Some(Self::single(Self::divide(together, 1, true, finds_vectors).kernel, finds_vectors))
+    }
+
+    /// A kernel that goes through invocations one after the other.
+    fn single(kernel: Kernel, finds_vectors: bool) -> Self {
+        // (Without vectors there are as few lanes as a row can have, which all do the same.)
+        let lanes = if finds_vectors { 1 } else { Self::LEAST_LANES };
+        Self { kernel, lanes, rest: None }
+    }
+
+    /// Workgroups that make the best use of the lanes, if they are taken together.
+    pub(super) fn groups_together(&self) -> u32 {
+        if self.rest.is_some() { self.lanes } else { 1 }
     }
 
     /// A kernel for the interpreter whose lanes go through all invocations of a row of
@@ -115,11 +150,12 @@ impl MachineKernel {
     }
 
     /// [`Divider::run`] with what is known about the lanes.
-    fn divide(kernel: Kernel, lanes: u32, is_joined: bool) -> (Kernel, Form) {
+    fn divide(mut kernel: Kernel, lanes: u32, is_joined: bool, finds_vectors: bool) -> Divided {
+        DivisionRemover::run(&mut kernel);
         let divergence = Divergence::of(&kernel, lanes);
         let varying = (0..kernel.values.len() as u32).map(|id| divergence.shape(ValueID(id)) != Shape::Uniform);
         let varying = varying.collect();
-        Divider::run(kernel, varying, lanes, is_joined)
+        Divider::run(kernel, varying, lanes, is_joined, finds_vectors)
     }
 }
 

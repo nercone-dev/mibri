@@ -1,10 +1,12 @@
-//! Loops that add up integers, with a round in each lane.
+//! Loops that add up numbers whose order does not matter, with a round in each lane.
+//!
+//! These are integers, and floats of which the kernel says so ([`Local::any_order`]).
 
 use crate::ir::loops::{Divider, Values};
 use crate::ir::*;
 use std::collections::{HashMap, HashSet};
 
-/// Gives the rounds of loops that add up integers to lanes, in a kernel that has only one.
+/// Gives the rounds of loops that add up numbers to lanes, in a kernel that has only one.
 /// Everything else is the same in all lanes, and done once.
 pub struct SumVectorizer {
     values: Values,
@@ -17,12 +19,12 @@ pub struct SumVectorizer {
 /// How much a kernel does, in statements that run.
 #[derive(Clone, Copy, Default)]
 struct Work {
-    /// In loops that add up integers.
+    /// In loops that add up numbers.
     summing: u64,
     other: u64,
 }
 
-/// What a loop adds up: the variable, and how.
+/// What a loop adds up: the variable, and how two sums become one.
 struct Sum {
     id: LocalID,
     op: BinaryOp,
@@ -32,7 +34,7 @@ struct Sum {
     after: ValueID,
 }
 
-/// A loop that adds up integers.
+/// A loop that adds up numbers.
 struct SumLoop<'a> {
     index: ValueID,
     start: ValueID,
@@ -54,6 +56,7 @@ impl Sum {
             BinaryOp::And => SubgroupOp::And,
             BinaryOp::Or => SubgroupOp::Or,
             BinaryOp::Xor => SubgroupOp::Xor,
+            BinaryOp::Mul => SubgroupOp::Mul,
             _ => SubgroupOp::Add,
         }
     }
@@ -75,7 +78,19 @@ impl SumVectorizer {
         Self { values, locals: kernel.locals.clone(), has_changed: false, takes_any_load }
     }
 
-    /// Whether a kernel, before its loops were divided, mostly adds up integers in loops.
+    /// Whether a kernel has sums that no compiler makes vectors of by itself: of products of four
+    /// bytes, for which it knows no instruction, and the largest or smallest of floats, among which
+    /// may be a NaN.
+    pub fn is_needed(kernel: &Kernel) -> bool {
+        let has_products = kernel.uses(&|op| matches!(op, Op::Dot4 { .. }));
+        let is_extreme = |op: &Op| match op {
+            Op::Binary(BinaryOp::Min | BinaryOp::Max, a, _) => kernel.scalar(*a) == Scalar::F32,
+            _ => false,
+        };
+        has_products || kernel.locals.iter().any(|local| local.any_order) && kernel.uses(&is_extreme)
+    }
+
+    /// Whether a kernel, before its loops were divided, mostly adds up numbers in loops.
     pub fn is_worth_it(kernel: &Kernel) -> bool {
         let Work { summing, other } = Self::of(kernel, true).work(&kernel.body);
         summing >= other.saturating_mul(Self::WORTH)
@@ -220,11 +235,20 @@ impl SumVectorizer {
 
     /// The sum that a variable becomes, if it is one whose parts can be added in any order.
     fn sum(&self, id: LocalID, before: ValueID, after: ValueID) -> Option<Sum> {
-        let Some(Op::Binary(op, a, b)) = self.values.definition(after) else { return None };
-        let has_any_order =
-            matches!(op, BinaryOp::Add | BinaryOp::Min | BinaryOp::Max | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor);
-        let is_word = matches!(self.values.scalar(after), Scalar::U32 | Scalar::I32);
-        (has_any_order && is_word && (a == before) != (b == before)).then_some(Sum { id, op, before, after })
+        let scalar = self.values.scalar(after);
+        let has_any_order = scalar.is_integer32() || scalar == Scalar::F32 && self.locals[id.0 as usize].any_order;
+        let op = match self.values.definition(after)? {
+            Op::Binary(BinaryOp::Sub, a, b) if a == before && b != before => BinaryOp::Add,
+            Op::Binary(op, a, b) if (a == before) != (b == before) => op,
+            Op::Fma(a, b, c) if c == before && a != before && b != before => BinaryOp::Add,
+            _ => return None,
+        };
+        let is_known = match op {
+            BinaryOp::Add | BinaryOp::Mul | BinaryOp::Min | BinaryOp::Max => true,
+            BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => scalar.is_integer(),
+            _ => false,
+        };
+        (has_any_order && is_known).then_some(Sum { id, op, before, after })
     }
 
     /// By how much numbers of 64 bits grow from one round to the next, as far as that is always
@@ -241,6 +265,7 @@ impl SumVectorizer {
                 Op::Constant(_) => Some(0),
                 Op::Cast(a) if a == index => Some(1),
                 Op::Binary(BinaryOp::Add, a, b) => of(a).zip(of(b)).and_then(|(a, b)| a.checked_add(b)),
+                Op::Binary(BinaryOp::Sub, a, b) => of(a).zip(of(b)).and_then(|(a, b)| a.checked_sub(b)),
                 Op::Binary(BinaryOp::Mul, a, by) => {
                     let by = self.values.constant_of(by).map(|by| by.bits as i64);
                     of(a).zip(by).and_then(|(a, by)| a.checked_mul(by))
@@ -269,7 +294,7 @@ impl SumVectorizer {
         let mut parts = Vec::new();
         for sum in &old.sums {
             let scalar = v.scalar(sum.after);
-            self.locals.push(Local { scalar, length: None });
+            self.locals.push(Local::variable(scalar));
             let part = LocalID(self.locals.len() as u32 - 1);
             let value = v.emit(out, scalar, Op::Constant(sum.reduction().identity(scalar)));
             out.push(Statement::StoreLocal { id: part, index: None, value });

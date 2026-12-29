@@ -12,7 +12,9 @@ fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=src/benchmark");
     let mut precompiler = Precompiler::for_build_script()?;
     for profile in precompiler.processors()? {
-        precompiler.record(profile, |device| Benchmark { device: device.clone(), is_rehearsal: true }.run())?;
+        precompiler.record(profile, |device| {
+            Benchmark { device: device.clone(), alone: device.clone(), is_rehearsal: true }.run()
+        })?;
     }
     precompiler.finish()
 }

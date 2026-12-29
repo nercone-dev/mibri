@@ -24,6 +24,7 @@ impl<'a> Nest<'a> {
         let ranges = vec![(outermost.index, outermost.ends)];
         let mut nest = Self { outermost, ranges, indices: Vec::new() };
         let is_told = nest.block(values, outermost.body);
+        nest.keep_extremes(values);
         (is_told && nest.indices.iter().any(|index| index.bound.is_some())).then_some(nest)
     }
 
@@ -56,6 +57,42 @@ impl<'a> Nest<'a> {
         })
     }
 
+    /// Of indices that only differ by constants, keeps the least and the largest: if these are inside,
+    /// so are those between them.
+    fn keep_extremes(&mut self, values: &Values) {
+        // The indices with the least and the largest constant, for each number and bound.
+        let mut kept: Vec<[(Index, i64); 2]> = Vec::new();
+        let mut places: HashMap<(ValueID, Option<ValueID>), usize> = HashMap::new();
+        for index in std::mem::take(&mut self.indices) {
+            // (Only sums from inside of the nest are computed with 64 bits later. Those from outside have
+            // wrapped already, if they do.)
+            let (base, constant) = values.split(index.value, &|id| self.outermost.is_fixed(values, id));
+            let new = (index, constant);
+            let place = *places.entry((base, index.bound)).or_insert_with(|| {
+                kept.push([new; 2]);
+                kept.len() - 1
+            });
+            let [least, most] = &mut kept[place];
+            // (Numbers further apart could be on both sides of where they wrap.)
+            if constant.max(most.1) - constant.min(least.1) >= 1 << 31 {
+                kept.push([new; 2]);
+                continue;
+            }
+            if constant < least.1 {
+                *least = new;
+            }
+            if constant > most.1 {
+                *most = new;
+            }
+        }
+        for [least, most] in kept {
+            self.indices.push(least.0);
+            if most.0 != least.0 {
+                self.indices.push(most.0);
+            }
+        }
+    }
+
     /// Where the loop with this number starts and ends, if it is one of the nest.
     pub(super) fn range(&self, index: ValueID) -> Option<[ValueID; 2]> {
         self.ranges.iter().find(|(id, _)| *id == index).map(|(_, range)| *range)
@@ -78,9 +115,17 @@ impl<'a> Nest<'a> {
             Some(Op::Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, a, b)) => {
                 self.has_span_within(values, a, left) && self.has_span_within(values, b, left)
             }
-            Some(Op::Binary(BinaryOp::Shl, a, b)) => {
+            Some(Op::Binary(BinaryOp::Min | BinaryOp::Max | BinaryOp::Rem, a, b) | Op::Select(_, a, b)) => {
+                self.has_span_within(values, a, left) && self.has_span_within(values, b, left)
+            }
+            Some(Op::Binary(BinaryOp::Shl | BinaryOp::Shr, a, b)) => {
                 self.has_span_within(values, a, left) && values.constant_of(b).is_some()
             }
+            Some(Op::Binary(BinaryOp::Div, a, b)) => {
+                let divisor = values.constant_of(b).and_then(Constant::as_integer);
+                self.has_span_within(values, a, left) && divisor.is_some_and(|divisor| divisor > 0)
+            }
+            Some(Op::Binary(BinaryOp::And, a, b)) => [a, b].into_iter().any(|id| values.constant_of(id).is_some()),
             Some(Op::Cast(a) | Op::Bitcast(a)) => self.has_span_within(values, a, left),
             _ => false,
         }
@@ -133,7 +178,7 @@ enum Length {
 
 impl Divider {
     /// Rounds from which on it pays for a GPU to ask before a loop and not in it.
-    pub(super) const LONG: u32 = 32;
+    pub(super) const LONG: u32 = 12;
     /// Statements for the span of an index, about.
     const PER_INDEX: usize = 16;
 
@@ -151,9 +196,9 @@ impl Divider {
         if length == Length::Short || growth > self.room {
             return false;
         }
-        self.room -= growth;
         let mut question = Block::new();
         let Some(mut are_inside) = Spans::are_inside(&mut self.values, &nest, &mut question) else { return false };
+        self.room -= growth;
         if let Length::LongIf(is_long) = length {
             are_inside = self.ask_if(is_long, question, are_inside, out);
         } else {
@@ -171,7 +216,7 @@ impl Divider {
     /// Computes the `answer` to a question only if a condition holds, and takes `false` for it
     /// otherwise.
     fn ask_if(&mut self, condition: ValueID, mut question: Block, answer: ValueID, out: &mut Block) -> ValueID {
-        self.locals.push(Local { scalar: Scalar::Bool, length: None });
+        self.locals.push(Local::variable(Scalar::Bool));
         let id = LocalID(self.locals.len() as u32 - 1);
         let no = self.values.bool(out, false);
         out.push(Statement::StoreLocal { id, index: None, value: no });
@@ -210,7 +255,7 @@ impl Divider {
 
 /// Computes the indices in the copy of a nest with 64 bits, so that compilers see how far the
 /// rounds are apart.
-struct Widener<'a> {
+pub(super) struct Widener<'a> {
     values: &'a mut Values,
     /// The numbers of the loops.
     loops: HashSet<ValueID>,
@@ -219,6 +264,17 @@ struct Widener<'a> {
 }
 
 impl Widener<'_> {
+    /// Whether the result of an operation inside of the copy is computed anew, from its operands with 64
+    /// bits. Those of others are taken as they are, with a sign ([`Spans`] relies on both).
+    pub(super) fn follows(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl, ..)
+                | Op::Cast(_)
+                | Op::Bitcast(_)
+        )
+    }
+
     fn block(&mut self, block: &mut Block) {
         for mut statement in std::mem::take(block) {
             if let Statement::Let(_, Op::Load(address)) | Statement::Store { address, .. } = &mut statement {
@@ -239,7 +295,7 @@ impl Widener<'_> {
         if self.loops.contains(&id) {
             return self.values.cast(out, id, Scalar::U64);
         }
-        if self.copied.contains(&id) {
+        if self.copied.contains(&id) && self.values.definition(id).is_some_and(|op| Self::follows(&op)) {
             match self.values.definition(id) {
                 Some(Op::Binary(op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), a, b)) => {
                     let [a, b] = [a, b].map(|id| self.widen(id, out));

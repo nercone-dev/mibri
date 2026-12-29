@@ -189,8 +189,9 @@ impl Precompiler {
                     functions += &format!(
                         "/// {comment}\nmod {name} {{\n    use super::*;\n    include!(\"{fingerprint}.rs\");\n}}\n"
                     );
-                    let constants = format!("{name}::CONTEXT_SIZE, {name}::NUMBERS, {is_optimized}");
-                    format!("Processor(ProcessorCode::new({name}::run, {constants}))")
+                    let constants =
+                        format!("{name}::CONTEXT_SIZE, {name}::NUMBERS, {name}::GROUPS_TOGETHER, {is_optimized}");
+                    format!("Processor(ProcessorCode::new({name}::run, {name}::ALONE, {constants}))")
                 }
                 _ if written.get(fingerprint) == Some(&false) => continue,
                 // (Rust looks beside the file that says so.)
@@ -299,9 +300,13 @@ impl Precompiler {
         if let Format::Processor { .. } = format {
             let refused = |message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message };
             let source = format.rust("run", kernel).map_err(refused)?;
-            let RustSource { text, context_size, numbers } = source;
-            let constants =
-                format!("pub const CONTEXT_SIZE: u32 = {context_size};\npub const NUMBERS: u32 = {numbers};\n");
+            let RustSource { text, context_size, numbers, groups_together, runs_alone } = source;
+            let alone = if runs_alone { "Some(run_alone)" } else { "None" };
+            let constants = format!(
+                "pub const CONTEXT_SIZE: u32 = {context_size};\npub const NUMBERS: u32 = {numbers};\n\
+                 pub const GROUPS_TOGETHER: u32 = {groups_together};\n\
+                 pub const ALONE: Option<unsafe fn(&Frame, u32) -> u32> = {alone};\n"
+            );
             return Ok((constants + &text).into_bytes());
         }
         let source = format.write(kernel);

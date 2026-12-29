@@ -43,6 +43,11 @@ pub(super) struct JITCode {
     joins_groups: bool,
     context_size: u32,
     entry: extern "C" fn(*const Frame, u32) -> u32,
+    /// Workgroups that the lanes are for, and the code for those that are left
+    /// ([`MachineKernel::rest`]).
+    rest: Option<(u32, Box<JITCode>)>,
+    /// The same without atomic operations ([`MachineKernel::alone`]).
+    alone: Option<Box<JITCode>>,
 }
 
 // SAFETY: finished code is only read.
@@ -150,7 +155,13 @@ impl JITCode {
     pub fn compile(kernel: &Kernel, lanes: u32) -> Result<Self, String> {
         // (Cranelift makes no vectors by itself.)
         let machine = MachineKernel::of(kernel, lanes, false);
-        if let Ok(Some(code)) = Self::attempt(&machine.kernel, machine.lanes, true) {
+        if let Ok(Some(mut code)) = Self::prepared(&machine) {
+            if let Some(machine) = MachineKernel::alone(kernel, false)
+                && let Ok(Some(alone)) = Self::prepared(&machine)
+            {
+                code.context_size = code.context_size.max(alone.context_size);
+                code.alone = Some(Box::new(alone));
+            }
             return Ok(Self { joins_groups: MachineKernel::joins_groups(kernel), ..code });
         }
         // As it is, a kernel may be small enough.
@@ -158,6 +169,17 @@ impl JITCode {
             return Ok(code);
         }
         Self::attempt(kernel, lanes, false)?.ok_or_else(|| "it needs too much of the stack".to_owned())
+    }
+
+    /// Compiles a kernel that was prepared, and what it needs for the last workgroups.
+    fn prepared(machine: &MachineKernel) -> Result<Option<Self>, String> {
+        let Some(mut code) = Self::attempt(&machine.kernel, machine.lanes, true)? else { return Ok(None) };
+        if let Some(rest) = &machine.rest {
+            let Some(rest) = Self::attempt(&rest.kernel, rest.lanes, true)? else { return Ok(None) };
+            code.context_size = code.context_size.max(rest.context_size);
+            code.rest = Some((machine.groups_together(), Box::new(rest)));
+        }
+        Ok(Some(code))
     }
 
     /// Compiles a kernel in one way. `None` if another may do better.
@@ -198,7 +220,7 @@ impl JITCode {
         // SAFETY: the function was defined with this signature, and the module
         // that holds its code is kept as long as the pointer.
         let entry = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const Frame, u32) -> u32>(start) };
-        Ok(Some(Self { _module: code, joins_groups: false, context_size, entry }))
+        Ok(Some(Self { _module: code, joins_groups: false, context_size, entry, rest: None, alone: None }))
     }
 
     /// Bytes of context that a subgroup needs.
@@ -211,6 +233,27 @@ impl JITCode {
         self.joins_groups
     }
 
+    /// Whether there is code for [`run_alone`](Self::run_alone).
+    pub fn runs_alone(&self) -> bool {
+        self.alone.is_some()
+    }
+
+    /// Runs joined workgroups without atomic operations.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ProcessorProgram::run_alone`](super::ProcessorProgram::run_alone).
+    pub unsafe fn run_alone(&self, frame: &Frame) {
+        if let Some(alone) = &self.alone {
+            (alone.entry)(frame, 0);
+        }
+    }
+
+    /// Workgroups that make the best use of the lanes, if one run goes through them.
+    pub fn groups_together(&self) -> u32 {
+        self.rest.as_ref().map_or(1, |(lanes, _)| *lanes)
+    }
+
     /// Runs a subgroup from `state` on, 0 at first, and gives the state at the
     /// next barrier, or 0 at the end.
     ///
@@ -218,6 +261,15 @@ impl JITCode {
     ///
     /// As for [`ProcessorProgram::run`](super::ProcessorProgram::run).
     pub unsafe fn run(&self, frame: &Frame, state: u32) -> u32 {
-        (self.entry)(frame, state)
+        let Some((lanes, last)) = &self.rest else { return (self.entry)(frame, state) };
+        // (Workgroups that are gone through in rows have no barrier, and so no state.)
+        let [rows, rest] = frame.divided(*lanes);
+        if rows.groups > 0 {
+            (self.entry)(&rows, state);
+        }
+        if rest.groups > 0 {
+            (last.entry)(&rest, state);
+        }
+        0
     }
 }

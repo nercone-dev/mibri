@@ -34,6 +34,8 @@ pub struct Builder {
     limits: HashMap<ValueID, u32>,
     /// Whether products and sums stay two operations.
     precise: bool,
+    /// Whether sums of floats may be added up in any order.
+    any_order: bool,
     /// Whether indices are compared to lengths.
     checked: bool,
     /// Where arguments come from, if not from the argument block.
@@ -91,6 +93,7 @@ impl Builder {
             definitions: Vec::new(),
             limits: HashMap::new(),
             precise: false,
+            any_order: false,
             checked: target.checked,
             table: None,
             size: None,
@@ -191,8 +194,17 @@ impl Builder {
     }
 
     pub fn local(&mut self, scalar: Scalar, length: Option<u32>) -> LocalID {
-        self.kernel.locals.push(Local { scalar, length });
+        self.kernel.locals.push(Local { length, ..Local::variable(scalar) });
         LocalID(self.kernel.locals.len() as u32 - 1)
+    }
+
+    /// Notes that a variable is assigned to: whether its sums have an order depends on where.
+    pub(crate) fn note_assignment(&mut self, id: LocalID) {
+        if self.any_order
+            && let Some(local) = self.kernel.locals.get_mut(id.0 as usize)
+        {
+            local.any_order = local.scalar.is_float() && local.length.is_none();
+        }
     }
 
     pub fn shared(&mut self, scalar: Scalar, length: u32) -> SharedID {

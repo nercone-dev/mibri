@@ -19,6 +19,18 @@ impl JITCode {
         match *self {}
     }
 
+    pub fn runs_alone(&self) -> bool {
+        match *self {}
+    }
+
+    pub unsafe fn run_alone(&self, _frame: &Frame) {
+        match *self {}
+    }
+
+    pub fn groups_together(&self) -> u32 {
+        match *self {}
+    }
+
     pub fn joins_groups(&self) -> bool {
         match *self {}
     }

@@ -34,10 +34,15 @@ impl Generator {
         let inputs = Program::TYPES.map(|scalar| (0..input).map(|_| own.value(scalar)).collect()).to_vec();
         let elements = workgroup.iter().chain(&groups).product::<u32>() * Program::OWN;
         let output = elements - own.below(elements.min(Memory::MARGIN as u32));
-        let mut locals: Vec<_> =
-            (0..2).map(|_| Local { scalar: own.scalar(), length: Some(1 + own.below(9)) }).collect();
-        locals.extend(Program::TYPES.map(|scalar| Local { scalar, length: None }));
-        locals.push(Local { scalar: Scalar::Bool, length: None });
+        let mut locals: Vec<_> = (0..2)
+            .map(|_| {
+                // (The order of these is a part of what a seed means.)
+                let scalar = own.scalar();
+                Local { length: Some(1 + own.below(9)), ..Local::variable(scalar) }
+            })
+            .collect();
+        locals.extend(Program::TYPES.map(Local::variable));
+        locals.push(Local::variable(Scalar::Bool));
         own.program = Program { workgroup, groups, size, is_collective, inputs, output, locals, ..Program::default() };
         // Every type needs a value to begin with.
         let mut steps = Vec::new();
@@ -218,7 +223,7 @@ impl Generator {
             }
             _ => {
                 // A variable that nothing else writes to makes sure that the loop ends.
-                self.program.locals.push(Local { scalar: Scalar::U32, length: None });
+                self.program.locals.push(Local::variable(Scalar::U32));
                 let left = Place::Local(self.program.locals.len() - 1);
                 let [rounds, zero, one] = [1 + self.below(5), 0, 1].map(|number| {
                     self.add(steps, Scalar::U32, Function::Constant(Value::Integer(number as i128)), &[])
@@ -268,7 +273,7 @@ impl Generator {
             } else {
                 self.known(scalar)
             };
-            self.program.locals.push(Local { scalar, length: None });
+            self.program.locals.push(Local::variable(scalar));
             let local = self.program.locals.len() - 1;
             steps.push(Step::Write(Place::Local(local), 1, zero, first));
             self.scoped.push(local);

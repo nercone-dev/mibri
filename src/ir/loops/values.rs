@@ -36,6 +36,33 @@ impl Values {
         }
     }
 
+    /// An index as another number and a constant that is added to it. (Both have 32 bits and wrap.)
+    /// `is_whole` says of which sums nobody may ask what they are made of.
+    pub(super) fn split(&self, id: ValueID, is_whole: &dyn Fn(ValueID) -> bool) -> (ValueID, i64) {
+        let number = |id: ValueID| self.constant_of(id).map(|constant| constant.bits as u32 as i32 as i64);
+        let (mut id, mut sum) = (id, 0i64);
+        loop {
+            if is_whole(id) {
+                return (id, sum);
+            }
+            let (base, constant) = match self.definition(id) {
+                Some(Op::Binary(BinaryOp::Add, a, b)) => match (number(a), number(b)) {
+                    (_, Some(constant)) => (a, constant),
+                    (Some(constant), _) => (b, constant),
+                    _ => return (id, sum),
+                },
+                Some(Op::Binary(BinaryOp::Sub, a, b)) if let Some(constant) = number(b) => (a, -constant),
+                _ => return (id, sum),
+            };
+            let next = sum + constant;
+            // (Otherwise the constants alone would wrap.)
+            if next.abs() >= 1 << 31 || !self.scalar(id).is_integer32() {
+                return (id, sum);
+            }
+            (id, sum) = (base, next);
+        }
+    }
+
     pub(crate) fn is_varying(&self, id: ValueID) -> bool {
         self.varying[id.0 as usize]
     }

@@ -23,6 +23,15 @@ impl<'a> RustWriter<'a> {
             }
             _ => {}
         }
+        // Nobody has to ask whether a number is one of the type, which takes some processors many steps.
+        let is_inside = matches!(from, Scalar::F16 | Scalar::F32)
+            && (matches!(to, Scalar::I8 | Scalar::U8 | Scalar::I16 | Scalar::U16 | Scalar::I32)
+                || to == Scalar::U32 && self.uses.fits(a, Scalar::I32))
+            && self.uses.fits(a, to);
+        if is_inside {
+            value = LaneFunction::Named("Word::to_i32_unchecked").call(is_row, &[value]);
+            held = "i32";
+        }
         match (from, to) {
             (Scalar::F16, Scalar::F16) => value,
             (Scalar::F64, Scalar::F16) => LaneFunction::Named("Half::round_double").call(is_row, &[value]),

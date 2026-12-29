@@ -213,6 +213,16 @@ pub struct Local {
     pub scalar: Scalar,
     /// `None` for a plain variable.
     pub length: Option<u32>,
+    /// Whether numbers that are added to it one after the other may be added in any order, and
+    /// also multiplied or compared, although it is a float ([`Language::any_order`](crate::kernel::Language::any_order)).
+    pub any_order: bool,
+}
+
+impl Local {
+    /// A plain variable.
+    pub const fn variable(scalar: Scalar) -> Self {
+        Self { scalar, length: None, any_order: false }
+    }
 }
 
 /// An array shared by a workgroup. Its contents are undefined at the start.

@@ -4,9 +4,11 @@ use super::ProcessorCode;
 use super::interpreter::Interpreter;
 use super::jit::JITCode;
 use super::machine::MachineKernel;
+use super::tallies::Tally;
 use crate::device::{BackendKind, Engine};
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Stage, Statement};
+use crate::ir::{Kernel, Parameter, Stage, Statement};
+use std::ops::Range;
 
 /// What a run of the code gets: a subgroup of a workgroup.
 // (Compiled kernels of `jit` find the fields by their offsets.)
@@ -28,6 +30,17 @@ pub struct Frame {
     pub groups: u32,
 }
 
+impl Frame {
+    /// The first of its workgroups, as many as are a multiple of `lanes`, and those that are left.
+    #[inline(always)]
+    pub fn divided(&self, lanes: u32) -> [Self; 2] {
+        let groups = self.groups / lanes * lanes;
+        let [x, y, z] = self.group;
+        let rest = Self { group: [x.wrapping_add(groups), y, z], groups: self.groups - groups, ..*self };
+        [Self { groups, ..*self }, rest]
+    }
+}
+
 enum Code {
     Precompiled(ProcessorCode),
     JIT(Box<JITCode>),
@@ -42,7 +55,11 @@ pub struct ProcessorProgram {
     shared_size: usize,
     subgroups: u32,
     groups_at_once: u32,
+    groups_together: u32,
     stack: usize,
+    parameters: Vec<Parameter>,
+    tallies: Vec<Tally>,
+    invocations: u64,
 }
 
 impl ProcessorProgram {
@@ -130,6 +147,17 @@ impl ProcessorProgram {
             Code::Precompiled(code) => code.stack(),
             Code::JIT(_) | Code::Interpreted(..) => Self::USUAL_STACK,
         };
+        let groups_together = match &code {
+            Code::Precompiled(code) => code.groups_together(),
+            Code::JIT(code) => code.groups_together(),
+            Code::Interpreted(_, joins_groups) => {
+                if *joins_groups {
+                    lanes / kernel.workgroup[0].max(1)
+                } else {
+                    1
+                }
+            }
+        };
         let joins_groups = match &code {
             Code::Precompiled(_) => MachineKernel::joins_groups(kernel),
             Code::JIT(code) => code.joins_groups(),
@@ -142,7 +170,11 @@ impl ProcessorProgram {
             subgroups: if joins_groups { 1 } else { kernel.workgroup.iter().product::<u32>().div_ceil(lanes) },
             // (All of their invocations are counted with 32 bits.)
             groups_at_once: if joins_groups { ((1 << 31) / kernel.workgroup[0].max(1)).max(1) } else { 1 },
+            groups_together: groups_together.max(1),
             stack,
+            parameters: kernel.parameters.clone(),
+            tallies: Tally::all(kernel),
+            invocations: kernel.workgroup.iter().map(|size| *size as u64).product(),
         }
     }
 
@@ -173,6 +205,18 @@ impl ProcessorProgram {
         self.groups_at_once
     }
 
+    /// Workgroups along x that one [`run`](Self::run) should go through, or a multiple of that:
+    /// with fewer of them, a part of the lanes has nothing to do.
+    pub fn groups_together(&self) -> u32 {
+        self.groups_together
+    }
+
+    /// The buffers for which each thread should have a table of its own in a dispatch of so many
+    /// workgroups, with these arguments.
+    pub fn tallies(&self, arguments: &[u8], groups: u64) -> Vec<(Tally, Range<u64>)> {
+        Tally::chosen(&self.tallies, &self.parameters, arguments, groups.saturating_mul(self.invocations))
+    }
+
     /// Subgroups that need a context of their own. Joined workgroups need one for all.
     pub fn subgroups(&self) -> u32 {
         self.subgroups
@@ -201,6 +245,38 @@ impl ProcessorProgram {
                 code.prepare(&frame);
             }
         }
+    }
+
+    /// Whether a thread that has the memory of all tallies for itself is faster with
+    /// [`run_alone`](Self::run_alone).
+    pub fn runs_alone(&self) -> bool {
+        match &self.code {
+            Code::Precompiled(code) => code.runs_alone(),
+            Code::JIT(code) => code.runs_alone(),
+            Code::Interpreted(..) => false,
+        }
+    }
+
+    /// [`run`](Self::run) without atomic operations.
+    ///
+    /// # Safety
+    ///
+    /// As there. In addition the program [has code for it](Self::runs_alone), and no other thread may
+    /// reach the memory of any of its tallies.
+    pub unsafe fn run_alone(&self, frame: &Frame) {
+        // SAFETY: passed on to the caller.
+        unsafe {
+            match &self.code {
+                Code::Precompiled(code) => code.run_alone(frame),
+                Code::JIT(code) => code.run_alone(frame),
+                Code::Interpreted(..) => {}
+            }
+        }
+    }
+
+    /// Whether these are all buffers that the kernel only counts in.
+    pub fn has_all_tallies(&self, chosen: &[(Tally, Range<u64>)]) -> bool {
+        !chosen.is_empty() && chosen.len() == self.tallies.len()
     }
 
     /// Runs one workgroup, or as many as `frame` says if they are joined: all subgroups up to the

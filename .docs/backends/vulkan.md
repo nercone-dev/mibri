@@ -57,6 +57,14 @@ suffices; no driver was seen to differ.
 **`Fma`.** `VK_KHR_shader_fma` gives one that rounds once. Without it GLSL's is used, which may
 round twice ([language.md](../language.md#where-a-target-lacks-an-operation)).
 
+**Rounding to halves.** `(x as f16) as f32` has to round `x`. Mesa's compiler leaves both
+conversions out. So a half that was just rounded is converted by way of its bits
+(`SPIRVWriter::rounded_halves`, `single_from_bits`). For all others that would cost much: AMD's
+instruction for products of halves with a sum of `f32` is made of a conversion and a product, and
+matrix products took a quarter longer without it. Two other ways were tried: `NoContraction` on the
+conversions works as well, but the specification has it for arithmetic only, and `PackHalf2x16` cuts
+digits off with RADV instead of rounding.
+
 **Types.** Shared memory counts a `bool` as four bytes, as the specification does
 (`Target::shared_words`, `Device::check_kernel`). Integers are unsigned types. Only the elements of
 matrices have a signed type if they have a sign, because drivers list them so.

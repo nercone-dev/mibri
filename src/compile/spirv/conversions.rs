@@ -3,9 +3,47 @@
 use super::grammar::{GlslStd450Op as GLOp, Op as Code};
 use super::{ID, SPIRVWriter};
 use crate::ir::*;
+use std::collections::HashSet;
 
 impl<'a> SPIRVWriter<'a> {
-    pub(super) fn cast(&mut self, from: Scalar, to: Scalar, a: ID) -> ID {
+    /// The halves that were rounded to be such, and may be converted next. Mesa leaves a half out on the
+    /// way from one number of 32 bits to the next, and with it the rounding. (For all others that is
+    /// right, and AMD has an instruction for products of halves that are added up as `f32`, which is only
+    /// used if nothing is between.)
+    pub(super) fn rounded_halves(kernel: &Kernel) -> HashSet<ValueID> {
+        let (mut values, mut locals) = (HashSet::new(), HashSet::new());
+        loop {
+            let known = (values.len(), locals.len());
+            Statement::walk(&kernel.body, &mut |statement| match statement {
+                Statement::Let(id, Op::Cast(_)) if kernel.scalar(*id) == Scalar::F16 => {
+                    values.insert(*id);
+                }
+                Statement::Let(id, Op::LoadLocal { id: local, .. }) if locals.contains(local) => {
+                    values.insert(*id);
+                }
+                Statement::StoreLocal { id, value, .. } if values.contains(value) => {
+                    locals.insert(*id);
+                }
+                _ => {}
+            });
+            if known == (values.len(), locals.len()) {
+                return values;
+            }
+        }
+    }
+
+    /// [`Op::Cast`]
+    pub(super) fn cast_value(&mut self, to: Scalar, a: ValueID) -> ID {
+        let (from, value) = (self.kernel.scalar(a), self.value(a));
+        if self.rounded.contains(&a) && self.held(Scalar::F16) == Scalar::F16 && to != Scalar::F16 {
+            // By way of the bits, which only the number that was rounded has.
+            let single = self.single_from_bits(value);
+            return if to == Scalar::F32 { single } else { self.cast(Scalar::F32, to, single) };
+        }
+        self.cast(from, to, value)
+    }
+
+    fn cast(&mut self, from: Scalar, to: Scalar, a: ID) -> ID {
         let ty = self.scalar_type(to);
         if from == Scalar::Bool {
             let (one, zero) = if to.is_float() {
@@ -84,13 +122,24 @@ impl<'a> SPIRVWriter<'a> {
         self.result(Code::Bitcast, ty, &[a])
     }
 
+    /// A half that is held as one with 32 bits, computed from its bits.
+    fn single_from_bits(&mut self, half: ID) -> ID {
+        let bits = self.bitcast(Scalar::F16, Scalar::U16, half);
+        let word = self.cast(Scalar::U16, Scalar::U32, bits);
+        self.single_from_word(word)
+    }
+
     /// The low 16 bits of a word as a half.
     pub(super) fn half_from_word(&mut self, word: ID) -> ID {
+        let value = self.single_from_word(word);
+        self.convert_float(Scalar::F32, Scalar::F16, value)
+    }
+
+    fn single_from_word(&mut self, word: ID) -> ID {
         let pair = self.vector_type(Scalar::F32, 2);
         let float = self.scalar_type(Scalar::F32);
         let pair = self.library_call(GLOp::UnpackHalf2x16, pair, &[word]);
-        let value = self.result(Code::CompositeExtract, float, &[pair, 0]);
-        self.convert_float(Scalar::F32, Scalar::F16, value)
+        self.result(Code::CompositeExtract, float, &[pair, 0])
     }
 
     /// The bits of the nearest half in the low 16 of a word.

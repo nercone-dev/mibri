@@ -48,6 +48,7 @@ mod interface;
 mod masks;
 mod memory;
 mod operations;
+mod order;
 mod subgroups;
 mod tiles;
 mod types;
@@ -61,6 +62,7 @@ use crate::ir::loops::Divider;
 use crate::ir::*;
 use code::{Code, Label};
 use indices::Indices;
+use order::Order;
 use std::collections::HashSet;
 use variables::{ScopedVariable, Variable};
 
@@ -73,6 +75,11 @@ pub struct RustSource {
     pub context_size: u32,
     /// Numbers that its values are made of, about.
     pub numbers: u32,
+    /// Workgroups that make the best use of its lanes, if one call goes through them together.
+    pub groups_together: u32,
+    /// Whether there is another function, whose name ends with `_alone`, for a thread that has the
+    /// memory of all buffers for itself that the kernel only counts in.
+    pub runs_alone: bool,
 }
 
 /// How a value is held, as expressions. They are names or constants, so that they can be
@@ -111,6 +118,8 @@ pub struct RustWriter<'a> {
     uses: Uses<'a>,
     /// Values that say where memory is reached.
     indices: HashSet<ValueID>,
+    /// Sums that the compiler may rearrange.
+    free: HashSet<ValueID>,
     code: Code,
     context_size: u32,
     values: Vec<Option<Data>>,
@@ -136,12 +145,47 @@ impl<'a> RustWriter<'a> {
     /// when it is called.
     pub fn write(kernel: &Kernel, lanes: u32, name: &str, features: &str) -> Result<RustSource, String> {
         ProcessorProgram::check(kernel, lanes)?;
+        let mut source = Self::write_usual(kernel, lanes, name, features);
+        if let Some(machine) = MachineKernel::alone(kernel, true) {
+            let alone = RustWriter::write_machine(&machine, &format!("{name}_alone"), features);
+            source.text += &alone.text;
+            source.context_size = source.context_size.max(alone.context_size);
+            source.numbers = source.numbers.max(alone.numbers);
+            source.runs_alone = true;
+        }
+        Ok(source)
+    }
+
+    fn write_usual(kernel: &Kernel, lanes: u32, name: &str, features: &str) -> RustSource {
         let machine = MachineKernel::of(kernel, lanes, true);
-        Ok(RustWriter::write_machine(&machine, name, features))
+        let Some(rest) = &machine.rest else { return RustWriter::write_machine(&machine, name, features) };
+        let [rows, rest] = [(&machine, "rows"), (&**rest, "rest")]
+            .map(|(machine, part)| RustWriter::write_machine(machine, &format!("{name}_{part}"), features));
+        RustSource {
+            text: Self::both(name, features, machine.lanes) + &rows.text + &rest.text,
+            context_size: rows.context_size.max(rest.context_size),
+            numbers: rows.numbers.max(rest.numbers),
+            groups_together: machine.groups_together(),
+            runs_alone: false,
+        }
+    }
+
+    /// A function that gives as many workgroups as there are lanes to one function, and what is left
+    /// to another.
+    fn both(name: &str, features: &str, lanes: u32) -> String {
+        let features =
+            if features.is_empty() { String::new() } else { format!("#[target_feature(enable = {features:?})]\n") };
+        format!(
+            "{features}pub unsafe fn {name}(frame: &Frame, state: u32) -> u32 {{\n\
+             \x20   let [rows, rest] = frame.divided({lanes});\n\
+             \x20   if rows.groups > 0 {{\n        {name}_rows(&rows, state);\n    }}\n\
+             \x20   if rest.groups > 0 {{\n        {name}_rest(&rest, state);\n    }}\n\
+             \x20   0\n}}\n"
+        )
     }
 
     fn write_machine(machine: &'a MachineKernel, name: &str, features: &str) -> RustSource {
-        let MachineKernel { kernel, lanes } = machine;
+        let MachineKernel { kernel, lanes, .. } = machine;
         let has_barriers = kernel.contains(&|statement| matches!(statement, Statement::Barrier));
         let mut writer = Self {
             kernel,
@@ -149,6 +193,7 @@ impl<'a> RustWriter<'a> {
             lanes: *lanes,
             uses: Uses::of(kernel),
             indices: Indices::of(kernel),
+            free: Order::free(kernel),
             code: Code::new(has_barriers),
             context_size: MachineKernel::SINK,
             values: vec![None; kernel.values.len()],
@@ -169,7 +214,7 @@ impl<'a> RustWriter<'a> {
         let text = writer.signature(name, features) + &writer.code.finish() + "}\n";
         // (A single lane has pointers and lengths beside its number.)
         let numbers = Divider::size(&kernel.body) as u32 * (*lanes).max(4);
-        RustSource { text, context_size: writer.context_size, numbers }
+        RustSource { text, context_size: writer.context_size, numbers, groups_together: 1, runs_alone: false }
     }
 
     /// Bytes of the context for something. Gives their offset.

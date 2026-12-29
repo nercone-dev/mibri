@@ -94,6 +94,12 @@ impl Builder {
         describe()
     }
 
+    /// Runs `describe`, where the variables that are assigned to may add up floats in any order.
+    pub(crate) fn in_any_order<R>(describe: impl FnOnce() -> R) -> R {
+        let _setting = Setting::change(|b| &mut b.any_order, true);
+        describe()
+    }
+
     /// Runs `describe` with parameters that are read from the argument block at
     /// this address instead of the kernel's own.
     ///

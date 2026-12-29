@@ -16,7 +16,31 @@ impl<'a, 'b> CraneliftWriter<'a, 'b> {
         // Numbers with a sign become floats at once on every processor,
         // those without in eight steps on x86.
         let from = if from == Scalar::U32 && self.uses.is_below_sign(a, 4) { Scalar::I32 } else { from };
+        // Nobody has to ask whether a number is one of the type, which takes some processors many steps.
+        let is_known = matches!(from, Scalar::F16 | Scalar::F32)
+            && to.is_integer()
+            && to.size() <= 4
+            && self.uses.fits(a, Scalar::I32)
+            && self.uses.fits(a, to);
+        if is_known {
+            return values.into_iter().map(|value| self.cut_off(width, value)).collect();
+        }
         self.convert(width, from, to, &values)
+    }
+
+    /// The integers that are left of numbers without their fractions, which have to fit into 32 bits with
+    /// a sign.
+    fn cut_off(&mut self, width: Width, value: Value) -> Value {
+        if !cfg!(target_arch = "x86_64") {
+            let ty = if width == Width::Vector { types::I32X4 } else { types::I32 };
+            return self.b.ins().fcvt_to_sint_sat(ty, value);
+        }
+        if width == Width::Vector {
+            return self.b.ins().x86_cvtt2dq(types::I32X4, value);
+        }
+        let vector = self.b.ins().scalar_to_vector(types::F32X4, value);
+        let vector = self.b.ins().x86_cvtt2dq(types::I32X4, vector);
+        self.b.ins().extractlane(vector, 0)
     }
 
     fn convert(&mut self, width: Width, from: Scalar, to: Scalar, a: &[Value]) -> Vec<Value> {

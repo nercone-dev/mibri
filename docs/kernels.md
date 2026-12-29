@@ -123,6 +123,7 @@ The last bits of floats can differ between devices:
 - A product and a sum may be computed with one rounding (fused). `Language::precise(|| ...)`
   prevents this, so that all devices agree to the last bit on sums, differences and products.
   Quotients, roots and functions such as `sin` may still differ.
+- Sums in a loop keep their order. `Language::any_order` [lets go of it](#sums-in-any-order).
 - The accuracy of `sin`, `exp` and similar functions differs. Beyond some millions, `sin` and `cos`
   may be completely wrong, so bring angles into a few turns first.
 - `powf` is precise to some units in the last place for results near 1, and to about 80 units where
@@ -130,6 +131,42 @@ The last bits of floats can differ between devices:
 - Very small (subnormal) `f32` may count as zero.
 
 [platforms.md](platforms.md#differences) lists what differs on which backend.
+
+### Sums in any order
+
+`sum += x[i]` in a loop adds up floats one after the other, and each sum is rounded before the next
+one starts. A processor has to wait for each of them, and may not keep several sums at once as one
+would write it by hand. If the last bits do not matter, say so:
+
+```rust
+use mibri::prelude::*;
+
+#[kernel(workgroup = 1)]
+fn lengths(vectors: &[f32], out: &mut [f32], width: u32) {
+    let row = Global::id().x;
+    let mut sum = 0.0f32;
+    Language::any_order(|| {
+        for i in 0..width {
+            let x = vectors[row * width + i];
+            sum += x * x;
+        }
+    });
+    out[row] = sum.sqrt();
+}
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let vectors = device.buffer_from(&[3.0f32, 4.0, 6.0, 8.0])?;
+let out = device.buffer::<f32>(2)?;
+device.run(lengths(&vectors, &out, 2), 2)?;
+assert_eq!(out.read()?, [5.0, 10.0]);
+# Ok(())
+# }
+```
+
+It holds for the variables that are assigned to inside of it, and for sums, products, `min` and
+`max`. On processors such loops can be eight times as fast. On GPUs, whose lanes each have a sum of
+their own, it changes nothing.
 
 ## Variables and control flow
 

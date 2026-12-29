@@ -175,45 +175,20 @@ impl Vectors for Usual {
         registers!(4: |a: float32x4_t| -> uint32x4_t { vcvtq_u32_f32(a) }, a.map(Convert::convert))
     }
 
-    // The conversions of `Half`, four at a time: the instructions for them have
-    // no names in stable Rust.
+    #[inline(always)]
+    unsafe fn f32_to_i32_unchecked<const N: usize>(a: Lanes<f32, N>) -> Lanes<i32, N> {
+        // SAFETY: passed on to the caller.
+        registers!(4: |a: float32x4_t| -> int32x4_t { vcvtq_s32_f32(a) }, a.map(|a| Word::to_i32_unchecked(a)))
+    }
+
     #[inline(always)]
     unsafe fn halves_to_f32<const N: usize>(a: Lanes<u16, N>) -> Lanes<f32, N> {
-        registers!(4: |a: uint16x4_t| -> float32x4_t {{
-            let bits = vmovl_u16(a);
-            let magnitude = vandq_u32(bits, vdupq_n_u32(0x7fff));
-            let scaled = vmulq_f32(
-                vreinterpretq_f32_u32(vshlq_n_u32::<13>(magnitude)),
-                vreinterpretq_f32_u32(vdupq_n_u32(0x7780_0000)),
-            );
-            let special = vcgtq_u32(magnitude, vdupq_n_u32(0x7bff));
-            let exponent = vandq_u32(special, vdupq_n_u32(0x7f80_0000));
-            let sign = vshlq_n_u32::<16>(veorq_u32(bits, magnitude));
-            vreinterpretq_f32_u32(vorrq_u32(vorrq_u32(vreinterpretq_u32_f32(scaled), exponent), sign))
-        }}, a.map(Half::from_word))
+        registers!(4: |a: uint16x4_t| -> float32x4_t { vcvt_f32_f16(vreinterpret_f16_u16(a)) }, a.map(Half::from_word))
     }
 
     #[inline(always)]
     unsafe fn f32_to_halves<const N: usize>(a: Lanes<f32, N>) -> Lanes<u16, N> {
-        registers!(4: |a: float32x4_t| -> uint16x4_t {{
-            let bits = vreinterpretq_u32_f32(a);
-            let magnitude = vandq_u32(bits, vdupq_n_u32(0x7fff_ffff));
-            let half = vdupq_n_f32(0.5);
-            let sum = vaddq_f32(vreinterpretq_f32_u32(magnitude), half);
-            let subnormal = vsubq_u32(vreinterpretq_u32_f32(sum), vreinterpretq_u32_f32(half));
-            let shifted = vshrq_n_u32::<13>(magnitude);
-            let odd = vandq_u32(shifted, vdupq_n_u32(1));
-            let normal = vaddq_u32(vaddq_u32(magnitude, vdupq_n_u32(0xc800_0fff)), odd);
-            let normal = vshrq_n_u32::<13>(normal);
-            let finite = vbslq_u32(vcltq_u32(magnitude, vdupq_n_u32(113 << 23)), subnormal, normal);
-            let payload = vandq_u32(shifted, vdupq_n_u32(0x03ff));
-            let payload = vbslq_u32(vceqq_u32(payload, vdupq_n_u32(0)), vdupq_n_u32(0x0200), payload);
-            let is_nan = vcgtq_u32(magnitude, vdupq_n_u32(0x7f80_0000));
-            let special = vorrq_u32(vdupq_n_u32(0x7c00), vandq_u32(is_nan, payload));
-            let half = vbslq_u32(vcltq_u32(magnitude, vdupq_n_u32(0x4780_0000)), finite, special);
-            let sign = vandq_u32(vshrq_n_u32::<16>(bits), vdupq_n_u32(0x8000));
-            vmovn_u32(vorrq_u32(half, sign))
-        }}, a.map(Half::to_word))
+        registers!(4: |a: float32x4_t| -> uint16x4_t { vreinterpret_u16_f16(vcvt_f16_f32(a)) }, a.map(Half::to_word))
     }
 
     #[inline(always)]

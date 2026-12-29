@@ -36,7 +36,8 @@ The most important rules:
   over invocations. If the invocations of a kernel need nothing of each other, Mibri divides them
   for you: a CPU goes through whole rows of them in one loop, and a GPU fills its lanes, even with
   `workgroup = 1`.
-- **Prefer subgroups to shared memory, and both to atomic operations** on buffers.
+- **Prefer subgroups to shared memory, and both to atomic operations** on buffers. Counting is an
+  exception on processors, see [below](#the-cpu-backend).
 - **Use the narrowest type that suffices.** `f16`, `u8` and `u16` in buffers save memory traffic,
   even where the arithmetic uses 32 bits.
 - **Spread out rows in shared memory.** Shared memory consists of banks that serve one lane at a
@@ -50,7 +51,8 @@ fits.
 
 Inside a loop, Mibri can ask once before the loop instead of in each round. This works for an index
 that is a sum of positions, loop counters and values from outside of the loop, each times a
-constant. So:
+constant. Parts of it may be held within limits with `clamp`, `min`, `max` or `%`. On GPUs, a kernel
+without loops asks once for all of its indices, too, if they do not depend on what it reads. So:
 
 - Write `row * width + x`, and do not count an index up in a variable.
 - Prefer `for` to `while`.
@@ -156,6 +158,11 @@ The first and last rounds may need extra work, because an index leaves its buffe
 or `if` handles the edge of a picture. They are separated from the rest, which does without. For all
 other kernels, the lanes of a subgroup become lanes of the processor's vectors.
 
+Mibri estimates what suits a kernel best: one invocation after the other, where most of the work is
+reading from places all over memory, or several side by side, where each has to wait for its own
+results. This also holds for kernels with `workgroup = 1`: with eight workgroups or more in a row, a
+thread computes eight or sixteen of them at once.
+
 **Memory access:**
 
 - Memory that is read in the order of `Global::id().x` is much faster than memory that each lane
@@ -169,8 +176,20 @@ other kernels, the lanes of a subgroup become lanes of the processor's vectors.
 **Arithmetic:**
 
 - Products of bytes (`dot4_signed`) are the fastest arithmetic of processors.
-- Sums of integers in a loop inside of a kernel become vectors. Sums of floats do not, because their
-  order matters. Let each invocation have a sum of its own there.
+- Sums of integers in a loop inside of a kernel become vectors. Sums of floats only do so in
+  [`Language::any_order`](kernels.md#sums-in-any-order), because their order matters otherwise. Use
+  it for dot products, norms and averages: these can be eight times as fast.
+- Dividing by a number that is the same for all invocations, as in `i / width` and `i % width`,
+  costs about as much as a few multiplications.
+- Limit a float with `clamp` before it becomes an integer, if you know its limits:
+  `(x.clamp(0.0, 1.0) * 255.0) as u8` needs no further question.
+
+**Counting.** Atomic additions and other changes to a buffer are fast if the kernel does nothing
+else with the buffer and does not use what the operation gives, as in a histogram. Each thread then
+counts in memory of its own, which is added up at the end. This needs a buffer of up to 65,536
+elements of 32 bits, at least 16 invocations for each of them, and a kernel without pointers and
+textures. Otherwise threads that change the same elements wait for each other, and more of them can
+be slower than one.
 
 **Interpreted kernels:** each operation is a step for 32 lanes at once. So the number of steps
 matters, and that all lanes have something to do. Use workgroups of whole subgroups. For products
@@ -212,6 +231,7 @@ Arguments after `--` choose what is measured, as in `cargo run --release -p benc
 | `basics` | Single kernels and algorithms on many numbers |
 | `matrices` | Products of matrices |
 | `triangles` | Drawing 200,000 triangles |
+| `handwritten` | Kernels on one thread of a processor, compared with the same work written by hand in Rust. On x86-64, set `RUSTFLAGS="-Ctarget-feature=+avx2,+fma,+f16c"` for a fair comparison |
 | `overhead` | Many small pieces of work: what Mibri itself costs |
 | `plans` | Recording work each time, compared with replaying a plan |
 | `workloads` | Alpha compositing and run-length coding, compared with simpler kernels, and 1,024 adjoining copies |

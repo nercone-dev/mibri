@@ -269,6 +269,13 @@ pub trait Vectors: Sized {
         a.map(Convert::convert)
     }
 
+    /// [`Word::to_i32_unchecked`], but lanes whose number is none of the type may get any.
+    #[inline(always)]
+    unsafe fn f32_to_i32_unchecked<const N: usize>(a: Lanes<f32, N>) -> Lanes<i32, N> {
+        // SAFETY: passed on to the caller.
+        a.map(|a| unsafe { Word::to_i32_unchecked(a) })
+    }
+
     /// [`Half::from_word`]
     #[inline(always)]
     unsafe fn halves_to_f32<const N: usize>(a: Lanes<u16, N>) -> Lanes<f32, N> {

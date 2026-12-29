@@ -24,7 +24,7 @@ units](performance.md#matrix-units) (`Tile`) are used from 1.3 on.
 |---|---|---|---|
 | Which kernels | Those that a build script [found](precompiling.md) | All others, where this is possible | What is left |
 | Where | Everywhere | x86-64 with SSE4.2 and AArch64, on Linux, Android, Windows, macOS, FreeBSD, NetBSD, OpenBSD and illumos, with the feature `jit` | Everywhere |
-| Speed compared with `Precompiled`, on an M5 | | The same to half, for most kernels | A quarter to a hundredth, and the same for products of large matrices |
+| Speed compared with `Precompiled`, on an M5 | | The same to half, for most kernels, and a tenth where bytes are all that is computed with | A quarter to a hundredth, and the same for products of large matrices |
 | Lanes of a subgroup | 8 | 8 | 32, or 8 if kernels were compiled with the program |
 | Vectors | On x86-64 AVX2 with FMA and F16C where the processor has them. Elsewhere what every processor of the architecture has | 128 bits | |
 

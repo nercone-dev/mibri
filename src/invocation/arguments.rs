@@ -52,6 +52,12 @@ impl Arguments {
         bytemuck::cast_slice_mut::<_, u32>(&mut self.0)[..Kernel::HEADER as usize / 4].copy_from_slice(&header);
     }
 
+    /// The block as bytes, for a copy that names other memory.
+    #[cfg(feature = "cpu")]
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        bytemuck::cast_slice_mut(&mut self.0)
+    }
+
     pub(super) fn vectors(&self) -> &[[u32; 4]] {
         bytemuck::cast_slice(&self.0)
     }

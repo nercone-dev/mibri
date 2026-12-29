@@ -216,7 +216,10 @@ fn kernels_that_processors_cannot_run_are_errors() {
         collective: false,
         body: Vec::new(),
     };
-    let private = Kernel { locals: vec![Local { scalar: Scalar::U32, length: Some((1 << 27) + 1) }], ..kernel.clone() };
+    let private = Kernel {
+        locals: vec![Local { length: Some((1 << 27) + 1), ..Local::variable(Scalar::U32) }],
+        ..kernel.clone()
+    };
     let shared = Kernel { shared: vec![Shared { scalar: Scalar::U32, length: (1 << 30) + 1 }], ..kernel.clone() };
     let zero = Constant::integer(Scalar::U64, 0);
     let (place, value) = (ValueID(1), ValueID(2));

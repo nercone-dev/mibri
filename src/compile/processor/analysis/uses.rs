@@ -6,7 +6,9 @@
 //! from outside of it to its end.
 
 use super::StatementKey;
+use super::ranges::Range;
 use crate::ir::*;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 /// The statements between which something is needed, by their positions.
@@ -30,6 +32,8 @@ pub struct Uses<'a> {
     /// The positions of barriers, in their order.
     barriers: Vec<u32>,
     barrier_positions: HashMap<StatementKey, u32>,
+    /// Between which numbers floats are, once somebody asked.
+    pub(super) ranges: OnceCell<HashMap<ValueID, Range>>,
 }
 
 /// What a block uses.
@@ -51,6 +55,7 @@ impl<'a> Uses<'a> {
             stores: vec![Vec::new(); kernel.locals.len()],
             barriers: Vec::new(),
             barrier_positions: HashMap::new(),
+            ranges: OnceCell::new(),
         };
         uses.block(&kernel.body, &mut Used::default());
         uses
@@ -93,6 +98,14 @@ impl<'a> Uses<'a> {
 
     pub fn definition(&self, value: ValueID) -> Option<&'a Op> {
         self.definitions[value.0 as usize]
+    }
+
+    pub(super) fn kernel(&self) -> &'a Kernel {
+        self.kernel
+    }
+
+    pub fn scalar(&self, value: ValueID) -> Scalar {
+        self.kernel.scalar(value)
     }
 
     /// The number that a value is, if it is written in the kernel.

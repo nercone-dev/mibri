@@ -1,7 +1,7 @@
 //! The least and the largest number that a value has in a nest of loops.
 
 use super::Values;
-use super::nest::Nest;
+use super::nest::{Nest, Widener};
 use crate::ir::*;
 use std::collections::HashMap;
 
@@ -43,6 +43,14 @@ impl<'a> Spans<'a> {
         Some(spans.holds)
     }
 
+    /// Numbers up to this one are the same with a sign and without.
+    const MOST: i64 = (1 << 31) - 1;
+
+    /// Requires that a span has only numbers of a type of 32 bits, so that none has wrapped.
+    fn require_type(&mut self, span: Span, scalar: Scalar) {
+        self.require_within(span, if scalar == Scalar::I32 { -(1 << 31) } else { 0 }, Self::MOST);
+    }
+
     fn number(&mut self, value: i64) -> ValueID {
         self.values.integer(self.out, Scalar::I64, value)
     }
@@ -76,7 +84,8 @@ impl<'a> Spans<'a> {
         } else if let Some(ends) = self.nest.range(id) {
             self.span_of_loop(self.values.scalar(id), ends)?
         } else {
-            match self.values.definition(id)? {
+            let op = self.values.definition(id)?;
+            let span = match op {
                 Op::Binary(BinaryOp::Add, a, b) => {
                     let (a, b) = (self.span(a)?, self.span(b)?);
                     let least = self.binary(BinaryOp::Add, a.least, b.least);
@@ -97,9 +106,52 @@ impl<'a> Spans<'a> {
                     let factor = self.number(1i64.wrapping_shl(by & 31));
                     self.product(a, Span { least: factor, most: factor })
                 }
+                Op::Binary(op @ (BinaryOp::Min | BinaryOp::Max), a, b) => {
+                    let (a, b) = (self.span(a)?, self.span(b)?);
+                    // (They are compared as numbers of their type.)
+                    self.require_type(a, self.values.scalar(id));
+                    self.require_type(b, self.values.scalar(id));
+                    Span { least: self.binary(op, a.least, b.least), most: self.binary(op, a.most, b.most) }
+                }
+                Op::Binary(BinaryOp::Rem, a, b) => {
+                    let (a, b) = (self.span(a)?, self.span(b)?);
+                    self.require_within(a, 0, Self::MOST);
+                    self.require_within(b, 1, Self::MOST);
+                    let last = self.values.with(self.out, BinaryOp::Sub, b.most, 1);
+                    Span { least: self.number(0), most: self.binary(BinaryOp::Min, a.most, last) }
+                }
+                Op::Binary(BinaryOp::And, a, b) => {
+                    let mask = self.values.constant_of(a).or(self.values.constant_of(b))?;
+                    Span { least: self.number(0), most: self.number(mask.bits as u32 as i64) }
+                }
+                Op::Binary(op @ (BinaryOp::Shr | BinaryOp::Div), a, by) => {
+                    let a = self.span(a)?;
+                    self.require_within(a, 0, Self::MOST);
+                    let by = self.values.constant_of(by)?.as_integer()?;
+                    let divisor = if op == BinaryOp::Shr { 1i64 << (by & 31) } else { i64::try_from(by).ok()? };
+                    // (By zero gives zero, and the builder leaves none.)
+                    if divisor <= 0 {
+                        return None;
+                    }
+                    let [least, most] =
+                        [a.least, a.most].map(|number| self.values.with(self.out, BinaryOp::Div, number, divisor));
+                    Span { least, most }
+                }
+                Op::Select(_, a, b) => {
+                    let (a, b) = (self.span(a)?, self.span(b)?);
+                    let least = self.binary(BinaryOp::Min, a.least, b.least);
+                    Span { least, most: self.binary(BinaryOp::Max, a.most, b.most) }
+                }
                 Op::Cast(a) | Op::Bitcast(a) => self.span(a)?,
                 _ => return None,
+            };
+            // Addresses in a copy of the nest are computed anew with 64 bits, but only as far as this:
+            // from there on they take the 32 bits of a value as a number with a sign, which has to be
+            // the number that was looked at here.
+            if !(self.nest.outermost.inside.contains(&id) && Widener::follows(&op)) {
+                self.require_within(span, -(1 << 31), Self::MOST);
             }
+            span
         };
         self.known.insert(id, span);
         Some(span)

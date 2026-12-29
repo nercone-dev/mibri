@@ -264,3 +264,54 @@ fn halves_of_doubles_are_rounded_once() {
         }
     });
 }
+
+/// Numbers between ends that are known when the kernel is compiled, which engines may convert
+/// without asking whether they fit.
+#[kernel]
+fn bounded_conversions<To: Number>(from: &[f32], to: &mut [To], halves: &mut [To], #[constant] ends: [f32; 2]) {
+    let i = Global::id().x;
+    let [least, most] = host!(ends);
+    let x = from[i].clamp(least, most);
+    to[i] = Language::precise(|| x * 1.5 - 0.25).cast::<To>();
+    halves[i] = (x as f16).cast::<To>();
+}
+
+fn check_bounded<To: Number + Element + Debug>(device: &Device, values: &[f32], ends: [f32; 2], cast: fn(f32) -> To) {
+    let from = device.buffer_from(values).unwrap();
+    let [to, halves] = [(); 2].map(|()| device.buffer::<To>(values.len()).unwrap());
+    device.run(bounded_conversions(&from, &to, &halves, ends), values.len() as u32).unwrap();
+    let (to, halves) = (to.read().unwrap(), halves.read().unwrap());
+    for ((from, to), half) in values.iter().zip(to).zip(halves) {
+        // (As documented, a NaN gives the lower limit.)
+        let x = if from.is_nan() { ends[0] } else { from.clamp(ends[0], ends[1]) };
+        let name = std::any::type_name::<To>();
+        assert_eq!(to, cast(x * 1.5 - 0.25), "{from:?} within {ends:?} as {name}");
+        assert_eq!(half, cast(f16::from_f32(x).to_f32()), "{from:?} within {ends:?} as a half as {name}");
+    }
+}
+
+#[test]
+fn casts_of_numbers_with_known_ends() {
+    let mut values: Vec<f32> = FLOATS.iter().map(|value| *value as f32).collect();
+    values.extend((-40..300).map(|i| i as f32 * 0.4999));
+    values.extend([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 170.16, 170.17, 255.9, 254.99, -0.4, 3e9]);
+    Devices::each(|device| {
+        for ends in [
+            [0.0f32, 1.0],
+            [0.0, 170.16],
+            [0.0, 170.17],
+            [0.0, 255.9],
+            [-0.5, 127.0],
+            [-100.0, 100.0],
+            [0.0, 2147483648.0],
+            [0.0, 4e9],
+            [-2147483648.0, 1.4e9],
+        ] {
+            check_bounded::<u8>(device, &values, ends, |x| x as u8);
+            check_bounded::<i8>(device, &values, ends, |x| x as i8);
+            check_bounded::<u16>(device, &values, ends, |x| x as u16);
+            check_bounded::<i32>(device, &values, ends, |x| x as i32);
+            check_bounded::<u32>(device, &values, ends, |x| x as u32);
+        }
+    });
+}
