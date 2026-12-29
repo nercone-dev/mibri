@@ -1,7 +1,8 @@
 //! Matrix units.
 
-use super::{IntoIndex, IntoValue, Number, PlaceRoot, Variable, View};
-use crate::ir::{Builder, MemoryPlace, SharedID, Statement, Tile as TileVariable, TileID, TileShape, TileUse};
+use super::implement::copy_and_debug;
+use super::{IntoIndex, IntoValue, Number, Scalar, TileShape, Variable, View};
+use crate::ir::{self, Address, Builder, MemoryPlace, Statement, TileID, TileUse};
 use std::marker::PhantomData;
 
 /// A small matrix spread over the lanes of a subgroup, for the matrix units of
@@ -16,19 +17,7 @@ pub struct Tile<T> {
     of: PhantomData<fn() -> T>,
 }
 
-impl<T> std::fmt::Debug for Tile<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Tile").field(&self.id).finish()
-    }
-}
-
-impl<T> Clone for Tile<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for Tile<T> {}
+copy_and_debug!(Tile.id);
 
 impl<T: Number> Tile<T> {
     fn new(shape: TileShape, role: TileUse) -> Self {
@@ -37,7 +26,7 @@ impl<T: Number> Tile<T> {
                 b.error(format!("the device has no matrix unit for {shape:?}"));
             }
         });
-        let id = Builder::with(|b| b.tile(TileVariable { shape, role }));
+        let id = Builder::with(|b| b.tile(ir::Tile { shape, role }));
         Self { id, of: PhantomData }
     }
 
@@ -61,7 +50,7 @@ impl<T: Number> Tile<T> {
         tile
     }
 
-    fn expect(scalar: crate::ir::Scalar) {
+    fn expect(scalar: Scalar) {
         if scalar != T::SCALAR {
             Builder::with(|b| b.error(format!("the tile has elements of {scalar:?}, not {:?}", T::SCALAR)));
         }
@@ -73,14 +62,10 @@ impl<T: Number> Tile<T> {
     }
 
     fn place(memory: View<T>, start: impl IntoIndex) -> MemoryPlace {
-        let base = memory.at(start).base();
-        match base.root {
-            PlaceRoot::Buffer(address) => MemoryPlace::Buffer(crate::ir::Address { bound: None, ..address }),
-            PlaceRoot::Shared { first, index } => MemoryPlace::Shared { id: SharedID(first.0 + base.leaf), index },
-            PlaceRoot::Local { .. } => Builder::with(|b| {
-                b.error("a tile is loaded from a buffer or a shared array");
-                MemoryPlace::Shared { id: SharedID(0), index: b.u32(0) }
-            }),
+        match memory.at(start).base().memory("a tile is loaded from a buffer or a shared array") {
+            // One element inside says nothing about the others: the caller vouches for all.
+            MemoryPlace::Buffer(address) => MemoryPlace::Buffer(Address { bound: None, ..address }),
+            shared => shared,
         }
     }
 
@@ -91,8 +76,8 @@ impl<T: Number> Tile<T> {
     ///
     /// The whole tile must lie in the memory: it is not checked. In a buffer
     /// its address and the bytes from row to row must be multiples of
-    /// [`Target::tile_alignment`](crate::ir::Target::tile_alignment), in a
-    /// shared array the bytes before it and from row to row as well.
+    /// [`Tile::alignment`], in a shared array the bytes before it and from row
+    /// to row as well.
     pub unsafe fn load(self, memory: View<T>, start: impl IntoIndex, stride: impl IntoValue<u32>) {
         self.read(memory, start, stride, false);
     }
@@ -157,5 +142,11 @@ impl Tile<f32> {
     /// The products the target has instructions for.
     pub fn shapes() -> Vec<TileShape> {
         Builder::with(|b| b.target().tiles.clone())
+    }
+
+    /// Bytes that the address of a tile in a buffer, and those from row to row (or
+    /// column to column), must be multiples of.
+    pub fn alignment() -> u32 {
+        Builder::with(|b| b.target().tile_alignment)
     }
 }

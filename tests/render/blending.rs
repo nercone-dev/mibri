@@ -34,7 +34,7 @@ fn factors_say_what_blending_takes() {
         _ => unreachable!("not in the list"),
     };
     Devices::each(|device| {
-        let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+        let whole = whole([4, 4]);
         // Those next to each other in the list, and each with itself: every
         // factor on both sides.
         for (i, source) in ALL.into_iter().enumerate() {
@@ -57,7 +57,7 @@ fn blending_reads_the_alpha_that_is_missing() {
         for (format, size) in [(TextureFormat::R32Float, 1), (TextureFormat::RG32Float, 2)] {
             let descriptor = TextureDescriptor::new(format, 4, 4).target();
             let target = device.texture(descriptor).unwrap();
-            let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+            let whole = whole([4, 4]);
             let state = DrawState::default()
                 .blend(Blend::Factors { source: BlendFactor::TargetAlpha, target: BlendFactor::SourceColor });
             clear(device, &target, [0.0; 4]);
@@ -92,13 +92,9 @@ fn colours_are_blended_in_order() {
         // Many triangles over each other: the last one is seen.
         clear(device, &target, [0.0; 4]);
         let many = device.buffer_from(&(0..5000 * 3).map(|i| clip[i % 3]).collect::<Vec<_>>()).unwrap();
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK), |pass| {
-                pass.draw(numbered(&many), show_number(), DrawState::default(), 0..15000, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &Targets::new(&target, BLACK), |pass| {
+            pass.draw(numbered(&many), show_number(), DrawState::default(), 0..15000, 0..1)
+        });
         Picture::read(&target).expect(|_, _| [4999.0, 0.0, 0.0, 1.0], 0.0);
     });
 }
@@ -107,7 +103,7 @@ fn colours_are_blended_in_order() {
 fn unorm_targets_limit_colours_before_blending() {
     Devices::each(|device| {
         let target = device.texture(TextureDescriptor::new(TextureFormat::R8Unorm, 4, 4).target()).unwrap();
-        let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+        let whole = whole([4, 4]);
         let cases = [
             (Blend::Over, [-1.0f32, 0.0, 0.0, 0.9], 0.1f32),
             (Blend::Over, [3.0, 0.0, 0.0, 1.0], 1.0),
@@ -169,7 +165,7 @@ fn blending_keeps_every_code() {
 #[test]
 fn small_halves_blend_alike_in_any_number_of_passes() {
     Devices::each(|device| {
-        let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+        let whole = whole([4, 4]);
         let buffer = device.buffer_from(&whole).unwrap();
         for amount in [2e-8f32, 4e-8, 1e-7, 3e-5, -4e-8] {
             let sum = |passes: u32, draws: u32| {

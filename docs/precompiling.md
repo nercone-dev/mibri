@@ -1,35 +1,38 @@
 # Compiling kernels with the program
 
-Without preparation, kernels are compiled when they are first used ([devices.md](devices.md#how-kernels-run)). The
-driver of a GPU takes between a tenth of a millisecond and a second for each. For the CPU backend Cranelift does it,
-whose code is slower than that of Rust's compiler. Where it cannot, because the system lets no program make code, it does
-not know the processor, or the feature `jit` is off, kernels are interpreted. That takes many times as
-long for most of them ([platforms.md](platforms.md#the-three-engines-of-the-cpu-backend)).
+A build script can compile the kernels together with your program. This is recommended for all
+programs, and matters most for CPUs and for HIP.
 
-A build script changes that. It goes through the work of the program once, on a device that does nothing,
-and every kernel that this device is asked for becomes a part of the program:
+| Device | What becomes part of the program | What you gain |
+|---|---|---|
+| CPU | Machine code. Mibri writes the kernels as Rust, and the compiler of your program does the rest | Code that is up to twice as fast as that of the JIT, and nothing left to compile |
+| Apple's GPUs | A Metal library, if Xcode's Metal Toolchain is installed where the program is built. Otherwise the source | Kernels start sooner |
+| Vulkan | SPIR-V | Kernels start sooner |
+| NVIDIA (CUDA) | PTX | Kernels start sooner |
+| AMD (HIP) | Machine code for one architecture, if ROCm is installed where the program is built. No GPU is needed | Kernels start sooner, which saves a good part of a second for each |
 
-| Device | What is in the program |
-|---|---|
-| Processor | Machine code. Mibri writes the kernels as Rust, and the compiler of your program does the rest |
-| Apple's GPUs | A Metal library, if Xcode's Metal Toolchain is installed where the program is built, and source otherwise |
-| Vulkan | SPIR-V |
-| NVIDIA (CUDA) | PTX |
-| AMD (HIP) | Machine code for an architecture, if ROCm is installed where the program is built (no GPU is needed) |
+GPUs run the kernels just as fast without this.
 
-## How to
+Without a build script, kernels are compiled [when they are first
+used](devices.md#engines-how-kernels-run). A GPU's driver takes between a tenth of a millisecond and
+a second for each. On the CPU, Cranelift compiles them. Where it cannot, kernels are interpreted,
+which takes [many times as long](platforms.md#the-three-engines-of-the-cpu-backend) for most of
+them. This happens if the system lets no program make code, if Cranelift does not know the
+processor, or if the feature `jit` is off.
 
-Mibri has to be a dependency of the build script, too, where it needs no backend:
+## How to do it
 
-```toml
-[dependencies]
-mibri = "1.0.1"
+**1. Make Mibri a dependency of the build script too.** It needs no backend there:
 
-[build-dependencies]
-mibri = { version = "1.0.1", default-features = false }
+```bash
+cargo add mibri
+cargo add --build mibri --no-default-features
 ```
 
-The build script needs the source of the kernels: as a module of its own, or in a crate that both depend on.
+**2. Rehearse the program in the build script.** The script goes through the work of the program
+once, on a device that does nothing. Every kernel that this device is asked for becomes a part of
+the program. The script needs the source of the kernels, as a module of its own or in a crate that
+both depend on.
 
 ```rust,no_run
 // build.rs
@@ -68,7 +71,7 @@ fn main() -> Result<()> {
 }
 ```
 
-The program takes the kernels from there:
+**3. Give the kernels to the device:**
 
 ```rust,ignore
 use mibri::{Device, DeviceOptions};
@@ -78,53 +81,71 @@ mibri::precompiled!(static KERNELS);
 let device = Device::with_options(DeviceOptions { precompiled: vec![&KERNELS], ..DeviceOptions::default() })?;
 ```
 
-`precompiled!()` with nothing in the parentheses gives a value instead, for places where no `static` fits.
+**4. In a debug build, optimize the kernels anyway.** Without optimization they are slower than
+interpreted ones. See [below](#optimization).
 
 [examples/benchmark](../examples/benchmark) is a whole program that does this.
 
+If your build script tells Cargo what to watch (`cargo::rerun-if-changed`), name every file with
+kernels. The script does not run again by itself when ROCm or Xcode are updated.
+
 ## What to rehearse
 
-Only kernels that the build script comes across are compiled. A kernel is another one for other types, other
-values of a `#[constant]`, another workgroup size, and for draws without rendering hardware also for another
-blend mode, format, number of samples and pair of shaders. Algorithms choose among kernels by sizes, too: rehearse with
-the sizes that you will use. Buffers cost little there, because no kernel runs. What a buffer gives back is what the
-host wrote or copied there last, and zero elsewhere, whatever kernels should have written: do not decide by results what is done next.
-Textures give zeros. How a dispatch says its size makes no difference: a kernel with a small workgroup, which GPUs run in another
-way if the size comes from memory, is compiled for both.
+Only kernels that the build script comes across are compiled. Each of these makes another kernel:
 
-To find what is missing, set `DeviceOptions::engines` to `Engines::only(Engine::Precompiled)`: then a device refuses all
-other kernels, and the error names them. Otherwise they go to the next engine, as if there was no build script.
-A kernel is found by a hash of all that it is made of. If you change one and it is not compiled
-anew, the old code is not used by mistake.
+- other types,
+- another value of a `#[constant]`,
+- another size of the workgroup,
+- for draws without rendering hardware: another blend mode, format, number of samples, or pair of
+  shaders.
+
+Algorithms choose among kernels by size, so rehearse them with the sizes that you will use. Buffers
+cost little there, because no kernel runs. It makes no difference whether you rehearse a dispatch
+with a fixed size or with `Dispatch::Indirect`.
+
+Do not let results decide what the rehearsal does next. Reading a buffer gives what the host wrote
+or copied there last, and zero elsewhere, whatever kernels should have written. Textures give zeros.
+
+## Finding what is missing
+
+Allow the device only kernels that were compiled ahead. It then refuses all others with an error
+that names them:
+
+```rust,ignore
+let engines = Engines::only(Engine::Precompiled);
+let options = DeviceOptions { precompiled: vec![&KERNELS], engines, ..DeviceOptions::default() };
+```
+
+Otherwise a missing kernel goes to the next engine, as if there was no build script.
+
+A kernel is found by a hash of everything it is made of. If you change a kernel and it is not
+compiled again, the old code is not used by mistake.
+
+A program that has all of its kernels can leave Cranelift out: use `default-features = false`, and
+name the features that it needs without `jit`.
 
 ## For which devices
 
-`Precompiler::processors` gives the processors that the program is built for: on x86-64 those with AVX2 and all
-others, and one for every other architecture. For GPUs say which ones you expect:
+`Precompiler::processors` gives the processors that the program is built for. On x86-64 there are
+two, those with AVX2 and all others. Every other architecture has one.
 
-| | |
+For GPUs, say which ones you expect, and call `Precompiler::record` with each profile:
+
+| Profile | |
 |---|---|
-| `Profile::metal(matrix_units)` | `true` for the GPUs from the M5 on in programs for macOS 26.2 or newer, `false` for all others |
-| `Profile::cuda(capability)` | 70, 72, 75 or 80 for 7.0 to 8.0. All later ones use the code for 80 |
-| `Profile::hip(architecture)` | Such as `"gfx1200"`: code for one runs on no other. The build dependency needs `features = ["hip"]` for this |
-| `Device::profile` | That of a device you have. Print it, to write it down for the build script. The only way for Vulkan, whose drivers differ too much |
+| `Profile::metal(matrix_units)` | `true` for GPUs from the M5 on, in programs for macOS 26.2 or newer. `false` for all others |
+| `Profile::cuda(capability)` | The compute capability, such as 75 for 7.5. There is separate code for 7.0, 7.2, 7.5 and 8.0. All later GPUs use the code for 8.0 |
+| `Profile::hip(architecture)` | Such as `"gfx1200"`. Code for one architecture runs on no other. The build dependency needs `features = ["hip"]`, and the program has to be built on Linux or Windows |
+| `Device::profile` | The profile of a device that you have. Print it, and write it down in the build script. This is the only way for Vulkan, whose drivers differ too much |
 
-Where the compiler for a GPU is not installed, the build script warns, and the device compiles these kernels itself.
-
-GPUs run kernels as fast without this. They only start sooner, which matters most for HIP. A kernel for a
-Vulkan device with other abilities than the profile says is translated when it is used.
-
-A program that has all of its kernels can leave Cranelift out, with `default-features = false` and the features it needs
-without `jit`.
+Where the compiler for a GPU is not installed, the build script warns, and the device compiles these
+kernels itself. If a Vulkan device has other abilities than the profile says, its kernels are
+translated when they are used.
 
 ## Optimization
 
-Loops are written several times: with questions at the ends of buffers and without in between. Expect twice the source of the
-kernels, and executables that are some percent larger.
-
-
-Kernels for processors are compiled as a part of your crate. Without optimization they are slower than
-interpreted ones, and large ones need megabytes of stack. Put them into a crate of their own, which is optimized always:
+Kernels for processors are compiled as a part of your crate. Without optimization, large ones also
+need megabytes of stack. So put the kernels into a crate of their own, and always optimize it:
 
 ```toml
 # In the Cargo.toml of the workspace
@@ -133,22 +154,39 @@ opt-level = 3
 debug = false
 ```
 
-Without the second line a kernel of some thousand operations takes many times as long to compile.
+- `debug = false` matters: with debug information, a kernel of some thousand operations takes many
+  times as long to compile.
+- Do not use `opt-level = 1`. The compiler of Rust 1.101 was seen to crash there, for one of 700
+  random kernels.
 
-(Not `opt-level = 1`: the compiler of Rust 1.101 was seen to crash there, for one of 700 random kernels.)
-
-Hundreds of kernels are compiled faster by several threads. `codegen-units` says how many, which programs often
-set to 1 for a release. Kernels lose nothing by it, as each is a function of its own:
+Several threads compile hundreds of kernels faster. `codegen-units` says how many there are, and
+programs often set it to 1 for a release. Kernels lose nothing by a higher number, because each is a
+function of its own:
 
 ```toml
 [profile.release.package.my-kernels]
 codegen-units = 16
 ```
 
-It takes `precompiled!(static KERNELS)` for that. Rust makes one unit of all that lies inside of a value, as of `precompiled!()`.
+## Details
 
-The code of the kernels is `unsafe` inside. A crate with `#![forbid(unsafe_code)]` cannot hold it, which is another
-reason for a crate of its own.
+- Loops are written several times, with and without checks for the ends of buffers. Expect twice the
+  source of the kernels, and executables that are some percent larger.
+- The code of the kernels is `unsafe` inside. A crate with `#![forbid(unsafe_code)]` cannot hold it,
+  which is another reason for a crate of its own.
+- `precompiled!(static KERNELS)` also makes a private module with the name `KERNELS`. Put a `#[cfg]`
+  in front of the whole macro.
+- The macro allows some lints for that module. A crate with `#![forbid(...)]` of one of them refuses
+  it, and has to write the module itself:
 
-If your build script tells Cargo what to watch (`cargo::rerun-if-changed`), name every file with kernels. It does
-not run again by itself when ROCm or Xcode are updated.
+  ```rust,ignore
+  #[allow(warnings)]
+  mod kernels {
+      include!(concat!(env!("OUT_DIR"), "/mibri/kernels.rs"));
+  }
+  static KERNELS: mibri::Precompiled = kernels::PRECOMPILED;
+  ```
+
+- Attributes and a visibility can be written inside the macro: `precompiled!(pub static KERNELS)`.
+- The program and its build script need [the same version of
+  Mibri](stability.md#kernels-that-were-compiled-ahead).

@@ -5,13 +5,6 @@ use crate::device::{BackendKind, DeviceInfo, DeviceOptions};
 use crate::error::{Error, Result};
 use std::sync::Arc;
 
-/// A backend of this build.
-struct Entry {
-    kind: BackendKind,
-    list: fn() -> Vec<DeviceInfo>,
-    open: fn(usize, &DeviceOptions, bool) -> Result<Arc<dyn Backend>>,
-}
-
 /// The backends of this build.
 pub struct Backends;
 
@@ -56,4 +49,11 @@ impl Backends {
         }
         Ok(backend)
     }
+}
+
+/// How to find and open the devices of a backend.
+struct Entry {
+    kind: BackendKind,
+    list: fn() -> Vec<DeviceInfo>,
+    open: fn(usize, &DeviceOptions, bool) -> Result<Arc<dyn Backend>>,
 }

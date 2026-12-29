@@ -1,9 +1,13 @@
-//! Rows of lanes in the registers of a processor.
+//! Operations of whole rows, with the vector instructions of a processor.
 //!
 //! The compiler finds vectors in plain loops over lanes, but not in all: it gives
 //! up on long chains of operations. So the operations that kernels are mostly
 //! made of name their instructions here, where the standard library has them.
 //! Everything else is one lane after the other, and left to the compiler.
+//!
+//! The traits have a plain loop for each operation. `V` stands for the instructions, [`Usual`] or
+//! `AVX2`, and the file for them (`neon`, `sse2`, `avx2`) replaces the loops that it has something better
+//! for.
 
 use super::lanes::{Lanes, Mask};
 use crate::compile::processor::scalar::{Convert, Float, Half, Integer, Number, Word};
@@ -295,8 +299,7 @@ pub trait Vectors: Sized {
     }
 }
 
-/// Goes through rows a register at a time. If they do not fill registers, `$plain`
-/// is used instead.
+/// Goes through rows a register at a time. If they do not fill registers, it is `$plain`.
 #[allow(unused_macros)]
 macro_rules! registers {
     ($lanes:literal: |$($operand:ident: $from:ty),+| -> $to:ty { $body:expr }, $plain:expr) => {{
@@ -366,9 +369,16 @@ plain! { Usual:
     IntegerRows for i8, u8, i16, u16, i64, u64;
 }
 
+// (These use the macros above, which have to come first.)
 cfg_select! {
-    target_arch = "x86_64" => {}
-    all(target_arch = "aarch64", target_endian = "little") => {}
+    target_arch = "x86_64" => {
+        mod avx2;
+        /// What every x86-64 processor has: SSE2.
+        mod sse2;
+    }
+    all(target_arch = "aarch64", target_endian = "little") => {
+        mod neon;
+    }
     _ => {
         plain! { Usual:
             NumberRows for i32, u32, f32, f64;
@@ -379,13 +389,3 @@ cfg_select! {
         impl Vectors for Usual {}
     }
 }
-
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-mod neon;
-
-/// What every x86-64 processor has: SSE2.
-#[cfg(target_arch = "x86_64")]
-mod sse2;
-
-#[cfg(target_arch = "x86_64")]
-mod avx2;

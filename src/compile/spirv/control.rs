@@ -1,7 +1,7 @@
 //! Statements, and the ways through them.
 
-use super::grammar::{Capability, Op as Code, Scope, StorageClass};
-use super::{ID, SPIRVWriter};
+use super::grammar::{Capability, MemorySemantics as S, Op as Code, Scope};
+use super::{ID, Loop, SPIRVWriter};
 use crate::ir::*;
 
 impl<'a> SPIRVWriter<'a> {
@@ -21,72 +21,33 @@ impl<'a> SPIRVWriter<'a> {
     /// Writes a statement, and tells whether the next one is reached.
     fn statement(&mut self, statement: &Statement) -> bool {
         match statement {
-            Statement::Let(id, op) => {
-                let value = self.operation(*id, op);
-                self.values[id.0 as usize] = Some(value);
-            }
+            Statement::Let(id, op) => self.assign(*id, op),
             Statement::Texture(ids, op) => self.texture(ids, op),
-            Statement::StoreTexture { texture, at, value } => {
-                let image = self.storage_image(*texture);
-                let [x, y] = at.map(|v| self.value(v));
-                let place = self.vector_type(Scalar::U32, 2);
-                let place = self.result(Code::CompositeConstruct, place, &[x, y]);
-                let texel = self.vector_type(Scalar::F32, 4);
-                let texel = self.result(Code::CompositeConstruct, texel, &value.map(|v| self.value(v)));
-                self.act(Code::ImageWrite, &[image, place, texel]);
-            }
-            Statement::Store { address, value } => {
-                let scalar = self.kernel.scalar(*value);
-                let value = self.value(*value);
-                self.guarded(address, None, |this| {
-                    let place = this.place(address);
-                    this.store_to(place, scalar, address.stride, value);
-                    None
-                });
-            }
-            Statement::StoreLocal { id, index, value } => {
-                let scalar = self.kernel.scalar(*value);
-                let place = self.element(StorageClass::Function, self.locals[id.0 as usize], *index, scalar);
-                self.act(Code::Store, &[place, self.value(*value)]);
-            }
-            Statement::StoreShared { id, index, value } => {
-                let (scalar, array) = self.shared[id.0 as usize];
-                let place = self.element(StorageClass::Workgroup, array, Some(*index), scalar);
-                let value = self.bitcast(self.kernel.scalar(*value), scalar, self.value(*value));
-                self.act(Code::Store, &[vec![place, value], self.visible(None)].concat());
-            }
+            Statement::StoreTexture { texture, at, value } => self.store_texture(*texture, at, value),
+            Statement::Store { address, value } => self.store(address, *value),
+            Statement::StoreLocal { id, index, value } => self.store_local(*id, *index, *value),
+            Statement::StoreShared { id, index, value } => self.store_shared(*id, *index, *value),
             Statement::If { condition, then, otherwise } => return self.branch(*condition, then, otherwise),
             Statement::For { index, start, end, body } => self.count(*index, *start, *end, body),
             Statement::While { head, condition, body } => self.repeat(head, *condition, body),
-            Statement::Break | Statement::Continue => {
-                if let Some((exit, next)) = self.loops.last().copied() {
-                    self.jump(if matches!(statement, Statement::Break) { exit } else { next });
-                    return false;
-                }
-            }
+            Statement::Break => return self.leave_loop(true),
+            Statement::Continue => return self.leave_loop(false),
             Statement::Return => {
                 self.act(Code::Return, &[]);
                 return false;
             }
-            Statement::Discard => self.demote(),
+            Statement::Discard => self.discard(),
             Statement::Barrier => self.barrier(),
-            Statement::TileZero(tile) => self.clear_tile(*tile),
+            Statement::TileZero(id) => self.clear_tile(*id),
             Statement::TileLoad { tile, place, stride, transposed } => {
-                self.load_tile(*tile, place, *stride, *transposed);
+                self.move_tile(*tile, place, *stride, *transposed, true);
             }
             Statement::TileStore { tile, place, stride, transposed } => {
-                self.store_tile(*tile, place, *stride, *transposed);
+                self.move_tile(*tile, place, *stride, *transposed, false);
             }
             Statement::TileMultiply { accumulator, a, b } => self.multiply_tiles(*accumulator, *a, *b),
         }
         true
-    }
-
-    /// Keeps the pixel from being written.
-    pub(super) fn demote(&mut self) {
-        self.capability(Capability::DemoteToHelperInvocation);
-        self.before_1_6("SPV_EXT_demote_to_helper_invocation");
-        self.act(Code::DemoteToHelperInvocation, &[]);
     }
 
     /// Writes both ways of a branch, and tells whether its end is reached.
@@ -135,7 +96,7 @@ impl<'a> SPIRVWriter<'a> {
         self.act(Code::BranchConditional, &[more, inside, exit]);
         self.label(inside);
         self.values[index.0 as usize] = Some(i);
-        self.loops.push((exit, next));
+        self.loops.push(Loop { exit, next });
         if self.block(body) {
             self.jump(next);
         }
@@ -156,7 +117,7 @@ impl<'a> SPIRVWriter<'a> {
         self.act(Code::LoopMerge, &[exit, next, 0]);
         self.jump(first);
         self.label(first);
-        self.loops.push((exit, next));
+        self.loops.push(Loop { exit, next });
         if self.block(head) {
             self.act(Code::BranchConditional, &[self.value(condition), inside, exit]);
             self.label(inside);
@@ -170,8 +131,33 @@ impl<'a> SPIRVWriter<'a> {
         self.label(exit);
     }
 
+    /// Writes a jump out of a round, and tells whether the next statement is
+    /// reached.
+    fn leave_loop(&mut self, is_break: bool) -> bool {
+        let Some(Loop { exit, next }) = self.loops.last().copied() else { return true };
+        self.jump(if is_break { exit } else { next });
+        false
+    }
+
+    /// Does something only if the condition holds.
+    pub(super) fn only_if(&mut self, condition: ID, f: impl FnOnce(&mut Self)) {
+        let (then, merge) = (self.id(), self.id());
+        self.act(Code::SelectionMerge, &[merge, 0]);
+        self.act(Code::BranchConditional, &[condition, then, merge]);
+        self.label(then);
+        f(self);
+        self.jump(merge);
+        self.label(merge);
+    }
+
+    /// Keeps the pixel from being written.
+    pub(super) fn discard(&mut self) {
+        self.capability(Capability::DemoteToHelperInvocation);
+        self.before_1_6("SPV_EXT_demote_to_helper_invocation");
+        self.act(Code::DemoteToHelperInvocation, &[]);
+    }
+
     fn barrier(&mut self) {
-        use super::grammar::MemorySemantics as S;
         let mut semantics = S::ACQUIRE_RELEASE | S::UNIFORM_MEMORY | S::WORKGROUP_MEMORY | S::IMAGE_MEMORY;
         if self.vulkan_memory() {
             semantics |= S::MAKE_AVAILABLE | S::MAKE_VISIBLE;

@@ -3,6 +3,7 @@
 use crate::types::Swizzle;
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::{Attribute, Data, DeriveInput, Error, Field, Fields, Result, Type, Visibility};
 
 /// A structure that kernels compute with.
@@ -46,11 +47,16 @@ impl Structure {
             value: format_ident!("{name}Value"),
             place: format_ident!("{name}Place"),
             types: fields.iter().map(|field| field.ty.clone()).collect(),
-            converters: names.iter().map(|name| format_ident!("__value_{name}")).collect(),
+            converters: names.iter().map(Self::converter).collect(),
             name,
             fields,
             names,
         })
+    }
+
+    /// The function of the structure that makes a value of its field `name`.
+    pub fn converter(name: &Ident) -> Ident {
+        format_ident!("__value_{}", name.unraw())
     }
 
     /// Whether the structure is `repr(C)`, and whether it is packed.
@@ -88,16 +94,16 @@ impl Structure {
             #[allow(missing_docs)]
             #[derive(Clone, Copy, Debug)]
             #visibility struct #value {
-                #(#visibilities #names: <#types as ::mibri::kernel::KernelType>::Value,)*
+                #(#visibilities #names: <#types as ::mibri::support::KernelType>::Value,)*
             }
 
             #[doc = #place_doc]
             #[allow(missing_docs)]
             #[derive(Clone, Copy, Debug)]
             #visibility struct #place {
-                #(#visibilities #names: <#types as ::mibri::kernel::KernelType>::Place,)*
+                #(#visibilities #names: <#types as ::mibri::support::KernelType>::Place,)*
                 #[doc(hidden)]
-                __base: ::mibri::kernel::BaseOf<#name>,
+                __base: ::mibri::support::BaseOf<#name>,
             }
         }
     }
@@ -111,7 +117,7 @@ impl Structure {
         let method = |result: &str| {
             let result = format_ident!("{result}");
             let methods = fields.iter().map(move |Field { vis, ident, ty, .. }| {
-                quote!(#vis fn #ident(self) -> <#ty as ::mibri::kernel::KernelType>::#result { self.#ident })
+                quote!(#vis fn #ident(self) -> <#ty as ::mibri::support::KernelType>::#result { self.#ident })
             });
             quote!(#(#methods)*)
         };
@@ -134,8 +140,8 @@ impl Structure {
                 #(
                     #[doc(hidden)]
                     #visibility fn #converters(
-                        value: impl ::mibri::kernel::IntoValue<#types>,
-                    ) -> <#types as ::mibri::kernel::KernelType>::Value {
+                        value: impl ::mibri::support::IntoValue<#types>,
+                    ) -> <#types as ::mibri::support::KernelType>::Value {
                         value.into_value()
                     }
                 )*
@@ -150,9 +156,9 @@ impl Structure {
             // (Always so if the host has 64 bits.)
             const _: () = assert!(
                 ::core::mem::size_of::<#name>() as u32
-                    % <#name as ::mibri::kernel::KernelType>::ALIGN == 0
+                    % <#name as ::mibri::support::KernelType>::ALIGN == 0
                     #(&& ::core::mem::offset_of!(#name, #names) as u32
-                        % <#types as ::mibri::kernel::KernelType>::ALIGN == 0)*,
+                        % <#types as ::mibri::support::KernelType>::ALIGN == 0)*,
                 "devices need every field of a KernelType at a multiple of its size, and this processor does not: \
                  put larger fields first, and fill the end",
             );
@@ -164,12 +170,12 @@ impl Structure {
 
             // SAFETY: `repr(C)`, every field is plain data (checked below) and
             // there is no padding (checked above).
-            unsafe impl ::mibri::bytemuck::Zeroable for #name {}
+            unsafe impl ::mibri::support::Zeroable for #name {}
             // SAFETY: as above.
-            unsafe impl ::mibri::bytemuck::Pod for #name {}
+            unsafe impl ::mibri::support::Pod for #name {}
 
             const _: fn() = || {
-                fn is_plain<T: ::mibri::bytemuck::Pod>() {}
+                fn is_plain<T: ::mibri::support::Pod>() {}
                 #(is_plain::<#types>();)*
             };
         }
@@ -180,12 +186,12 @@ impl Structure {
         quote! {
             // SAFETY: the leaves are those of the fields, in their order, which
             // lie where `repr(C)` puts them.
-            unsafe impl ::mibri::kernel::KernelType for #name {
+            unsafe impl ::mibri::support::KernelType for #name {
                 const ALIGN: u32 = {
                     let mut most = 1;
                     #(
-                        if <#types as ::mibri::kernel::KernelType>::ALIGN > most {
-                            most = <#types as ::mibri::kernel::KernelType>::ALIGN;
+                        if <#types as ::mibri::support::KernelType>::ALIGN > most {
+                            most = <#types as ::mibri::support::KernelType>::ALIGN;
                         }
                     )*
                     most
@@ -194,51 +200,51 @@ impl Structure {
                 type Value = #value;
                 type Place = #place;
 
-                fn leaves(offset: u32, out: &mut ::std::vec::Vec<::mibri::kernel::Leaf>) {
+                fn leaves(offset: u32, out: &mut ::std::vec::Vec<::mibri::support::Leaf>) {
                     #(
-                        <#types as ::mibri::kernel::KernelType>::leaves(
+                        <#types as ::mibri::support::KernelType>::leaves(
                             offset + ::core::mem::offset_of!(#name, #names) as u32,
                             out,
                         );
                     )*
                 }
 
-                unsafe fn from_leaves(__leaves: &[::mibri::ir::ValueID]) -> #value {
+                unsafe fn from_leaves(__leaves: &[::mibri::support::ValueID]) -> #value {
                     let mut __rest = __leaves;
                     #(
                         let (__first, __others) =
-                            __rest.split_at(<#types as ::mibri::kernel::KernelType>::leaf_count());
+                            __rest.split_at(<#types as ::mibri::support::KernelType>::leaf_count());
                         // SAFETY: these are the leaves of the field.
-                        let #converters = unsafe { <#types as ::mibri::kernel::KernelType>::from_leaves(__first) };
+                        let #converters = unsafe { <#types as ::mibri::support::KernelType>::from_leaves(__first) };
                         __rest = __others;
                     )*
                     let _ = __rest;
                     #value { #(#names: #converters),* }
                 }
 
-                fn to_leaves(value: &#value, out: &mut ::std::vec::Vec<::mibri::ir::ValueID>) {
-                    #(<#types as ::mibri::kernel::KernelType>::to_leaves(&value.#names, out);)*
+                fn to_leaves(value: &#value, out: &mut ::std::vec::Vec<::mibri::support::ValueID>) {
+                    #(<#types as ::mibri::support::KernelType>::to_leaves(&value.#names, out);)*
                 }
 
-                unsafe fn place(__base: ::mibri::kernel::PlaceBase) -> #place {
+                unsafe fn place(__base: ::mibri::support::PlaceBase) -> #place {
                     let mut __leaf = 0;
                     #(
                         // SAFETY: the fields are parts of the structure.
                         let #converters = unsafe {
-                            <#types as ::mibri::kernel::KernelType>::place(
+                            <#types as ::mibri::support::KernelType>::place(
                                 __base.part(__leaf, ::core::mem::offset_of!(#name, #names) as u32),
                             )
                         };
-                        __leaf += <#types as ::mibri::kernel::KernelType>::leaf_count();
+                        __leaf += <#types as ::mibri::support::KernelType>::leaf_count();
                     )*
                     let _ = __leaf;
                     // SAFETY: passed on to the caller.
-                    let __base = unsafe { ::mibri::kernel::BaseOf::new(__base) };
+                    let __base = unsafe { ::mibri::support::BaseOf::new(__base) };
                     #place { #(#names: #converters,)* __base }
                 }
 
                 fn constant(self) -> #value {
-                    #value { #(#names: ::mibri::kernel::KernelType::constant(self.#names)),* }
+                    #value { #(#names: ::mibri::support::KernelType::constant(self.#names)),* }
                 }
             }
         }
@@ -249,21 +255,21 @@ impl Structure {
         let Self { name, value, place, .. } = self;
         quote! {
             // SAFETY: places are only made by `KernelType::place`.
-            unsafe impl ::mibri::kernel::Variable for #place {
+            unsafe impl ::mibri::support::Variable for #place {
                 type Type = #name;
 
-                fn base(&self) -> ::mibri::kernel::PlaceBase {
+                fn base(&self) -> ::mibri::support::PlaceBase {
                     self.__base.get()
                 }
             }
 
-            impl ::mibri::kernel::IntoValue<#name> for #value {
+            impl ::mibri::support::IntoValue<#name> for #value {
                 fn into_value(self) -> #value {
                     self
                 }
             }
 
-            impl ::mibri::kernel::Staged for #value {
+            impl ::mibri::support::Staged for #value {
                 type Type = #name;
 
                 fn stage(self) -> #value {
@@ -271,10 +277,10 @@ impl Structure {
                 }
             }
 
-            impl ::mibri::kernel::Argument for #name {
+            impl ::mibri::support::Argument for #name {
                 type Host<'a> = Self;
 
-                fn bind(host: Self, invocation: &mut ::mibri::Invocation) {
+                fn bind(host: Self, invocation: &mut ::mibri::support::Invocation) {
                     invocation.data(&host);
                 }
             }

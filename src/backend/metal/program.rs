@@ -1,15 +1,15 @@
-//! Pipelines.
+//! Compiled kernels, and pairs of shaders.
 
 use super::Object;
 use super::context::Context;
 use super::texture::MetalTexture;
-use crate::backend::Program;
+use crate::backend::{PipelineState, Program};
 use crate::compile::c::CWriter;
 use crate::device::BackendKind;
 use crate::error::{Error, Result};
 use crate::ir::{Builtin, Kernel, Op};
 use crate::precompile::Profile;
-use crate::render::{BlendFactor, DepthCompare, PipelineState};
+use crate::render::{BlendFactor, DepthCompare};
 use objc2::rc::autoreleasepool;
 use objc2_metal::*;
 use std::any::Any;
@@ -54,8 +54,8 @@ impl MetalProgram {
             let name = format!("{} and {}", vertex.name, fragment.name);
             let function = |kernel: &Kernel, entry: &str| Context::function(&*context.library_of(kernel)?, entry);
             let descriptor = MTLRenderPipelineDescriptor::new();
-            descriptor.setVertexFunction(Some(&*function(vertex, "mibri_vertex")?));
-            descriptor.setFragmentFunction(Some(&*function(fragment, "mibri_fragment")?));
+            descriptor.setVertexFunction(Some(&*function(vertex, CWriter::VERTEX_ENTRY)?));
+            descriptor.setFragmentFunction(Some(&*function(fragment, CWriter::FRAGMENT_ENTRY)?));
             descriptor.setRasterSampleCount(state.samples as usize);
             for (index, format) in state.colors.iter().enumerate() {
                 // SAFETY: a pass has at most four colours.

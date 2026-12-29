@@ -1,4 +1,4 @@
-//! A window's layer.
+//! The contents of a window: a layer of Metal's on top of its view.
 
 use super::context::Context;
 use super::queue::MetalQueue;
@@ -18,7 +18,6 @@ use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use raw_window_handle::RawWindowHandle;
 use std::sync::Arc;
 
-/// A window's Metal layer.
 pub(super) struct MetalSurface {
     layer: Retained<CAMetalLayer>,
     drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,

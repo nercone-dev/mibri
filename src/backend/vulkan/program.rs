@@ -2,12 +2,12 @@
 
 use super::context::Context;
 use super::texture::VulkanTexture;
-use crate::backend::Program;
+use crate::backend::{PipelineState, Program};
 use crate::compile::spirv::SPIRVWriter;
 use crate::device::BackendKind;
 use crate::error::{Error, Result};
 use crate::ir::Kernel;
-use crate::render::{Blend, BlendFactor, Cull, DepthCompare, PipelineState, Topology};
+use crate::render::{Blend, BlendFactor, Cull, DepthCompare, Topology};
 use ash::vk;
 use std::any::Any;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ pub(super) struct VulkanProgram {
 }
 
 impl VulkanProgram {
+    /// The pipeline of a kernel.
     pub(super) fn compute(context: &Arc<Context>, kernel: &Kernel) -> Result<Self> {
         let abilities = &context.abilities;
         let refuse = |message: String| {
@@ -55,6 +56,7 @@ impl VulkanProgram {
         }
     }
 
+    /// The pipeline of a pair of shaders.
     pub(super) fn render(
         context: &Arc<Context>,
         vertex: &Kernel,
@@ -67,33 +69,25 @@ impl VulkanProgram {
                 vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module.module).name(c"main")
             },
         );
+        Self::check_blending(context, state)?;
+        // Kernels fetch the vertices themselves.
         let input = vk::PipelineVertexInputStateCreateInfo::default();
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(match state.draw.topology {
-            Topology::Triangles => vk::PrimitiveTopology::TRIANGLE_LIST,
-            Topology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
-        });
+        let assembly =
+            vk::PipelineInputAssemblyStateCreateInfo::default().topology(Self::topology(state.draw.topology));
         let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-            .cull_mode(match state.draw.cull {
-                Cull::None => vk::CullModeFlags::NONE,
-                Cull::Clockwise => vk::CullModeFlags::BACK,
-                Cull::CounterClockwise => vk::CullModeFlags::FRONT,
-            })
+            .cull_mode(Self::cull(state.draw.cull))
             .line_width(1.0);
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::from_raw(state.samples));
         let mut depth = vk::PipelineDepthStencilStateCreateInfo::default();
         if let Some(test) = state.draw.depth {
-            depth = depth.depth_test_enable(true).depth_write_enable(test.write).depth_compare_op(match test.compare {
-                DepthCompare::Always => vk::CompareOp::ALWAYS,
-                DepthCompare::Less => vk::CompareOp::LESS,
-                DepthCompare::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
-                DepthCompare::Equal => vk::CompareOp::EQUAL,
-                DepthCompare::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
-                DepthCompare::Greater => vk::CompareOp::GREATER,
-            });
+            depth = depth
+                .depth_test_enable(true)
+                .depth_write_enable(test.write)
+                .depth_compare_op(Self::compare(test.compare));
         }
         let blends = vec![Self::blend(state.draw.blend); state.colors.len()];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
@@ -115,23 +109,54 @@ impl VulkanProgram {
             .dynamic_state(&dynamic)
             .layout(context.layout)
             .push_next(&mut rendering);
-        let name = format!("{} and {}", vertex.name, fragment.name);
-        if state.draw.blend != Blend::Replace {
-            for format in &state.colors {
-                // SAFETY: a plain query.
-                let known = unsafe {
-                    let functions = &context.instance.instance;
-                    functions.get_physical_device_format_properties(context.physical, VulkanTexture::format_of(*format))
-                };
-                if !known.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND) {
-                    return Err(Error::Unavailable(format!("{} cannot blend {format:?}", context.abilities.info.name)));
-                }
-            }
-        }
         // SAFETY: the structures live until after the call.
         match unsafe { context.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) } {
             Ok(pipelines) => Ok(Self { context: context.clone(), pipeline: pipelines[0] }),
-            Err((_, error)) => Err(Self::refused(&name, error)),
+            Err((_, error)) => Err(Self::refused(&format!("{} and {}", vertex.name, fragment.name), error)),
+        }
+    }
+
+    /// Whether the device can blend in textures of these formats.
+    fn check_blending(context: &Context, state: &PipelineState) -> Result<()> {
+        if state.draw.blend == Blend::Replace {
+            return Ok(());
+        }
+        for format in &state.colors {
+            // SAFETY: the device is one of the instance.
+            let known = unsafe {
+                let functions = &context.instance.instance;
+                functions.get_physical_device_format_properties(context.physical, VulkanTexture::format_of(*format))
+            };
+            if !known.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND) {
+                return Err(Error::Unavailable(format!("{} cannot blend {format:?}", context.abilities.info.name)));
+            }
+        }
+        Ok(())
+    }
+
+    fn topology(topology: Topology) -> vk::PrimitiveTopology {
+        match topology {
+            Topology::Triangles => vk::PrimitiveTopology::TRIANGLE_LIST,
+            Topology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        }
+    }
+
+    fn cull(cull: Cull) -> vk::CullModeFlags {
+        match cull {
+            Cull::None => vk::CullModeFlags::NONE,
+            Cull::Clockwise => vk::CullModeFlags::BACK,
+            Cull::CounterClockwise => vk::CullModeFlags::FRONT,
+        }
+    }
+
+    fn compare(compare: DepthCompare) -> vk::CompareOp {
+        match compare {
+            DepthCompare::Always => vk::CompareOp::ALWAYS,
+            DepthCompare::Less => vk::CompareOp::LESS,
+            DepthCompare::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
+            DepthCompare::Equal => vk::CompareOp::EQUAL,
+            DepthCompare::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
+            DepthCompare::Greater => vk::CompareOp::GREATER,
         }
     }
 

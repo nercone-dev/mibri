@@ -3,8 +3,7 @@
 use super::*;
 
 pub(super) struct Generator {
-    /// The state of xorshift64*.
-    random: u64,
+    random: Random,
     program: Program,
     /// The values that can be used here.
     visible: Vec<usize>,
@@ -18,8 +17,7 @@ impl Generator {
     pub(super) fn program(seed: u64, is_collective: bool, is_processor: bool) -> Program {
         const WHOLE: [[u32; 3]; 4] = [[64, 1, 1], [8, 8, 1], [16, 2, 2], [32, 4, 1]];
         const ANY: [[u32; 3]; 6] = [[64, 1, 1], [1, 1, 1], [13, 1, 1], [40, 1, 1], [4, 2, 3], [1, 1, 9]];
-        let random = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut own = Self { random, program: Program::default(), visible: Vec::new(), left: 0 };
+        let mut own = Self { random: Random::new(seed), program: Program::default(), visible: Vec::new(), left: 0 };
         let workgroup = if is_collective && !is_processor { own.pick(&WHOLE) } else { own.pick(&ANY) };
         let groups = own.pick(&[[1, 1, 1], [3, 1, 1], [2, 2, 1], [1, 2, 2]]);
         let missing = workgroup.map(|length| if is_collective { 0 } else { own.below(length) });
@@ -46,14 +44,11 @@ impl Generator {
     }
 
     fn below(&mut self, end: u32) -> u32 {
-        self.random ^= self.random >> 12;
-        self.random ^= self.random << 25;
-        self.random ^= self.random >> 27;
-        ((self.random.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) % end as u64) as u32
+        self.random.below(end)
     }
 
     fn pick<T: Copy>(&mut self, list: &[T]) -> T {
-        list[self.below(list.len() as u32) as usize]
+        self.random.pick(list)
     }
 
     fn scalar(&mut self) -> Scalar {

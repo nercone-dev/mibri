@@ -25,20 +25,18 @@ impl Benchmark {
         plain.dispatch(over(&a, &b, &first), PIXELS)?;
         packed.dispatch(packed_over(&a, &b, &second), PIXELS)?;
         self.latency([("1080p alpha composite", plain), ("1080p over_opaque", packed)])?;
-        if !self.is_rehearsal {
-            for out in [first, second] {
-                for ((&x, &y), pixel) in front.iter().zip(&back).zip(out.read()?) {
-                    let alpha = x >> 24;
-                    let mut expected = 0xff000000;
-                    for shift in [0, 8, 16] {
-                        let (a, b) = ((x >> shift) & 255, (y >> shift) & 255);
-                        expected |= ((a * alpha + b * (255 - alpha) + 127) / 255) << shift;
-                    }
-                    assert_eq!(pixel, expected);
-                }
-            }
-        }
-        Ok(())
+        self.verify(|| {
+            let mixed = |(&x, &y): (&u32, &u32)| {
+                let alpha = x >> 24;
+                let channel = |shift: u32| {
+                    let (a, b) = ((x >> shift) & 255, (y >> shift) & 255);
+                    ((a * alpha + b * (255 - alpha) + 127) / 255) << shift
+                };
+                0xff000000 | channel(0) | channel(8) | channel(16)
+            };
+            let expected: Vec<_> = front.iter().zip(&back).map(mixed).collect();
+            Ok(first.read()? == expected && second.read()? == expected)
+        })
     }
 
     /// Run-length encoding of a byte mask. A prefix sum assigns each run
@@ -69,14 +67,15 @@ impl Benchmark {
         self.latency([("RLE encode, 4 MiB", encode), ("RunLength encode, 4 MiB", compact)])?;
 
         let count = starts.len();
-        if !self.is_rehearsal {
-            assert_eq!(indices.slice(SIZE - 1..).read()?, [count as u32]);
-            assert_eq!(runs.read()?, [count as u32]);
-            for (positions, data) in [(&offsets, &values), (&other_offsets, &other_values)] {
-                assert!(positions.slice(..count).read()? == starts);
-                assert!(data.slice(..count).read()?.into_iter().enumerate().all(|(i, v)| v == i as u8));
-            }
-        }
+        self.verify(|| {
+            let data: Vec<_> = (0..count).map(|i| i as u8).collect();
+            Ok(indices.slice(SIZE - 1..).read()? == [count as u32]
+                && runs.read()? == [count as u32]
+                && offsets.slice(..count).read()? == starts
+                && other_offsets.slice(..count).read()? == starts
+                && values.slice(..count).read()? == data
+                && other_values.slice(..count).read()? == data)
+        })?;
         let first = self.device.buffer::<u8>(SIZE)?;
         let second = self.device.buffer::<u8>(SIZE)?;
         let mut plain = self.device.commands();
@@ -84,11 +83,7 @@ impl Benchmark {
         plain.dispatch(expand(&offsets.slice(..count), &values.slice(..count), &first), count as u32)?;
         RunLength::decode(&mut compact, &other_offsets.slice(..count), &other_values.slice(..count), &second)?;
         self.latency([("RLE decode, 4 MiB", plain), ("RunLength decode, 4 MiB", compact)])?;
-        if !self.is_rehearsal {
-            assert!(first.read()? == bytes);
-            assert!(second.read()? == bytes);
-        }
-        Ok(())
+        self.verify(|| Ok(first.read()? == bytes && second.read()? == bytes))
     }
 
     /// Adjacent regions as submitted by a tiled renderer or file reader.
@@ -102,10 +97,7 @@ impl Benchmark {
             commands.copy(&input.slice(start..start + 4096), &output.slice(start..start + 4096))?;
         }
         self.latency([("1024 adjacent 4 KiB copies", commands)])?;
-        if !self.is_rehearsal {
-            assert!(output.read()? == data);
-        }
-        Ok(())
+        self.verify(|| Ok(output.read()? == data))
     }
 }
 

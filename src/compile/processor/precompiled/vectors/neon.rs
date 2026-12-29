@@ -130,6 +130,15 @@ integers!(
 
 impl Vectors for Usual {
     #[inline(always)]
+    unsafe fn select<T: Copy, const N: usize>(mask: Mask<N>, yes: Lanes<T, N>, no: Lanes<T, N>) -> Lanes<T, N> {
+        if size_of::<T>() != 4 {
+            return mask.select(yes, no);
+        }
+        registers!(4: |mask: uint32x4_t, yes: uint32x4_t, no: uint32x4_t| -> uint32x4_t { vbslq_u32(mask, yes, no) },
+            mask.select(yes, no))
+    }
+
+    #[inline(always)]
     unsafe fn any<const N: usize>(mask: Mask<N>) -> bool {
         if !N.is_multiple_of(4) {
             return mask.any();
@@ -143,15 +152,6 @@ impl Vectors for Usual {
             }
             vmaxvq_u32(all) != 0
         }
-    }
-
-    #[inline(always)]
-    unsafe fn select<T: Copy, const N: usize>(mask: Mask<N>, yes: Lanes<T, N>, no: Lanes<T, N>) -> Lanes<T, N> {
-        if size_of::<T>() != 4 {
-            return mask.select(yes, no);
-        }
-        registers!(4: |mask: uint32x4_t, yes: uint32x4_t, no: uint32x4_t| -> uint32x4_t { vbslq_u32(mask, yes, no) },
-            mask.select(yes, no))
     }
 
     #[inline(always)]

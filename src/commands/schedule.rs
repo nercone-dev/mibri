@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use crate::MemoryLocation;
     use crate::backend::Allocation;
-    use crate::backend::host::HostAllocation;
+    use crate::backend::HostAllocation;
     use std::sync::Arc;
 
     /// Compare the range index with an explicit search through *every*

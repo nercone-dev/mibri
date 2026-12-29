@@ -5,124 +5,57 @@ use crate::ir::*;
 
 impl<'a> PTXWriter<'a> {
     pub(super) fn assign(&mut self, id: ValueID, op: &Op) {
-        let scalar = self.kernel.scalar(id);
-        let to = format!("%v{}", id.0);
+        let (scalar, to) = (self.kernel.scalar(id), &format!("%v{}", id.0));
         match op {
+            // Constants are literals where they are used.
             Op::Constant(_) => {}
-            Op::Atomic { .. } | Op::CompareExchange { .. } => self.atomic(id, op),
             Op::Builtin(builtin) => {
                 if *builtin == Builtin::Lane {
                     self.lanes.insert(id);
                 }
-                self.builtin(&to, *builtin);
+                self.builtin(to, *builtin);
             }
-            Op::Argument(offset) => self.load("param", &format!("args+{offset}"), &to, scalar, ""),
-            Op::Load(address) => {
-                let (place, guard) = self.place(address);
-                self.load("global", &place, &to, scalar, &guard);
-            }
-            Op::LoadLocal { id, index: None } => self.copy(scalar, &to, &format!("%l{}", id.0)),
-            Op::LoadLocal { id, index: Some(index) } => {
-                let place = self.element(&format!("l{}", id.0), *index, scalar);
-                self.load("local", &place, &to, scalar, "");
-            }
-            Op::LoadShared { id, index } => {
-                let place = self.element(&format!("s{}", id.0), *index, scalar);
-                self.load("shared", &place, &to, scalar, "");
-            }
-            Op::Unary(op, a) => {
-                let a = self.value(*a);
-                self.unary(&to, scalar, *op, &a);
-            }
+            Op::Argument(offset) => self.argument(to, scalar, *offset),
+            Op::Unary(op, a) => self.unary(to, scalar, *op, *a),
             Op::Binary(op, a, b) => {
-                let is_side = |value: &ValueID| self.constants[value.0 as usize].is_some_and(|c| c.bits < 4);
-                if *op == BinaryOp::Xor && self.lanes.contains(a) && is_side(b) {
+                if self.is_neighbour(*op, *a, *b) {
                     self.neighbours.insert(id);
                 }
-                self.binary(&to, scalar, *op, *a, *b);
+                self.binary(to, scalar, *op, *a, *b);
             }
-            Op::Compare(op, a, b) => {
-                let of = self.kernel.scalar(*a);
-                let name = match op {
-                    CompareOp::Eq => "eq",
-                    // A NaN is not equal to anything.
-                    CompareOp::Ne if of.is_float() => "neu",
-                    CompareOp::Ne => "ne",
-                    CompareOp::Lt => "lt",
-                    CompareOp::Le => "le",
-                    CompareOp::Gt => "gt",
-                    CompareOp::Ge => "ge",
-                };
-                let (a, b) = (self.value(*a), self.operand(*b));
-                if of == Scalar::Bool {
-                    self.line(format!("xor.pred {to}, {a}, {b};"));
-                    if *op == CompareOp::Eq {
-                        self.line(format!("not.pred {to}, {to};"));
-                    }
-                } else {
-                    self.line(format!("setp.{name}.{} {to}, {a}, {b};", Self::held(of)));
-                }
-            }
-            Op::Select(condition, a, b) => {
-                let (condition, a, b) = (self.operand(*condition), self.operand(*a), self.operand(*b));
-                if scalar == Scalar::Bool {
-                    let (yes, no, other) = (self.register("p"), self.register("p"), self.register("p"));
-                    self.line(format!("and.pred {yes}, {condition}, {a};"));
-                    self.line(format!("not.pred {other}, {condition};"));
-                    self.line(format!("and.pred {no}, {other}, {b};"));
-                    self.line(format!("or.pred {to}, {yes}, {no};"));
-                } else {
-                    self.line(format!("selp.{} {to}, {a}, {b}, {condition};", Self::untyped(scalar)));
-                }
-            }
+            Op::Compare(op, a, b) => self.compare(to, *op, *a, *b),
+            Op::Select(condition, a, b) => self.select(to, scalar, *condition, *a, *b),
             Op::Fma(a, b, c) => {
                 let [a, b, c] = [a, b, c].map(|v| self.value(*v));
-                self.line(format!("fma.rn.{} {to}, {a}, {b}, {c};", Self::held(scalar)));
+                self.line(format!("fma.rn.{} {to}, {a}, {b}, {c};", Self::type_name(scalar)));
             }
-            Op::Cast(a) => self.cast(&to, scalar, *a),
-            Op::Bitcast(a) => self.reinterpret(&to, scalar, *a),
+            Op::Cast(a) => self.cast(to, scalar, *a),
+            Op::Bitcast(a) => self.bitcast(to, scalar, *a),
             Op::Dot4 { signed, a, b } => {
                 let (a, b) = (self.value(*a), self.value(*b));
                 let ty = if *signed { "s32" } else { "u32" };
                 self.line(format!("dp4a.{ty}.{ty} {to}, {a}, {b}, 0;"));
             }
-            Op::Shuffle(a, lane) => {
-                let is_square = self.neighbours.contains(lane);
-                let (a, lane, mut mask) = (self.value(*a), self.operand(*lane), self.members());
-                if is_square {
-                    mask = self.square(&mask);
-                }
-                self.line(format!("shfl.sync.idx.b32 {to}, {a}, {lane}, {}, {mask};", Self::LANES - 1));
-            }
-            Op::Any(a) | Op::All(a) => {
-                let name = if matches!(op, Op::Any(_)) { "any" } else { "all" };
-                let (a, mask) = (self.value(*a), self.members());
-                self.line(format!("vote.sync.{name}.pred {to}, {a}, {mask};"));
-            }
+            Op::Load(address) => self.load(to, scalar, address),
+            Op::LoadLocal { id, index } => self.load_local(to, scalar, *id, *index),
+            Op::LoadShared { id, index } => self.load_shared(to, scalar, *id, *index),
             Op::Subgroup(..) => unreachable!("reductions are made of shuffles for this target"),
+            Op::Shuffle(a, lane) => self.shuffle(to, *a, *lane),
+            Op::Any(a) => self.vote(to, true, *a),
+            Op::All(a) => self.vote(to, false, *a),
+            Op::Atomic { op, place, value } => self.atomic(to, scalar, *op, place, *value),
+            Op::CompareExchange { place, expected, value } => {
+                self.compare_exchange(to, scalar, place, *expected, *value);
+            }
         }
     }
 
-    /// Brings a 32-bit result back to the range of a smaller integer.
-    pub(super) fn wrap(&mut self, to: &str, scalar: Scalar) {
-        if !scalar.is_integer() || scalar.size() >= 4 {
-            return;
-        }
-        let missing = 32 - scalar.bits();
-        if scalar.is_signed() {
-            self.line(format!("shl.b32 {to}, {to}, {missing};"));
-            self.line(format!("shr.s32 {to}, {to}, {missing};"));
-        } else {
-            self.line(format!("and.b32 {to}, {to}, {};", u32::MAX >> missing));
-        }
-    }
-
-    fn unary(&mut self, to: &str, scalar: Scalar, op: UnaryOp, a: &str) {
-        let (ty, bits) = (Self::held(scalar), Self::untyped(scalar));
-        let signed = if scalar.is_float() { ty } else { ["s32", "s64"][(scalar.size() == 8) as usize] };
+    fn unary(&mut self, to: &str, scalar: Scalar, op: UnaryOp, a: ValueID) {
+        let a = self.value(a);
+        let (ty, bits) = (Self::type_name(scalar), Self::untyped(scalar));
         match op {
             UnaryOp::Neg => {
-                self.line(format!("neg.{signed} {to}, {a};"));
+                self.line(format!("neg.{} {to}, {a};", Self::signed(scalar)));
                 self.wrap(to, scalar);
             }
             UnaryOp::Not => {
@@ -166,7 +99,7 @@ impl<'a> PTXWriter<'a> {
     }
 
     fn binary(&mut self, to: &str, scalar: Scalar, op: BinaryOp, a: ValueID, b: ValueID) {
-        let (ty, bits, float) = (Self::held(scalar), Self::untyped(scalar), scalar.is_float());
+        let (ty, bits, float) = (Self::type_name(scalar), Self::untyped(scalar), scalar.is_float());
         let (a, mut b) = (self.value(a), self.operand(b));
         if matches!(op, BinaryOp::Shl | BinaryOp::Shr) && scalar.size() == 8 {
             // Amounts are always 32-bit numbers.
@@ -204,6 +137,41 @@ impl<'a> PTXWriter<'a> {
         // by -1 does not, but the builder makes a negation of it.)
         if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl) {
             self.wrap(to, scalar);
+        }
+    }
+    fn compare(&mut self, to: &str, op: CompareOp, a: ValueID, b: ValueID) {
+        let of = self.kernel.scalar(a);
+        let (a, b) = (self.value(a), self.operand(b));
+        if of == Scalar::Bool {
+            self.line(format!("xor.pred {to}, {a}, {b};"));
+            if op == CompareOp::Eq {
+                self.line(format!("not.pred {to}, {to};"));
+            }
+            return;
+        }
+        let name = match op {
+            CompareOp::Eq => "eq",
+            // A NaN is not equal to anything.
+            CompareOp::Ne if of.is_float() => "neu",
+            CompareOp::Ne => "ne",
+            CompareOp::Lt => "lt",
+            CompareOp::Le => "le",
+            CompareOp::Gt => "gt",
+            CompareOp::Ge => "ge",
+        };
+        self.line(format!("setp.{name}.{} {to}, {a}, {b};", Self::type_name(of)));
+    }
+
+    fn select(&mut self, to: &str, scalar: Scalar, condition: ValueID, a: ValueID, b: ValueID) {
+        let (condition, a, b) = (self.operand(condition), self.operand(a), self.operand(b));
+        if scalar == Scalar::Bool {
+            let (yes, no, other) = (self.register("p"), self.register("p"), self.register("p"));
+            self.line(format!("and.pred {yes}, {condition}, {a};"));
+            self.line(format!("not.pred {other}, {condition};"));
+            self.line(format!("and.pred {no}, {other}, {b};"));
+            self.line(format!("or.pred {to}, {yes}, {no};"));
+        } else {
+            self.line(format!("selp.{} {to}, {a}, {b}, {condition};", Self::untyped(scalar)));
         }
     }
 }

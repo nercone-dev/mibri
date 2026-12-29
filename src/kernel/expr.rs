@@ -1,7 +1,9 @@
 //! Scalars that a kernel computes.
 
-use super::{Float, Integer, IntoValue, KernelType, Number, Primitive, Staged};
-use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Op, Scalar, UnaryOp, ValueID};
+use super::implement::copy_and_debug;
+use super::types::Staged;
+use super::{Float, Integer, IntoValue, KernelType, Number, Primitive, Scalar};
+use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Op, UnaryOp, ValueID};
 use std::marker::PhantomData;
 
 /// A scalar computed by the kernel.
@@ -10,20 +12,10 @@ pub struct Expr<T> {
     of: PhantomData<fn() -> T>,
 }
 
-impl<T> std::fmt::Debug for Expr<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Expr").field(&self.id).finish()
-    }
-}
+copy_and_debug!(Expr.id);
 
-impl<T> Clone for Expr<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for Expr<T> {}
-
+/// The way to the representation, [`mibri::ir`](crate::ir), whose types may change in any minor
+/// version. Kernels have operators, [`Language`](super::Language) and the methods below.
 impl<T: Primitive> Expr<T> {
     /// The value `id` of the kernel being built, which must have the type `T`.
     pub fn new(id: ValueID) -> Self {

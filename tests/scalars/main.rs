@@ -9,7 +9,7 @@ mod functions;
 mod integers;
 mod subgroups;
 
-use common::Devices;
+use common::{Devices, Random};
 use half::f16;
 use mibri::prelude::*;
 use std::fmt::Debug;
@@ -32,16 +32,4 @@ fn close(found: f64, expected: f64, units: f64, digits: i32) -> bool {
         return false;
     }
     (found - expected).abs() <= units * expected.abs() * 2f64.powi(-digits)
-}
-
-#[kernel]
-fn remainders<T: Float>(a: &[T], b: &[T], out: &mut [T]) {
-    let i = Global::id().x;
-    out[i] = a[i] % b[i];
-}
-
-#[kernel]
-fn halves(out: &mut [f16]) {
-    let i = Global::id().x;
-    out[i] = out[i] * (1.5 as f16) + (0.25f32 as f16);
 }

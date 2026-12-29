@@ -12,18 +12,29 @@ fn with_size() -> Float4 {
 fn shaders_know_the_size_of_their_targets() {
     Devices::each(|device| {
         let target = Picture::target(device, 16, 9);
-        let list = device.buffer_from(&corners([16, 9], &[[0.0, 0.0], [32.0, 0.0], [0.0, 18.0]], 0.5, 1.0)).unwrap();
+        let list = device.buffer_from(&whole([16, 9])).unwrap();
         for draws in [1, 2] {
-            let mut commands = device.commands();
-            commands
-                .render(&Targets::new(&target, BLACK), |pass| {
-                    (0..draws).try_for_each(|_| pass.draw(plain(&list), with_size(), DrawState::default(), 0..3, 0..1))
-                })
-                .unwrap();
-            commands.submit().unwrap();
+            render(device, &Targets::new(&target, BLACK), |pass| {
+                (0..draws).try_for_each(|_| pass.draw(plain(&list), with_size(), DrawState::default(), 0..3, 0..1))
+            });
             Picture::read(&target).expect(|_, _| [16.0, 9.0, 1.0, 1.0], 0.0);
         }
     });
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, KernelType)]
+pub struct Passed {
+    color: Float3,
+    place: Float2,
+    number: u32,
+    sign: i32,
+}
+
+#[fragment]
+pub fn show_passed(#[input] passed: Passed) -> (Float4, Float4, Float4) {
+    let place = FragmentInput::position();
+    (passed.color.extend(1.0), float4(passed.place.x, passed.place.y, passed.number as f32, passed.sign as f32), place)
 }
 
 #[vertex]
@@ -55,11 +66,9 @@ fn values_are_interpolated_with_perspective() {
         for texture in &targets {
             all = all.color(ColorTarget::new(texture, BLACK));
         }
-        let mut commands = device.commands();
-        commands
-            .render(&all, |pass| pass.draw(passing(&clip, &colors), show_passed(), DrawState::default(), 0..3, 2..3))
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &all, |pass| {
+            pass.draw(passing(&clip, &colors), show_passed(), DrawState::default(), 0..3, 2..3)
+        });
         let cross =
             |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         let weights = |x: u32, y: u32| {
@@ -122,13 +131,9 @@ fn discarding_and_derivatives() {
             }
             let clip = device.buffer_from(&clip).unwrap();
             let target = Picture::target(device, 30, 30);
-            let mut commands = device.commands();
-            commands
-                .render(&Targets::new(&target, BLACK), |pass| {
-                    pass.draw(numbered(&clip), holes(), DrawState::default(), 0..3, 0..1)
-                })
-                .unwrap();
-            commands.submit().unwrap();
+            render(device, &Targets::new(&target, BLACK), |pass| {
+                pass.draw(numbered(&clip), holes(), DrawState::default(), 0..3, 0..1)
+            });
             Picture::read(&target).expect(
                 |x, y| {
                     if (x / 3 + y / 3) % 2 == 1 {
@@ -145,6 +150,13 @@ fn discarding_and_derivatives() {
     });
 }
 
+#[fragment]
+fn level(#[input] _number: u32) -> Float4 {
+    let at = FragmentInput::position();
+    let half = (at.x as f16) * (0.1 as f16);
+    float4(Shader::ddx(at.y * 0.1), Shader::ddy(at.x * 0.1), Shader::ddy(half) as f32, 1.0)
+}
+
 /// Pixels that have the same value have a derivative of zero, also if it is a product.
 #[test]
 fn what_does_not_change_has_no_derivative() {
@@ -152,13 +164,9 @@ fn what_does_not_change_has_no_derivative() {
         let clip = corners([64, 64], &[[0.0, 0.0], [200.0, 0.0], [0.0, 200.0]], 0.0, 1.0);
         let clip = device.buffer_from(&clip).unwrap();
         let target = Picture::target(device, 64, 64);
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK), |pass| {
-                pass.draw(numbered(&clip), level(), DrawState::default(), 0..3, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &Targets::new(&target, BLACK), |pass| {
+            pass.draw(numbered(&clip), level(), DrawState::default(), 0..3, 0..1)
+        });
         Picture::read(&target).expect(|_, _| [0.0, 0.0, 0.0, 1.0], 0.0);
     });
 }
@@ -177,7 +185,7 @@ fn levels_follow_from_the_size_of_a_pixel() {
         for level in 0..descriptor.levels {
             let texel = [level as f32, 0.0, 0.0, 1.0].map(f16::from_f32);
             let texels = vec![texel; (descriptor.level_size(level) / 8) as usize];
-            texture.write(level, mibri::bytemuck::cast_slice(&texels)).unwrap();
+            texture.write(level, bytemuck::cast_slice(&texels)).unwrap();
         }
         let smooth = SamplerDescriptor { mipmap: Filter::Linear, ..SamplerDescriptor::LINEAR };
         let sampler = device.sampler(smooth.address(AddressMode::Repeat)).unwrap();
@@ -185,14 +193,10 @@ fn levels_follow_from_the_size_of_a_pixel() {
         let clip = device.buffer_from(&clip).unwrap();
         for (texels_per_pixel, level) in [(0.5f32, 0.0f32), (1.0, 0.0), (2.0, 1.0), (2.8284, 1.5), (8.0, 3.0)] {
             let target = Picture::target(device, 16, 16);
-            let mut commands = device.commands();
-            commands
-                .render(&Targets::new(&target, BLACK), |pass| {
-                    let shader = textured(&texture, &sampler, texels_per_pixel / 64.0);
-                    pass.draw(plain(&clip), shader, DrawState::default(), 0..3, 0..1)
-                })
-                .unwrap();
-            commands.submit().unwrap();
+            render(device, &Targets::new(&target, BLACK), |pass| {
+                let shader = textured(&texture, &sampler, texels_per_pixel / 64.0);
+                pass.draw(plain(&clip), shader, DrawState::default(), 0..3, 0..1)
+            });
             Picture::read(&target).expect(|_, _| [level, 0.0, 0.0, 1.0], 0.02);
         }
     });
@@ -215,7 +219,7 @@ fn only_the_first(#[input] triangle: u32) -> Float4 {
 #[test]
 fn shaders_that_are_left_give_zeros() {
     Devices::each(|device| {
-        let whole = corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0);
+        let whole = whole([8, 8]);
         let whole = device.buffer_from(&[whole.clone(), whole].concat()).unwrap();
         for (blend, expected) in [(None, 0.0), (Some(Blend::Add), 1.5)] {
             let target = Picture::target(device, 8, 8);
@@ -248,15 +252,11 @@ fn leaves_early() -> Float4 {
 fn shaders_can_be_left() {
     Devices::each(|device| {
         let target = Picture::target(device, 8, 8);
-        let depth = device.texture(TextureDescriptor::new(TextureFormat::Depth32Float, 8, 8).target()).unwrap();
-        let whole = device.buffer_from(&corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0)).unwrap();
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK).depth(&depth, Load::Clear(1.0)), |pass| {
-                pass.draw(plain(&whole), leaves_early(), DrawState::default().depth(), 0..3, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        let depth = Picture::depth(device, 8, 8);
+        let whole = device.buffer_from(&whole([8, 8])).unwrap();
+        render(device, &Targets::new(&target, BLACK).depth(&depth, Load::Clear(1.0)), |pass| {
+            pass.draw(plain(&whole), leaves_early(), DrawState::default().depth(), 0..3, 0..1)
+        });
         let found: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
         let colors: Vec<f32> = Picture::numbers(&target.read(0).unwrap());
         for (i, (found, color)) in found.into_iter().zip(colors.chunks(4)).enumerate() {
@@ -264,6 +264,11 @@ fn shaders_can_be_left() {
             assert_eq!((found, color), (deep, &bright[..]), "pixel {i}");
         }
     });
+}
+
+#[fragment]
+fn together() -> Float4 {
+    float4(Subgroup::add(FragmentInput::position().x), 0.0, 0.0, 1.0)
 }
 
 #[fragment]
@@ -287,10 +292,10 @@ fn each_stage_has_its_own_operations() {
             let result = commands.render(&Targets::new(&target, BLACK), |pass| {
                 pass.draw(plain(&whole), fragment, DrawState::default(), 0..3, 0..1)
             });
-            assert!(matches!(result, Err(mibri::Error::Kernel(_))));
+            assert!(matches!(result, Err(Error::Kernel(_))));
         }
         let out = device.buffer::<f32>(64).unwrap();
-        assert!(matches!(device.run(derivative(&out), 64), Err(mibri::Error::Kernel(_))));
+        assert!(matches!(device.run(derivative(&out), 64), Err(Error::Kernel(_))));
     });
 }
 
@@ -319,13 +324,9 @@ fn what_all_corners_agree_on_is_not_changed() {
         // With perspective.
         places[1] = Vector(places[1].0.map(|c| c * 3.7));
         let places = device.buffer_from(&places).unwrap();
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK), |pass| {
-                pass.draw(with_number(&places), is_seven(), DrawState::default(), 0..3, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &Targets::new(&target, BLACK), |pass| {
+            pass.draw(with_number(&places), is_seven(), DrawState::default(), 0..3, 0..1)
+        });
         let texels = target.read(0).unwrap();
         let covered = texels.chunks(4).filter(|texel| texel[3] == 255 && texel[0] == 0).count();
         assert_eq!(covered, 0);
@@ -353,7 +354,7 @@ fn counted(#[input] value: f32) -> Float4 {
 fn shaders_see_no_values_far_from_the_triangle() {
     Devices::each(|device| {
         // Hardware decides by itself what it runs.
-        if device.info().indirect_draws || device.backend().target().textures == mibri::ir::TextureModel::Hardware {
+        if device.info().indirect_draws || device.backend().target().textures == TextureModel::Hardware {
             return;
         }
         let target = Picture::target(device, 40, 40);

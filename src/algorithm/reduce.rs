@@ -1,9 +1,8 @@
 //! One number from many.
 
-use super::{Length, Long, Operation};
+use super::{Length, LongLoops, Operation};
 use crate::buffer::Buffer;
 use crate::commands::{Commands, Dispatch};
-use crate::device::Device;
 use crate::error::Result;
 use crate::kernel::{Flow, Group, Language, Local, Number, Subgroup, Variable};
 use mibri_macros::kernel;
@@ -45,9 +44,9 @@ impl Reduce {
         let mut input = input.clone();
         commands.together(|commands| {
             loop {
-                let blocks = Length::of(&input)?.div_ceil(Self::reach(&device, Self::ITEMS));
+                let blocks = Length::of(&input)?.div_ceil(LongLoops::block_or(&device, Self::WORKGROUP * Self::ITEMS));
                 let last = blocks == 1;
-                let results = if last { output.slice(..1) } else { Length::scratch(&device, blocks)? };
+                let results = if last { output.slice(..1) } else { Buffer::scratch(&device, blocks)? };
                 Self::blocks(commands, self.operation, Self::ITEMS, &input, &results)?;
                 if last {
                     return Ok(());
@@ -57,12 +56,7 @@ impl Reduce {
         })
     }
 
-    /// Elements that a block has, if an invocation takes `items`.
-    pub(super) fn reach(device: &Device, items: u32) -> u32 {
-        if Long::suits(device) { Long::BLOCK } else { Self::WORKGROUP * items }
-    }
-
-    /// Writes one element for each block, see [`reach`](Self::reach).
+    /// Writes one element for each block. On GPUs an invocation takes `items` elements.
     pub(super) fn blocks<T: Number>(
         commands: &mut Commands,
         operation: Operation,
@@ -71,8 +65,8 @@ impl Reduce {
         output: &Buffer<T>,
     ) -> Result<()> {
         let device = commands.device();
-        let groups = Length::of(input)?.div_ceil(Self::reach(device, items));
-        let kernel = if Long::suits(device) {
+        let groups = Length::of(input)?.div_ceil(LongLoops::block_or(device, Self::WORKGROUP * items));
+        let kernel = if LongLoops::suit(device) {
             Self::long_block(device.info().subgroup_size, operation, input, output)
         } else {
             Self::block(operation, items, input, output)
@@ -80,11 +74,45 @@ impl Reduce {
         commands.dispatch(kernel, Dispatch::Groups([groups, 1, 1]))?;
         Ok(())
     }
+}
 
+// Kernels for GPUs.
+impl Reduce {
+    #[kernel(workgroup = Reduce::WORKGROUP)]
+    fn block<T: Number>(#[constant] operation: Operation, #[constant] items: u32, input: &[T], output: &mut [T]) {
+        let local = Local::index();
+        let size = Reduce::WORKGROUP;
+        let first = Group::id().x * (size * items);
+        let nothing = operation.identity::<T>().constant();
+        let mut value = nothing;
+        #[unroll]
+        for item in 0..items {
+            let at = first + item * size + local;
+            let next = if at < input.len() { input[at] } else { nothing };
+            value = operation.combine(value, next);
+        }
+        let part = operation.reduce_subgroup(value);
+        let parts = Group::shared::<T>(size.div_ceil(Subgroup::size()));
+        if Subgroup::lane() == 0 {
+            parts[Subgroup::id()] = part;
+        }
+        Group::barrier();
+        if local == 0 {
+            let mut all = nothing;
+            for i in 0..Subgroup::count() {
+                all = operation.combine(all, parts[i]);
+            }
+            output[Group::id().x] = all;
+        }
+    }
+}
+
+// Kernels for processors.
+impl Reduce {
     #[kernel(workgroup = lanes)]
     fn long_block<T: Number>(#[constant] lanes: u32, #[constant] operation: Operation, input: &[T], output: &mut [T]) {
-        let first = Group::id().x * Long::BLOCK;
-        let end = input.len().min(first + Long::BLOCK);
+        let first = Group::id().x * LongLoops::BLOCK;
+        let end = input.len().min(first + LongLoops::BLOCK);
         let nothing = operation.identity::<T>().constant();
         // Several sums at a time, because each has to wait for itself.
         let sums = [0u32, 1, 2, 3].map(|_| Flow::variable(nothing));
@@ -122,33 +150,5 @@ impl Reduce {
             all = operation.combine(all, operation.combine(total.get(), sum.get()));
         }
         output[Group::id().x] = operation.reduce_subgroup(all);
-    }
-
-    #[kernel(workgroup = Reduce::WORKGROUP)]
-    fn block<T: Number>(#[constant] operation: Operation, #[constant] items: u32, input: &[T], output: &mut [T]) {
-        let local = Local::index();
-        let size = Reduce::WORKGROUP;
-        let first = Group::id().x * (size * items);
-        let nothing = operation.identity::<T>().constant();
-        let mut value = nothing;
-        #[unroll]
-        for item in 0..items {
-            let at = first + item * size + local;
-            let next = if at < input.len() { input[at] } else { nothing };
-            value = operation.combine(value, next);
-        }
-        let part = operation.reduce_subgroup(value);
-        let parts = Group::shared::<T>(size.div_ceil(Subgroup::size()));
-        if Subgroup::lane() == 0 {
-            parts[Subgroup::id()] = part;
-        }
-        Group::barrier();
-        if local == 0 {
-            let mut all = nothing;
-            for i in 0..Subgroup::count() {
-                all = operation.combine(all, parts[i]);
-            }
-            output[Group::id().x] = all;
-        }
     }
 }

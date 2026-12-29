@@ -1,48 +1,33 @@
-//! Branches, loops and functions.
+//! Variables, branches and loops.
 
-use super::{BaseOf, Condition, Expr, Integer, IntoValue, KernelType, Leaf, Merge, PlaceBase, PlaceRoot, Staged, View};
-use crate::ir::{BinaryOp, Builder, CompareOp, Constant, Scalar, Statement, ValueID};
-use std::cell::Cell;
+use super::condition::{Condition, Merge};
+use super::place::{BaseOf, PlaceBase};
+use super::types::Staged;
+use super::{Expr, Integer, IntoValue, KernelType, PlaceRoot, View};
+use crate::ir::{BinaryOp, Block, Builder, CompareOp, Constant, LocalID, Scalar, Statement, ValueID};
 
 /// Statements of the kernel language.
 #[derive(Debug)]
 pub struct Flow;
 
+/// Variables.
 impl Flow {
     /// `let mut name = value;`
     pub fn variable<V: Staged>(value: V) -> <V::Type as KernelType>::Place {
-        let value = value.stage();
         let mut leaves = Vec::new();
-        V::Type::to_leaves(&value, &mut leaves);
+        V::Type::to_leaves(&value.stage(), &mut leaves);
         let base = Self::reserve::<V::Type>().get();
-        Self::store(base, leaves);
+        Builder::with(|b| {
+            let PlaceRoot::Local { first, .. } = base.root else { return };
+            for (id, value) in (first.0..).zip(leaves) {
+                b.push(Statement::StoreLocal { id: LocalID(id), index: None, value });
+            }
+        });
         // SAFETY: the variables were reserved for this type.
         unsafe { V::Type::place(base) }
     }
 
-    /// Writes to variables, one for each value.
-    fn store(base: PlaceBase, leaves: Vec<ValueID>) {
-        Builder::with(|b| {
-            let PlaceRoot::Local { first, .. } = base.root else { return };
-            for (i, value) in leaves.into_iter().enumerate() {
-                b.push(Statement::StoreLocal { id: crate::ir::LocalID(first.0 + i as u32), index: None, value });
-            }
-        });
-    }
-
-    /// A variable that is assigned before it is read. (Rust sees to that, and the
-    /// macros do not: read before, it is zero, and never what an earlier round of
-    /// a loop left.)
-    pub fn uninitialized<T: KernelType>() -> T::Place {
-        const { assert!(T::PLAIN, "a variable for a texture or sampler needs a value") };
-        let base = Self::reserve::<T>().get();
-        let zero = |b: &mut Builder, leaf: Leaf| b.constant(Constant { scalar: leaf.scalar, bits: 0 });
-        let zeros = Builder::with(|b| T::leaf_list().into_iter().map(|leaf| zero(b, leaf)).collect());
-        Self::store(base, zeros);
-        // SAFETY: the variables are reserved for this type.
-        unsafe { T::place(base) }
-    }
-
+    /// Makes a variable for each leaf of the type, with undefined contents.
     pub(super) fn reserve<T: KernelType>() -> BaseOf<T> {
         let leaves = T::leaf_list();
         Builder::with(|b| {
@@ -57,15 +42,35 @@ impl Flow {
         })
     }
 
+    /// The value whose scalars are all zero.
+    ///
+    /// # Safety
+    ///
+    /// The type must be [`PLAIN`](KernelType::PLAIN).
+    pub(crate) unsafe fn zero<T: KernelType>() -> T::Value {
+        let zeros: Vec<_> = Builder::with(|b| {
+            T::leaf_list().iter().map(|leaf| b.constant(Constant { scalar: leaf.scalar, bits: 0 })).collect()
+        });
+        // SAFETY: passed on to the caller.
+        unsafe { T::from_leaves(&zeros) }
+    }
+
     /// `let mut name = [value; length];`
-    pub fn array<V: Staged>(value: V, length: u32) -> View<V::Type>
-    where
-        <V::Type as KernelType>::Value: IntoValue<V::Type>,
-    {
+    pub fn array<V: Staged>(value: V, length: u32) -> View<V::Type> {
         let value = value.stage();
-        let array = View::<V::Type>::unfilled(length);
+        let array = View::unfilled(length);
         array.fill(length, value);
         array
+    }
+}
+
+/// Branches and loops.
+impl Flow {
+    /// What `body` records, as a block of its own instead of a part of the current one.
+    pub(crate) fn block<R>(body: impl FnOnce() -> R) -> (R, Block) {
+        Builder::with(Builder::open);
+        let result = body();
+        (result, Builder::with(Builder::close))
     }
 
     /// `if condition { then } else { otherwise }`
@@ -78,67 +83,11 @@ impl Flow {
         condition.choose(then, || ());
     }
 
-    /// An `if` with a result, one branch of which leaves the function or loop
-    /// instead of giving one. `leaves` says which: the one for this value of
-    /// the condition.
-    pub fn if_else_leaving<R: Merge>(
-        condition: impl Condition,
-        leaves: bool,
-        leave: impl FnOnce(),
-        value: impl FnOnce() -> R,
-    ) -> R {
-        const { assert!(R::PLAIN, "a texture or sampler cannot come out of an `if` with a branch that leaves") };
-        let slot = R::reserve();
-        let value = || value().store(&slot);
-        if leaves {
-            condition.choose(leave, value)
-        } else {
-            condition.choose(value, leave)
-        }
-        // SAFETY: the type is plain, and where the kernel does not leave, the
-        // value was stored.
-        unsafe { R::load(&slot) }
-    }
-
-    /// Notes that a function of the kernel language is entered, until what it
-    /// gives is dropped.
-    ///
-    /// # Panics
-    ///
-    /// If more than 256 are entered inside of each other. A recursion that ends
-    /// only where the device says so would never end while the kernel is built.
-    #[track_caller]
-    pub fn enter() -> impl Drop {
-        const MOST: u32 = 256;
-        thread_local! {
-            static DEPTH: Cell<u32> = const { Cell::new(0) };
-        }
-        struct Entered;
-        impl Drop for Entered {
-            fn drop(&mut self) {
-                DEPTH.set(DEPTH.get() - 1);
-            }
-        }
-        DEPTH.set(DEPTH.get() + 1);
-        let entered = Entered;
-        assert!(
-            DEPTH.get() <= MOST,
-            "functions of a kernel call each other more than {MOST} deep: only constants can end a recursion"
-        );
-        entered
-    }
-
     /// `while condition { body }`
     pub fn while_loop<C: Condition>(condition: impl FnOnce() -> C, body: impl FnOnce()) {
-        Builder::with(Builder::open);
-        let condition = condition().into_expr();
-        let head = Builder::with(Builder::close);
-        Builder::with(Builder::open);
-        body();
-        Builder::with(|b| {
-            let body = b.close();
-            b.push(Statement::While { head, condition: condition.id(), body });
-        });
+        let (condition, head) = Self::block(|| condition().into_expr().id());
+        let ((), body) = Self::block(body);
+        Builder::with(|b| b.push(Statement::While { head, condition, body }));
     }
 
     /// `start..end`
@@ -146,47 +95,41 @@ impl Flow {
         KernelRange { start: start.into_value(), end: end.into_value(), step: None, reversed: false }
     }
 
-    /// The body of a function with `return` in it: `body` gets the variable
-    /// that `return` writes the result to.
-    pub fn function<T: KernelType>(body: impl FnOnce(T::Place) -> T::Value) -> T::Value
-    where
-        T::Value: IntoValue<T>,
-    {
-        let result = Self::uninitialized::<T>();
-        Builder::with(Builder::open);
-        let last = body(result);
-        super::Variable::set(&result, last);
-        Self::contain();
-        super::Variable::get(&result)
-    }
-
-    /// The body of a function without a result but with `return` in it.
-    pub fn procedure(body: impl FnOnce()) {
-        Builder::with(Builder::open);
-        body();
-        Self::contain();
-    }
-
-    fn contain() {
-        Builder::with(|b| {
-            let block = b.close();
-            let block = b.contain_exits(block);
-            block.into_iter().for_each(|s| b.push(s));
-        });
-    }
-
     /// `for index in range { body }`
     pub fn for_each<T: Integer>(range: KernelRange<T>, body: impl FnOnce(Expr<T>)) {
         let KernelRange { start, end, step, reversed } = range;
         if step.is_none() && !reversed {
-            return Self::count(start, end, body);
+            return Self::count(T::SCALAR, start.id(), end.id(), |index| body(Expr::new(index)));
         }
-        // Counting the steps instead of adding them up cannot overflow. There
+        // Counting the rounds instead of adding up the steps cannot overflow. There
         // may be more of them than a signed type can count.
         let step = step.unwrap_or(T::from_f64(1.0).constant());
         let unsigned = T::SCALAR.unsigned();
-        let (trips, one) = Builder::with(|b| {
-            let nothing = b.compare(CompareOp::Ge, start.id(), end.id());
+        let rounds = Self::rounds(start, end, step);
+        let first = Builder::with(|b| b.constant(Constant::integer(unsigned, 0)));
+        Self::count(unsigned, first, rounds, |round| {
+            let round = Builder::with(|b| {
+                let round = if reversed {
+                    let one = b.constant(Constant::integer(unsigned, 1));
+                    let last = b.binary(BinaryOp::Sub, rounds, one);
+                    b.binary(BinaryOp::Sub, last, round)
+                } else {
+                    round
+                };
+                b.bitcast(round, T::SCALAR)
+            });
+            let index = start + Expr::<T>::new(round) * step;
+            Self::limit(index.id(), end.id());
+            body(index);
+        });
+    }
+
+    /// How often a loop from `start` to `end` runs, as an unsigned number:
+    /// `(end - start - 1) / step + 1`, or 0 if there is nothing between them.
+    fn rounds<T: Integer>(start: Expr<T>, end: Expr<T>, step: Expr<T>) -> ValueID {
+        let unsigned = T::SCALAR.unsigned();
+        Builder::with(|b| {
+            let is_empty = b.compare(CompareOp::Ge, start.id(), end.id());
             let one = b.constant(Constant::integer(unsigned, 1));
             let zero = b.constant(Constant::integer(unsigned, 0));
             let length = b.binary(BinaryOp::Sub, end.id(), start.id());
@@ -194,49 +137,27 @@ impl Flow {
             let last = b.binary(BinaryOp::Sub, length, one);
             let step = b.bitcast(step.id(), unsigned);
             let steps = b.binary(BinaryOp::Div, last, step);
-            let trips = b.binary(BinaryOp::Add, steps, one);
-            (b.select(nothing, zero, trips), one)
-        });
-        let first = Builder::with(|b| b.constant(Constant::integer(unsigned, 0)));
-        Self::repeat(unsigned, first, trips, |trip| {
-            let trip = Builder::with(|b| {
-                if !reversed {
-                    return b.bitcast(trip, T::SCALAR);
-                }
-                let last = b.binary(BinaryOp::Sub, trips, one);
-                let trip = b.binary(BinaryOp::Sub, last, trip);
-                b.bitcast(trip, T::SCALAR)
-            });
-            let number = start + Expr::<T>::new(trip) * step;
-            Self::limit(number.id(), end.id());
-            body(number);
-        });
+            let rounds = b.binary(BinaryOp::Add, steps, one);
+            b.select(is_empty, zero, rounds)
+        })
     }
 
-    fn count<T: Integer>(start: Expr<T>, end: Expr<T>, body: impl FnOnce(Expr<T>)) {
-        Self::repeat(T::SCALAR, start.id(), end.id(), |index| body(Expr::new(index)));
+    /// The loop of the representation, which counts from `start` to `end` by ones.
+    fn count(scalar: Scalar, start: ValueID, end: ValueID, body: impl FnOnce(ValueID)) {
+        let index = Builder::with(|b| b.new_value(scalar));
+        let ((), body) = Self::block(|| {
+            Self::limit(index, end);
+            body(index);
+        });
+        Builder::with(|b| b.push(Statement::For { index, start, end, body }));
     }
 
-    fn repeat(scalar: Scalar, start: ValueID, end: ValueID, body: impl FnOnce(ValueID)) {
-        let index = Builder::with(|b| {
-            let index = b.new_value(scalar);
-            b.open();
-            index
-        });
-        Self::limit(index, end);
-        body(index);
-        Builder::with(|b| {
-            let body = b.close();
-            b.push(Statement::For { index, start, end, body });
-        });
-    }
-
-    /// Notes that a number of a loop is less than the end of its range.
-    fn limit(number: ValueID, end: ValueID) {
+    /// Notes that an index is less than the end of its range.
+    fn limit(index: ValueID, end: ValueID) {
         Builder::with(|b| {
             let end = b.maximum(end);
-            if b.scalar(number) == Scalar::U32 && end < u32::MAX {
-                b.limit(number, end.saturating_sub(1));
+            if b.scalar(index) == Scalar::U32 && end < u32::MAX {
+                b.limit(index, end.saturating_sub(1));
             }
         });
     }

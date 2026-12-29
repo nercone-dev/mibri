@@ -1,128 +1,22 @@
 //! Submissions, and who runs them.
+//!
+//! A submission becomes a [`Job`]. The first one that is pending is run by the queue's own thread or by one
+//! that waits for the queue, whoever is first ([`Jobs::run_next`]): who asks for a result often does so right
+//! after the submission, and to wake two threads would take longer than many a kernel.
 
-use super::CPUProgram;
+use super::executor::Executor;
+use super::program::CPUProgram;
 use super::team::Team;
-use super::work::Worker;
 use crate::backend::{Command, Failures, QueueObject};
 use crate::commands::Fence;
-use crate::device::Lock;
 use crate::error::{Error, Result};
-use crate::system::FloatMode;
+use crate::system::{FloatMode, Lock};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-struct Job {
-    submission: u64,
-    commands: Arc<Vec<Command>>,
-    waits: Vec<Fence>,
-    /// Whether a thread of the program may not have the stack for it.
-    is_large: bool,
-}
-
-impl Job {
-    /// What is taken from the stack of a thread that waits. Threads of a program have
-    /// 512 KiB on some systems, of which it uses some itself.
-    const MOST_STACK: usize = 256 << 10;
-
-    fn new(submission: u64, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Self {
-        let is_large = commands.iter().any(|command| match command {
-            Command::Dispatch { program, .. } => {
-                let program = program.as_any().downcast_ref::<CPUProgram>();
-                program.is_some_and(|program| program.code.stack() > Self::MOST_STACK)
-            }
-            _ => false,
-        });
-        Self { submission, commands, waits: waits.to_vec(), is_large }
-    }
-}
-
-/// What was submitted, and how far it got.
-#[derive(Default)]
-struct Progress {
-    /// Submissions that nobody started, in their order.
-    pending: VecDeque<Job>,
-    /// The last submission.
-    last: u64,
-    is_running: bool,
-    /// The last submission that is done, and those that failed.
-    done: u64,
-    failures: Failures,
-    is_closed: bool,
-}
-
-/// Runs submissions one after the other, on a thread of its own or on one that
-/// waits for them: who asks for a result often does so right after the
-/// submission, and to wake two threads would take longer than many a kernel.
-struct Jobs {
-    team: Arc<Team>,
-    progress: Mutex<Progress>,
-    /// For the queue's thread: there is something to run, or the queue is closed.
-    arrived: Condvar,
-    /// For those who wait: a submission is done.
-    changed: Condvar,
-}
-
-impl Jobs {
-    /// Runs the first submission that is pending, unless there is none or
-    /// another one is running: then the progress comes back at once. So it does if the
-    /// submission is large, and this thread `has_stack` for small ones only.
-    fn run_next<'a>(
-        &'a self,
-        mut progress: MutexGuard<'a, Progress>,
-        has_stack: bool,
-    ) -> (bool, MutexGuard<'a, Progress>) {
-        if progress.is_running || progress.pending.front().is_some_and(|job| job.is_large && !has_stack) {
-            return (false, progress);
-        }
-        let Some(job) = progress.pending.pop_front() else { return (false, progress) };
-        progress.is_running = true;
-        drop(progress);
-        let run = || {
-            // The thread may be one of the program's.
-            let _mode = FloatMode::usual();
-            // Only for the order. If one failed, those who read what it should have
-            // written get to know, and this may have nothing to do with it.
-            job.waits.iter().for_each(|fence| drop(fence.wait()));
-            Worker::run(&self.team, &job.commands)
-        };
-        // Who waits for the job would do so for ever if a panic ended this.
-        let result = std::panic::catch_unwind(AssertUnwindSafe(run))
-            .unwrap_or_else(|_| Err(Worker::failed("a panic ended the work")));
-        // Before anyone is told: their queues may only wait for this.
-        drop((job.commands, job.waits));
-        let mut progress = Lock::get(&self.progress);
-        progress.is_running = false;
-        progress.done = job.submission;
-        if let Err(error) = result {
-            progress.failures.add(job.submission, error);
-        }
-        self.changed.notify_all();
-        if !progress.pending.is_empty() {
-            self.arrived.notify_one();
-        }
-        (true, progress)
-    }
-
-    /// What the queue's thread does until the queue is closed and empty.
-    fn work(&self) {
-        let mut progress = Lock::get(&self.progress);
-        loop {
-            let has_run;
-            (has_run, progress) = self.run_next(progress, true);
-            if has_run {
-                continue;
-            }
-            if progress.is_closed && progress.pending.is_empty() {
-                return;
-            }
-            progress = self.arrived.wait(progress).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
 
 pub(super) struct CPUQueue {
     jobs: Arc<Jobs>,
@@ -211,5 +105,132 @@ impl QueueObject for CPUQueue {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// The submissions of a queue.
+struct Jobs {
+    team: Arc<Team>,
+    progress: Mutex<Progress>,
+    /// For the queue's thread: there is something to run, or the queue is closed.
+    arrived: Condvar,
+    /// For those who wait: a submission is done.
+    changed: Condvar,
+}
+
+impl Jobs {
+    /// What the queue's thread does until the queue is closed and empty.
+    fn work(&self) {
+        let mut progress = Lock::get(&self.progress);
+        loop {
+            let has_run;
+            (has_run, progress) = self.run_next(progress, true);
+            if has_run {
+                continue;
+            }
+            if progress.is_closed && progress.pending.is_empty() {
+                return;
+            }
+            progress = self.arrived.wait(progress).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Runs the first job that is pending, if this thread can do so now ([`Progress::start`]),
+    /// and tells whether it did. The progress is unlocked meanwhile.
+    fn run_next<'a>(
+        &'a self,
+        mut progress: MutexGuard<'a, Progress>,
+        has_stack: bool,
+    ) -> (bool, MutexGuard<'a, Progress>) {
+        let Some(job) = progress.start(has_stack) else { return (false, progress) };
+        drop(progress);
+        let submission = job.submission;
+        let result = self.run(job);
+        let mut progress = Lock::get(&self.progress);
+        progress.finish(submission, result);
+        self.changed.notify_all();
+        if !progress.pending.is_empty() {
+            self.arrived.notify_one();
+        }
+        (true, progress)
+    }
+
+    /// Runs a job, and lets go of what it uses.
+    fn run(&self, job: Job) -> Result<()> {
+        let run = || {
+            // The thread may be one of the program's.
+            let _mode = FloatMode::usual();
+            // Only for the order. If one failed, those who read what it should have
+            // written get to know, and this may have nothing to do with it.
+            job.waits.iter().for_each(|fence| drop(fence.wait()));
+            Executor { team: &self.team }.run(&job.commands)
+        };
+        // Who waits for the job would do so for ever if a panic ended this.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err(Executor::failed("a panic ended the work")));
+        // Before anyone is told: their queues may only wait for this.
+        drop(job);
+        result
+    }
+}
+
+/// What was submitted, and how far it got.
+#[derive(Default)]
+struct Progress {
+    /// Jobs that nobody started, in their order.
+    pending: VecDeque<Job>,
+    /// The last submission.
+    last: u64,
+    is_running: bool,
+    /// The last submission that is done, and those that failed.
+    done: u64,
+    failures: Failures,
+    is_closed: bool,
+}
+
+impl Progress {
+    /// The next job, for the thread that asks to run it. `None` if there is none, if another
+    /// one is running, or if it is large and this thread `has_stack` for small ones only.
+    fn start(&mut self, has_stack: bool) -> Option<Job> {
+        if self.is_running {
+            return None;
+        }
+        let job = self.pending.pop_front_if(|job| has_stack || !job.is_large)?;
+        self.is_running = true;
+        Some(job)
+    }
+
+    fn finish(&mut self, submission: u64, result: Result<()>) {
+        self.is_running = false;
+        self.done = submission;
+        if let Err(error) = result {
+            self.failures.add(submission, error);
+        }
+    }
+}
+
+/// A submission that is not done.
+struct Job {
+    submission: u64,
+    commands: Arc<Vec<Command>>,
+    waits: Vec<Fence>,
+    /// Whether a thread of the program may not have the stack for it.
+    is_large: bool,
+}
+
+impl Job {
+    /// What is taken from the stack of a thread that waits. Threads of a program have
+    /// 512 KiB on some systems, of which it uses some itself.
+    const MOST_STACK: usize = 256 << 10;
+
+    fn new(submission: u64, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Self {
+        let is_large = commands.iter().any(|command| match command {
+            Command::Dispatch { program, .. } => {
+                let program = program.as_any().downcast_ref::<CPUProgram>();
+                program.is_some_and(|program| program.code.stack() > Self::MOST_STACK)
+            }
+            _ => false,
+        });
+        Self { submission, commands, waits: waits.to_vec(), is_large }
     }
 }

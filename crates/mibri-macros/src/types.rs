@@ -1,39 +1,10 @@
 //! Types as kernels see them.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use syn::Type;
 
-/// Whether a field name selects components of a vector.
-#[derive(PartialEq)]
-pub enum Swizzle {
-    None,
-    /// Consecutive components, which can be assigned to.
-    Place,
-    Value,
-}
-
-impl Swizzle {
-    /// The methods of `Vector` that choose components, besides consecutive
-    /// ones. Other combinations of these letters are ordinary names.
-    const VALUES: [&str; 24] = [
-        "xz", "xw", "yw", "yx", "xx", "yy", "zx", "zy", "wz", "xzy", "yxz", "yzx", "zxy", "zyx", "xxx", "yyy", "zzz",
-        "www", "xyzw", "wzyx", "zwxy", "bgr", "rgba", "bgra",
-    ];
-
-    pub fn of(name: &syn::Ident) -> Self {
-        let name = name.to_string();
-        if ["xyzw", "rgba"].iter().any(|all| name.len() < 4 && !name.is_empty() && all.contains(&name)) {
-            Self::Place
-        } else if Self::VALUES.contains(&&*name) {
-            Self::Value
-        } else {
-            Self::None
-        }
-    }
-}
-
-/// The types of parameters and results.
+/// The types of parameters, variables and results.
 pub struct Types;
 
 impl Types {
@@ -48,15 +19,10 @@ impl Types {
     }
 
     /// Whether an annotation is about a value of the kernel.
-    pub(super) fn is_kernel(ty: &Type) -> bool {
-        match Self::plain(ty) {
-            Type::Path(path) => !path
-                .path
-                .segments
-                .last()
-                .is_some_and(|s| ["usize", "isize", "String", "Vec", "Option"].iter().any(|n| s.ident == n)),
-            _ => false,
-        }
+    pub fn is_kernel(ty: &Type) -> bool {
+        let Type::Path(path) = Self::plain(ty) else { return false };
+        let is_host = |name: &Ident| ["usize", "isize", "String", "Vec", "Option"].iter().any(|host| name == host);
+        !path.path.segments.last().is_some_and(|last| is_host(&last.ident))
     }
 
     /// What a value of the type is inside a kernel.
@@ -66,7 +32,38 @@ impl Types {
                 let elements = tuple.elems.iter().map(Self::value);
                 quote!((#(#elements,)*))
             }
-            ty => quote!(<#ty as ::mibri::kernel::KernelType>::Value),
+            ty => quote!(<#ty as ::mibri::support::KernelType>::Value),
+        }
+    }
+}
+
+/// Whether a field name selects components of a vector.
+#[derive(PartialEq)]
+pub enum Swizzle {
+    /// It is a field like any other.
+    None,
+    /// Consecutive components, which can be assigned to.
+    Place,
+    /// Components in any other order, which only have a value.
+    Value,
+}
+
+impl Swizzle {
+    /// The methods of `Vector` that choose components, besides consecutive
+    /// ones. Other combinations of these letters are ordinary names.
+    const VALUES: [&str; 24] = [
+        "xz", "xw", "yw", "yx", "xx", "yy", "zx", "zy", "wz", "xzy", "yxz", "yzx", "zxy", "zyx", "xxx", "yyy", "zzz",
+        "www", "xyzw", "wzyx", "zwxy", "bgr", "rgba", "bgra",
+    ];
+
+    pub fn of(name: &Ident) -> Self {
+        let name = name.to_string();
+        if ["xyzw", "rgba"].iter().any(|all| name.len() < 4 && !name.is_empty() && all.contains(&name)) {
+            Self::Place
+        } else if Self::VALUES.contains(&&*name) {
+            Self::Value
+        } else {
+            Self::None
         }
     }
 }

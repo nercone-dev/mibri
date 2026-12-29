@@ -1,105 +1,92 @@
-//! Compiled kernels in files.
+//! Values that are made once and kept.
 
-use crate::error::{Error, Result};
-use std::fs::File;
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::error::Result;
+use crate::system::Lock;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::Mutex;
 
-/// Results kept in files of a directory, each under the bytes it was made of.
-///
-/// An entry is given back only for exactly the same bytes, and only when it is
-/// whole: what other programs or a crash left there is no more than missing.
-/// Several processes can use a directory at the same time. Nothing is ever
-/// removed; deleting files, or the directory, is always safe.
-///
-/// This finds damage, not malice: whoever can write to the directory chooses
-/// what is given back.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileCache {
-    directory: PathBuf,
+/// Hashes the keys of programs, which every dispatch and draw looks up. They
+/// come from the program itself, so nobody makes them collide on purpose.
+#[derive(Default)]
+pub(super) struct KeyHasher(u64);
+
+impl KeyHasher {
+    fn add(&mut self, word: u64) {
+        // An odd number whose bits have no pattern: the golden ratio.
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
 }
 
-impl FileCache {
-    /// The first bytes of a file. The digit changes with the format.
-    const MAGIC: [u8; 8] = *b"MIBRI\0\0\x01";
-
-    /// Makes the directory if it is not there.
-    pub fn open(directory: impl Into<PathBuf>) -> Result<Self> {
-        let directory = directory.into();
-        std::fs::create_dir_all(&directory)
-            .map_err(|error| Error::File(format!("the directory {}: {error}", directory.display())))?;
-        Ok(Self { directory })
-    }
-
-    /// Where the files are.
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
-
-    /// FNV-1a over 128 bits. It names files and finds damage; what is in a
-    /// file is compared in full.
-    fn hash(parts: &[&[u8]]) -> u128 {
-        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
-        const START: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
-        let bytes = parts.iter().flat_map(|part| part.iter());
-        bytes.fold(START, |hash, byte| (hash ^ *byte as u128).wrapping_mul(PRIME))
-    }
-
-    fn path(&self, key: &[u8]) -> PathBuf {
-        self.directory.join(format!("{:032x}", Self::hash(&[key])))
-    }
-
-    /// What was kept for `key`.
-    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut file = std::fs::read(self.path(key)).ok()?;
-        // The magic, the length of the key, the key, the value, their hash.
-        let rest = file.strip_prefix(&Self::MAGIC)?;
-        let (length, rest) = rest.split_first_chunk::<8>()?;
-        let (known, rest) = rest.split_at_checked(usize::try_from(u64::from_le_bytes(*length)).ok()?)?;
-        let (value, hash) = rest.split_last_chunk::<16>()?;
-        if known != key || Self::hash(&[known, value]).to_le_bytes() != *hash {
-            return None;
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
         }
-        let start = Self::MAGIC.len() + 8 + key.len();
-        let end = file.len() - 16;
-        file.truncate(end);
-        file.drain(..start);
-        Some(file)
     }
 
-    /// Keeps `value` for `key`.
-    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        // Written beside its place and moved there, so that nobody reads half.
-        let path = self.path(key);
-        let failed = |error| Error::File(format!("the file {}: {error}", path.display()));
-        let (partial, file) = Self::partial(&path).map_err(failed)?;
-        let write = |mut file: File| -> std::io::Result<()> {
-            let hash = Self::hash(&[key, value]).to_le_bytes();
-            let parts = [&Self::MAGIC[..], &(key.len() as u64).to_le_bytes(), key, value, &hash];
-            parts.into_iter().try_for_each(|part| file.write_all(part))
-        };
-        // (The file is closed before it is moved.)
-        write(file).and_then(|()| std::fs::rename(&partial, &path)).map_err(|error| {
-            let _ = std::fs::remove_file(&partial);
-            failed(error)
-        })
+    fn write_u32(&mut self, number: u32) {
+        self.add(number as u64);
     }
 
-    /// A new file beside `path`. Processes in different containers can have
-    /// the same number, so a name may be taken.
-    fn partial(path: &Path) -> std::io::Result<(PathBuf, File)> {
-        static NUMBER: AtomicUsize = AtomicUsize::new(0);
-        const TRIES: usize = 1000;
-        let mut tries = 0;
-        loop {
-            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-            let partial = path.with_extension(format!("{}-{number}", std::process::id()));
-            tries += 1;
-            match File::create_new(&partial) {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && tries < TRIES => {}
-                result => return result.map(|file| (partial, file)),
-            }
+    fn write_u64(&mut self, number: u64) {
+        self.add(number);
+    }
+
+    fn write_usize(&mut self, number: usize) {
+        self.add(number as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        // The table looks at the highest and at the lowest bits.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+/// Values that are made once for each key and kept, up to a number of them.
+pub(super) struct Cache<K, V> {
+    /// With the time each was last asked for.
+    values: Mutex<(u64, HashMap<K, (u64, V), BuildHasherDefault<KeyHasher>>)>,
+    most: usize,
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
+    pub(super) fn new(most: usize) -> Self {
+        Self { values: Mutex::new((0, HashMap::default())), most: most.max(1) }
+    }
+
+    fn find(&self, key: &K) -> Option<V> {
+        let (now, values) = &mut *Lock::get(&self.values);
+        *now += 1;
+        let (used, value) = values.get_mut(key)?;
+        *used = *now;
+        Some(value.clone())
+    }
+
+    /// Keeps a value, in place of the one that nobody asked for the longest if
+    /// there are too many. Work that uses that one still has it.
+    fn keep(&self, key: K, value: V) {
+        let mut values = Lock::get(&self.values);
+        let (now, known) = &mut *values;
+        let oldest = || known.iter().min_by_key(|(_, (used, _))| *used).map(|(key, _)| key.clone());
+        let gone = if known.len() >= self.most && !known.contains_key(&key) { oldest() } else { None };
+        let gone = gone.and_then(|key| known.remove(&key));
+        let replaced = known.insert(key, (*now, value));
+        drop(values);
+        // Drivers may take a while to free it.
+        drop((gone, replaced));
+    }
+
+    /// Made without the lock: two threads may do the same work once, but none
+    /// waits for the work of another key.
+    pub(super) fn get_or_make(&self, key: &K, make: impl FnOnce() -> Result<V>) -> Result<V> {
+        if let Some(value) = self.find(key) {
+            return Ok(value);
         }
+        let value = make()?;
+        self.keep(key.clone(), value.clone());
+        Ok(value)
     }
 }

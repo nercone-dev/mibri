@@ -15,6 +15,7 @@ impl<'a> PTXWriter<'a> {
         }
     }
 
+    /// The type a class of registers is declared with.
     pub(super) fn class_type(class: &str) -> &'static str {
         match class {
             "p" => "pred",
@@ -27,7 +28,7 @@ impl<'a> PTXWriter<'a> {
     }
 
     /// The type instructions compute in.
-    pub(super) fn held(scalar: Scalar) -> &'static str {
+    pub(super) fn type_name(scalar: Scalar) -> &'static str {
         match scalar {
             Scalar::Bool => "pred",
             Scalar::I64 => "s64",
@@ -39,6 +40,16 @@ impl<'a> PTXWriter<'a> {
         }
     }
 
+    /// The type of instructions that only take numbers with a sign.
+    pub(super) fn signed(scalar: Scalar) -> &'static str {
+        match scalar {
+            s if s.is_float() => Self::type_name(s),
+            s if s.size() == 8 => "s64",
+            _ => "s32",
+        }
+    }
+
+    /// The type of instructions that only see bits.
     pub(super) fn untyped(scalar: Scalar) -> &'static str {
         match scalar {
             Scalar::Bool => "pred",

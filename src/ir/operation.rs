@@ -1,241 +1,6 @@
-//! What computes a value.
+//! Operations: what computes a value.
 
-use super::scalar::{Constant, Scalar};
-use super::{LocalID, SharedID, ValueID};
-use std::hash::Hash;
-
-/// What the hardware tells an invocation about itself. All are `u32`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Builtin {
-    /// Position of the invocation in its workgroup, per axis.
-    LocalID(u8),
-    /// Position of the workgroup in the dispatch, per axis.
-    GroupID(u8),
-    /// Workgroups in the dispatch, per axis.
-    GroupCount(u8),
-    /// Lane of the invocation in its subgroup.
-    Lane,
-    /// Lanes in a subgroup.
-    SubgroupSize,
-    /// Index of the subgroup in its workgroup.
-    SubgroupID,
-    /// Subgroups in the workgroup.
-    SubgroupCount,
-    /// Workgroups along x that one run goes through, from this one on. One, except where machine
-    /// code for processors joins them.
-    GroupsInRow,
-    /// Vertex shaders: the vertex, after the index buffer.
-    VertexIndex,
-    /// Vertex shaders: the instance, a number of the range that is drawn.
-    InstanceIndex,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UnaryOp {
-    /// Integers wrap.
-    Neg,
-    /// Bitwise for integers, logical for booleans.
-    Not,
-    /// Integers wrap at the minimum.
-    Abs,
-    Floor,
-    Ceil,
-    /// To the nearest integer, ties to even.
-    Round,
-    Trunc,
-    Sqrt,
-    Rsqrt,
-    Exp,
-    Exp2,
-    Ln,
-    Log2,
-    Sin,
-    Cos,
-    Tanh,
-    CountOnes,
-    LeadingZeros,
-    TrailingZeros,
-    ReverseBits,
-    /// Fragment shaders: the difference to the horizontal neighbour.
-    DerivativeX,
-    /// Fragment shaders: the difference to the vertical neighbour.
-    DerivativeY,
-}
-
-impl UnaryOp {
-    /// Whether it is an exponential, a logarithm, a sine or the like, for which targets
-    /// may have no instruction ([`Target::own_math`](super::Target::own_math)).
-    pub const fn is_transcendental(self) -> bool {
-        matches!(self, Self::Exp | Self::Exp2 | Self::Ln | Self::Log2 | Self::Sin | Self::Cos | Self::Tanh)
-    }
-
-    /// Whether the operation means something for the type.
-    pub const fn accepts(self, scalar: Scalar) -> bool {
-        match self {
-            Self::Neg | Self::Abs => !matches!(scalar, Scalar::Bool),
-            Self::Not => !scalar.is_float(),
-            Self::Floor | Self::Ceil | Self::Round | Self::Trunc | Self::Sqrt | Self::Rsqrt => scalar.is_float(),
-            Self::Exp | Self::Exp2 | Self::Ln | Self::Log2 | Self::Sin | Self::Cos | Self::Tanh => {
-                matches!(scalar, Scalar::F32)
-            }
-            Self::CountOnes | Self::LeadingZeros | Self::TrailingZeros | Self::ReverseBits => scalar.is_integer(),
-            Self::DerivativeX | Self::DerivativeY => matches!(scalar, Scalar::F16 | Scalar::F32),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BinaryOp {
-    Add,
-    Sub,
-    Mul,
-    /// The builder never emits an integer division that could trap.
-    Div,
-    Rem,
-    /// For floats, a NaN operand loses against a number.
-    Min,
-    Max,
-    And,
-    Or,
-    Xor,
-    /// Shift amounts are smaller than the width: the builder masks them.
-    Shl,
-    Shr,
-    Atan2,
-    /// The high half of the full product of two 32-bit integers.
-    MulHigh,
-}
-
-impl SubgroupOp {
-    /// What a lane that takes no part adds to the result: nothing.
-    pub fn identity(self, scalar: Scalar) -> Constant {
-        match (self, scalar) {
-            (Self::Mul, s) if s.is_float() => Constant::float(s, 1.0),
-            (Self::Mul, s) => Constant::integer(s, 1),
-            // A NaN loses against every number, but not against another. (An infinity would win
-            // where there is nothing else but NaN.)
-            (Self::Min | Self::Max, s) if s.is_float() => Constant::float(s, f64::NAN),
-            (Self::Min, s) if s.is_signed() => Constant::integer(s, i128::MAX >> (128 - s.bits())),
-            (Self::Min, s) => Constant::integer(s, (1i128 << s.bits()) - 1),
-            (Self::Max, s) if s.is_signed() => Constant::integer(s, -(1i128 << (s.bits() - 1))),
-            (Self::And, s) => Constant::integer(s, -1),
-            // (Not 0.0, which would take the sign of a sum of -0.0. But that is what the first
-            // lane sees before it.)
-            (Self::ExclusiveAdd, s) if s.is_float() => Constant::float(s, 0.0),
-            (_, s) if s.is_float() => Constant::float(s, -0.0),
-            (_, s) => Constant::integer(s, 0),
-        }
-    }
-}
-
-impl BinaryOp {
-    /// Whether the operation means something for the type.
-    pub const fn accepts(self, scalar: Scalar) -> bool {
-        match self {
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::Min | Self::Max => {
-                !matches!(scalar, Scalar::Bool)
-            }
-            Self::And | Self::Or | Self::Xor => !scalar.is_float(),
-            Self::Shl | Self::Shr => scalar.is_integer(),
-            Self::Atan2 => matches!(scalar, Scalar::F32),
-            Self::MulHigh => matches!(scalar, Scalar::I32 | Scalar::U32),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CompareOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SubgroupOp {
-    Add,
-    Mul,
-    Min,
-    Max,
-    And,
-    Or,
-    Xor,
-    /// The sum over lower lanes, without this one.
-    ExclusiveAdd,
-    /// The sum over lower lanes and this one.
-    InclusiveAdd,
-}
-
-impl SubgroupOp {
-    /// Whether the operation means something for the type.
-    pub const fn accepts(self, scalar: Scalar) -> bool {
-        match self {
-            Self::And | Self::Or | Self::Xor => scalar.is_integer(),
-            _ => !matches!(scalar, Scalar::Bool),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AtomicOp {
-    Load,
-    Store,
-    Add,
-    Sub,
-    Min,
-    Max,
-    And,
-    Or,
-    Xor,
-    Exchange,
-}
-
-impl AtomicOp {
-    /// Whether the operation means something for the type.
-    pub const fn accepts(self, scalar: Scalar) -> bool {
-        match self {
-            Self::Load | Self::Store | Self::Exchange => matches!(scalar.size(), 4 | 8),
-            Self::Add => matches!(scalar.size(), 4 | 8) && !matches!(scalar, Scalar::F64),
-            Self::Sub | Self::Min | Self::Max | Self::And | Self::Or | Self::Xor => {
-                matches!(scalar.size(), 4 | 8) && !scalar.is_float()
-            }
-        }
-    }
-}
-
-/// Where a buffer's memory comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Root {
-    /// A buffer parameter, by its index in [`Kernel::parameters`](super::Kernel::parameters).
-    Parameter(u32),
-    /// A device address, a `U64` value.
-    Pointer(ValueID),
-}
-
-/// A place in a buffer:
-/// `root + (base + index) * stride + offset` bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Address {
-    pub root: Root,
-    /// Elements skipped before `index`, a `U64` value.
-    pub base: Option<ValueID>,
-    /// A `U32` value.
-    pub index: ValueID,
-    pub stride: u32,
-    pub offset: u32,
-    /// Number of elements `index` must stay below, a `U32` value. Beyond it a
-    /// load gives zero and a store does nothing. Element 0 always exists.
-    pub bound: Option<ValueID>,
-}
-
-/// Memory that invocations share.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MemoryPlace {
-    Buffer(Address),
-    Shared { id: SharedID, index: ValueID },
-}
+use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
@@ -314,6 +79,11 @@ impl Op {
         !matches!(self, Self::Atomic { .. } | Self::CompareExchange { .. })
     }
 
+    /// Whether the lanes of a subgroup do it together, which all of them have to reach.
+    pub fn is_collective(&self) -> bool {
+        matches!(self, Self::Subgroup(..) | Self::Shuffle(..) | Self::Any(_) | Self::All(_))
+    }
+
     /// Calls `f` on every operand, which it may replace.
     pub fn operands(&mut self, f: &mut dyn FnMut(&mut ValueID)) {
         match self {
@@ -353,103 +123,220 @@ impl Op {
     }
 }
 
-impl Address {
-    pub fn operands(&mut self, f: &mut dyn FnMut(&mut ValueID)) {
-        if let Root::Pointer(pointer) = &mut self.root {
-            f(pointer);
-        }
-        if let Some(base) = &mut self.base {
-            f(base);
-        }
-        f(&mut self.index);
-        if let Some(bound) = &mut self.bound {
-            f(bound);
-        }
-    }
+/// What the hardware tells an invocation about itself. All are `u32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Builtin {
+    /// Position of the invocation in its workgroup, per axis.
+    LocalID(u8),
+    /// Position of the workgroup in the dispatch, per axis.
+    GroupID(u8),
+    /// Workgroups in the dispatch, per axis.
+    GroupCount(u8),
+    /// Lane of the invocation in its subgroup.
+    Lane,
+    /// Lanes in a subgroup.
+    SubgroupSize,
+    /// Index of the subgroup in its workgroup.
+    SubgroupID,
+    /// Subgroups in the workgroup.
+    SubgroupCount,
+    /// Workgroups along x that one run goes through, from this one on. One, except where machine
+    /// code for processors joins them.
+    GroupsInRow,
+    /// Vertex shaders: the vertex, after the index buffer.
+    VertexIndex,
+    /// Vertex shaders: the instance, a number of the range that is drawn.
+    InstanceIndex,
 }
 
-impl MemoryPlace {
-    pub fn operands(&mut self, f: &mut dyn FnMut(&mut ValueID)) {
-        match self {
-            Self::Buffer(address) => address.operands(f),
-            Self::Shared { index, .. } => f(index),
-        }
+impl Builtin {
+    /// Whether it tells how invocations are spread over subgroups, or workgroups over runs.
+    pub const fn is_about_subgroups(self) -> bool {
+        matches!(self, Self::Lane | Self::SubgroupID | Self::SubgroupSize | Self::SubgroupCount | Self::GroupsInRow)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TextureShape {
-    D2,
-    D2Array,
-    D3,
-    Cube,
+pub enum UnaryOp {
+    /// Integers wrap.
+    Neg,
+    /// Bitwise for integers, logical for booleans.
+    Not,
+    /// Integers wrap at the minimum.
+    Abs,
+    Floor,
+    Ceil,
+    /// To the nearest integer, ties to even.
+    Round,
+    Trunc,
+    Sqrt,
+    Rsqrt,
+    Exp,
+    Exp2,
+    Ln,
+    Log2,
+    Sin,
+    Cos,
+    Tanh,
+    CountOnes,
+    LeadingZeros,
+    TrailingZeros,
+    ReverseBits,
+    /// Fragment shaders: the difference to the horizontal neighbour.
+    DerivativeX,
+    /// Fragment shaders: the difference to the vertical neighbour.
+    DerivativeY,
 }
 
-impl TextureShape {
-    /// Coordinates a sample takes, without the array layer.
-    pub const fn coordinates(self) -> usize {
-        match self {
-            Self::D2 | Self::D2Array => 2,
-            Self::D3 | Self::Cube => 3,
-        }
+impl UnaryOp {
+    /// Whether it is an exponential, a logarithm, a sine or the like, for which targets
+    /// may have no instruction ([`Target::own_math`]).
+    pub const fn is_transcendental(self) -> bool {
+        matches!(self, Self::Exp | Self::Exp2 | Self::Ln | Self::Log2 | Self::Sin | Self::Cos | Self::Tanh)
     }
 
-    pub const fn is_array(self) -> bool {
-        matches!(self, Self::D2Array)
-    }
-}
-
-/// How the mip level of a sample is chosen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LevelOfDetail {
-    /// From the derivatives of the coordinates; fragment shaders only.
-    Automatic,
-    Level(ValueID),
-}
-
-/// Texture access. Handles are `U64` values taken from the argument block or
-/// from memory. Integer coordinates and layers are `U32`, others `F32`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TextureOp {
-    Sample {
-        texture: ValueID,
-        sampler: ValueID,
-        shape: TextureShape,
-        at: [ValueID; 3],
-        layer: ValueID,
-        level: LevelOfDetail,
-    },
-    /// One texel, which must exist.
-    Load { texture: ValueID, shape: TextureShape, at: [ValueID; 3], level: ValueID },
-    /// Width, height, depth or layers, and levels, as `U32`.
-    Size { texture: ValueID, shape: TextureShape },
-    /// One texel of a storage texture, which must exist.
-    LoadStorage { texture: ValueID, at: [ValueID; 2] },
-    /// Width and height of a storage texture, as `U32`.
-    StorageSize { texture: ValueID },
-}
-
-impl TextureOp {
-    pub fn operands(&mut self, f: &mut dyn FnMut(&mut ValueID)) {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
         match self {
-            Self::Sample { texture, sampler, at, layer, level, .. } => {
-                f(texture);
-                f(sampler);
-                at.iter_mut().for_each(&mut *f);
-                f(layer);
-                if let LevelOfDetail::Level(level) = level {
-                    f(level);
-                }
+            Self::Neg | Self::Abs => !matches!(scalar, Scalar::Bool),
+            Self::Not => !scalar.is_float(),
+            Self::Floor | Self::Ceil | Self::Round | Self::Trunc | Self::Sqrt | Self::Rsqrt => scalar.is_float(),
+            Self::Exp | Self::Exp2 | Self::Ln | Self::Log2 | Self::Sin | Self::Cos | Self::Tanh => {
+                matches!(scalar, Scalar::F32)
             }
-            Self::Load { texture, at, level, .. } => {
-                f(texture);
-                at.iter_mut().for_each(&mut *f);
-                f(level);
+            Self::CountOnes | Self::LeadingZeros | Self::TrailingZeros | Self::ReverseBits => scalar.is_integer(),
+            Self::DerivativeX | Self::DerivativeY => matches!(scalar, Scalar::F16 | Scalar::F32),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    /// The builder never emits an integer division that could trap.
+    Div,
+    Rem,
+    /// For floats, a NaN operand loses against a number.
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    /// Shift amounts are smaller than the width: the builder masks them.
+    Shl,
+    Shr,
+    Atan2,
+    /// The high half of the full product of two 32-bit integers.
+    MulHigh,
+}
+
+impl BinaryOp {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
+        match self {
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::Min | Self::Max => {
+                !matches!(scalar, Scalar::Bool)
             }
-            Self::Size { texture, .. } | Self::StorageSize { texture } => f(texture),
-            Self::LoadStorage { texture, at } => {
-                f(texture);
-                at.iter_mut().for_each(&mut *f);
+            Self::And | Self::Or | Self::Xor => !scalar.is_float(),
+            Self::Shl | Self::Shr => scalar.is_integer(),
+            Self::Atan2 => matches!(scalar, Scalar::F32),
+            Self::MulHigh => scalar.is_integer32(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CompareOp {
+    /// The comparison that gives the same with its two sides exchanged.
+    pub const fn swapped(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            Self::Eq | Self::Ne => self,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SubgroupOp {
+    Add,
+    Mul,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    /// The sum over lower lanes, without this one.
+    ExclusiveAdd,
+    /// The sum over lower lanes and this one.
+    InclusiveAdd,
+}
+
+impl SubgroupOp {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
+        match self {
+            Self::And | Self::Or | Self::Xor => scalar.is_integer(),
+            _ => !matches!(scalar, Scalar::Bool),
+        }
+    }
+
+    /// What a lane that takes no part adds to the result: nothing.
+    pub fn identity(self, scalar: Scalar) -> Constant {
+        match (self, scalar) {
+            (Self::Mul, s) if s.is_float() => Constant::float(s, 1.0),
+            (Self::Mul, s) => Constant::integer(s, 1),
+            // A NaN loses against every number, but not against another. (An infinity would win
+            // where there is nothing else but NaN.)
+            (Self::Min | Self::Max, s) if s.is_float() => Constant::float(s, f64::NAN),
+            (Self::Min, s) if s.is_signed() => Constant::integer(s, i128::MAX >> (128 - s.bits())),
+            (Self::Min, s) => Constant::integer(s, (1i128 << s.bits()) - 1),
+            (Self::Max, s) if s.is_signed() => Constant::integer(s, -(1i128 << (s.bits() - 1))),
+            (Self::And, s) => Constant::integer(s, -1),
+            // (Not 0.0, which would take the sign of a sum of -0.0. But that is what the first
+            // lane sees before it.)
+            (Self::ExclusiveAdd, s) if s.is_float() => Constant::float(s, 0.0),
+            (_, s) if s.is_float() => Constant::float(s, -0.0),
+            (_, s) => Constant::integer(s, 0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtomicOp {
+    Load,
+    Store,
+    Add,
+    Sub,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    Exchange,
+}
+
+impl AtomicOp {
+    /// Whether the operation means something for the type.
+    pub const fn accepts(self, scalar: Scalar) -> bool {
+        match self {
+            Self::Load | Self::Store | Self::Exchange => matches!(scalar.size(), 4 | 8),
+            Self::Add => matches!(scalar.size(), 4 | 8) && !matches!(scalar, Scalar::F64),
+            Self::Sub | Self::Min | Self::Max | Self::And | Self::Or | Self::Xor => {
+                matches!(scalar.size(), 4 | 8) && !scalar.is_float()
             }
         }
     }

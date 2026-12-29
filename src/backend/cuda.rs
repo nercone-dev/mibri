@@ -1,35 +1,15 @@
-//! NVIDIA's GPUs, through nothing but their driver.
+//! NVIDIA's GPUs, through nothing but their driver. What it has in common with HIP is in `stream`.
 
-use super::Backend;
 use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
+use super::{Backend, Supply};
 use crate::compile::ptx::PTXWriter;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
-use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
 use crate::precompile::{Format, Profile};
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::{Arc, OnceLock};
-
-struct CUDACompiler {
-    supply: Supply,
-}
-
-impl StreamCompiler for CUDACompiler {
-    fn compile(&self, kernel: &Kernel, _fresh: bool) -> Result<ModuleCode> {
-        let bytes = self.supply.code(kernel)?.into_bytes();
-        Ok(ModuleCode { bytes, kept: false })
-    }
-
-    fn entry(&self) -> &'static str {
-        PTXWriter::ENTRY
-    }
-
-    fn format(&self) -> &Format {
-        self.supply.format()
-    }
-}
 
 pub struct CUDABackend;
 
@@ -39,6 +19,7 @@ impl CUDABackend {
     #[cfg(windows)]
     const DRIVERS: [&'static CStr; 1] = [c"nvcuda.dll"];
 
+    // Numbers of `CUdevice_attribute`.
     const MAX_INVOCATIONS: c_int = 1;
     const MAX_WORKGROUP: [c_int; 3] = [2, 3, 4];
     const MAX_GROUPS: [c_int; 3] = [5, 6, 7];
@@ -47,6 +28,25 @@ impl CUDABackend {
     const INTEGRATED: c_int = 18;
     const CAPABILITY_MAJOR: c_int = 75;
     const CAPABILITY_MINOR: c_int = 76;
+
+    pub fn list() -> Vec<DeviceInfo> {
+        let Ok(driver) = Self::driver() else { return Vec::new() };
+        (0..driver.device_count()).filter_map(|index| Self::describe(driver, index).ok()).collect()
+    }
+
+    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
+        let driver = Self::driver()?;
+        if index >= driver.device_count() {
+            return Err(Error::Unavailable(format!("no CUDA device {index}")));
+        }
+        let info = Self::describe(driver, index)?;
+        let Profile { target, format, .. } = Self::profile(driver, index)?;
+        let target = Target { checked, max_groups: Self::attributes(driver, index, Self::MAX_GROUPS)?, ..target };
+        let compiler = CUDACompiler { supply: Supply::new(format, options) };
+        let max_workgroup = Self::attributes(driver, index, Self::MAX_WORKGROUP)?;
+        let context = Self::context(driver, index)?;
+        Ok(Arc::new(StreamBackend::new(driver, context, Box::new(compiler), info, target, max_workgroup)))
+    }
 
     fn driver() -> Result<&'static StreamDriver> {
         static DRIVER: OnceLock<Result<StreamDriver>> = OnceLock::new();
@@ -103,11 +103,6 @@ impl CUDABackend {
         })
     }
 
-    pub fn list() -> Vec<DeviceInfo> {
-        let Ok(driver) = Self::driver() else { return Vec::new() };
-        (0..driver.device_count()).filter_map(|index| Self::describe(driver, index).ok()).collect()
-    }
-
     /// The primary context of a device. The driver has one for the process and gives the same
     /// each time. It is never released, so it stays until the process ends.
     fn context(driver: &StreamDriver, index: usize) -> Result<*mut c_void> {
@@ -120,18 +115,24 @@ impl CUDABackend {
         }
         Ok(context)
     }
+}
 
-    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
-        let driver = Self::driver()?;
-        if index >= driver.device_count() {
-            return Err(Error::Unavailable(format!("no CUDA device {index}")));
-        }
-        let info = Self::describe(driver, index)?;
-        let Profile { target, format, .. } = Self::profile(driver, index)?;
-        let target = Target { checked, max_groups: Self::attributes(driver, index, Self::MAX_GROUPS)?, ..target };
-        let compiler = CUDACompiler { supply: Supply::new(format, options) };
-        let max_workgroup = Self::attributes(driver, index, Self::MAX_WORKGROUP)?;
-        let context = Self::context(driver, index)?;
-        Ok(Arc::new(StreamBackend::new(driver, context, Box::new(compiler), info, target, max_workgroup)))
+/// Translates kernels to PTX, which the driver compiles.
+struct CUDACompiler {
+    supply: Supply,
+}
+
+impl StreamCompiler for CUDACompiler {
+    fn compile(&self, kernel: &Kernel, _fresh: bool) -> Result<ModuleCode> {
+        let bytes = self.supply.code(kernel)?.into_bytes();
+        Ok(ModuleCode { bytes, kept: false })
+    }
+
+    fn entry(&self) -> &'static str {
+        PTXWriter::ENTRY
+    }
+
+    fn format(&self) -> &Format {
+        self.supply.format()
     }
 }

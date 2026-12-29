@@ -1,6 +1,7 @@
 //! What passes draw to, and what they refuse.
 
 use super::*;
+use shaders::show_passed;
 
 #[test]
 fn passes_clear_their_targets() {
@@ -25,10 +26,8 @@ fn samples_are_averaged() {
         let places = [[5.25f32, 0.0], [20.0, 0.0], [5.25, 20.0], [20.0, 20.0]];
         let clip = device.buffer_from(&corners([20, 20], &places, 0.5, 1.0)).unwrap();
         let state = DrawState::default().topology(Topology::TriangleStrip).depth();
-        let mut commands = device.commands();
         let targets = Targets::new(&samples, BLACK).resolve(&resolved).depth(&depth, Load::Clear(1.0));
-        commands.render(&targets, |pass| pass.draw(plain(&clip), fill(Float4::splat(1.0)), state, 0..4, 0..1)).unwrap();
-        commands.submit().unwrap();
+        render(device, &targets, |pass| pass.draw(plain(&clip), fill(Float4::splat(1.0)), state, 0..4, 0..1));
         let halves: Vec<Vector<f16, 4>> = Picture::numbers(&resolved.read(0).unwrap());
         for (i, found) in halves.iter().enumerate() {
             let expected = match i % 20 {
@@ -60,14 +59,10 @@ fn discarded_targets_serve_their_pass() {
         for (red, green) in [(1.0f32, 0.5f32), (0.25, 0.75)] {
             let target = ColorTarget::new(&samples, BLACK).resolve(&resolved).discard();
             let targets = Targets::default().color(target).depth(&depth, Load::Clear(1.0)).discard_depth();
-            let mut commands = device.commands();
-            commands
-                .render(&targets, |pass| {
-                    pass.draw(plain(&near), fill(Vector([red, 0.0, 0.0, 1.0])), state, 0..4, 0..1)?;
-                    pass.draw(plain(&far), fill(Vector([0.0, green, 0.0, 1.0])), state, 0..4, 0..1)
-                })
-                .unwrap();
-            commands.submit().unwrap();
+            render(device, &targets, |pass| {
+                pass.draw(plain(&near), fill(Vector([red, 0.0, 0.0, 1.0])), state, 0..4, 0..1)?;
+                pass.draw(plain(&far), fill(Vector([0.0, green, 0.0, 1.0])), state, 0..4, 0..1)
+            });
             let halves: Vec<Vector<f16, 4>> = Picture::numbers(&resolved.read(0).unwrap());
             for (i, found) in halves.iter().enumerate() {
                 let expected = if i % 16 < 8 { [0.0, green, 0.0, 1.0] } else { [red, 0.0, 0.0, 1.0] };
@@ -160,7 +155,7 @@ fn mistakes_are_errors() {
         let target = Picture::target(device, 8, 8);
         let clip = device.buffer_from(&corners([8, 8], &[[0.0, 0.0]; 3], 0.0, 1.0)).unwrap();
         let state = DrawState::default();
-        let refused = |targets: &Targets<'_>, state, fragment: fn() -> mibri::Invocation| {
+        let refused = |targets: &Targets<'_>, state, fragment: fn() -> Invocation| {
             let mut commands = device.commands();
             commands.render(targets, |pass| pass.draw(plain(&clip), fragment(), state, 0..3, 0..1)).is_err()
         };
@@ -185,8 +180,7 @@ fn with_depth() -> Float4 {
 fn passes_refuse_what_no_device_can_do() {
     Devices::each(|device| {
         let target = Picture::target(device, 8, 8);
-        let depth = TextureDescriptor::new(TextureFormat::Depth32Float, 8, 8).target();
-        let depth = device.texture(depth).unwrap();
+        let depth = Picture::depth(device, 8, 8);
         let fails = |targets: Targets| device.commands().render(&targets, |_| Ok(())).is_err();
         assert!(!fails(Targets::new(&target, BLACK)));
         let twice = Targets::new(&target, BLACK);

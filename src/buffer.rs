@@ -1,14 +1,14 @@
 //! Memory of a device, seen as elements.
 
 use crate::backend::Allocation;
-use crate::backend::host::HostMemory;
-use crate::commands::Fence;
-use crate::device::{Device, Lock};
+use crate::commands::{Commands, Fence, Turn};
+use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernel::{Element, Pointer};
+use crate::system::{HostMemory, Lock};
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -74,6 +74,12 @@ impl<T: Element> Buffer<T> {
         let bytes = length.checked_mul(size_of::<T>()).ok_or(Error::OutOfMemory { bytes: u64::MAX })? as u64;
         let memory = device.allocate(bytes, location)?;
         Ok(Self { device: device.clone(), memory, offset: 0, length, of: PhantomData })
+    }
+
+    /// Memory of the device that is given back when the work that uses it is done.
+    pub(crate) fn scratch(device: &Device, length: u32) -> Result<Self> {
+        let memory = device.scratch(length as u64 * size_of::<T>() as u64)?;
+        Ok(Self::from_memory(device, memory, length as usize))
     }
 
     pub(crate) fn from_memory(device: &Device, memory: Arc<dyn Allocation>, length: usize) -> Self {
@@ -167,26 +173,32 @@ impl<T: Element> Buffer<T> {
     /// If the device runs out of memory on the way, a part of a large buffer
     /// may have been written.
     pub fn write(&self, data: &[T]) -> Result<()> {
-        if data.is_empty() {
+        if data.is_empty() || self.write_directly(data) {
             return Ok(());
         }
-        if let Some(mapped) = self.mapped()
-            && data.len() <= self.length
-        {
-            // SAFETY: the elements lie in the allocation, and while the device
-            // is idle nothing else uses them. (Bytes: see `mapped`.)
-            let copy = || unsafe { HostMemory::copy(data.as_ptr().cast(), mapped.as_ptr().cast(), size_of_val(data)) };
-            if self.device.activity().while_idle(&self.memory, copy).is_some() {
-                let end = self.offset + size_of_val(data) as u64;
-                self.device.activity().written(&self.memory, self.offset, end);
-                return Ok(());
-            }
+        if data.len() > Self::PIECE_LENGTH && data.len() <= self.length {
+            return self.write_in_pieces(data);
         }
-        if data.len() <= Self::PIECE_LENGTH || data.len() > self.length {
-            let mut commands = self.device.commands();
-            commands.write(self, data)?;
-            return commands.submit_upload();
+        let mut commands = self.device.commands();
+        commands.write(self, data)?;
+        commands.submit_upload()
+    }
+
+    /// Lets the host write by itself, if it can and the device is idle.
+    fn write_directly(&self, data: &[T]) -> bool {
+        let Some(mapped) = self.mapped().filter(|_| data.len() <= self.length) else { return false };
+        // SAFETY: the elements lie in the allocation, and while the device
+        // is idle nothing else uses them. (Bytes: see `mapped`.)
+        let copy = || unsafe { HostMemory::copy(data.as_ptr().cast(), mapped.as_ptr().cast(), size_of_val(data)) };
+        let activity = self.device.activity();
+        let is_written = activity.while_idle(&self.memory, copy).is_some();
+        if is_written {
+            activity.written(&self.memory, self.offset, self.offset + size_of_val(data) as u64);
         }
+        is_written
+    }
+
+    fn write_in_pieces(&self, data: &[T]) -> Result<()> {
         // In one turn: nothing else is done between the pieces.
         let turn = self.device.own_queue().turn();
         let mut last = None;
@@ -248,47 +260,84 @@ impl<T: Element> Buffer<T> {
             HostMemory::copy(from.as_ptr().cast(), out.add(start).cast(), length * size_of::<T>());
         };
         let mapped = self.mapped().filter(|_| !self.memory.is_slow_to_read());
-        let end = self.offset + (length * size_of::<T>()) as u64;
         if mapped.is_none() && length <= Self::PIECE_LENGTH {
-            // After all work of this queue, so there is one thing to wait for.
-            let memory = self.device.results((length * size_of::<T>()) as u64)?;
-            let piece = Self::from_memory(&self.device, memory, length);
-            let mut commands = self.device.commands();
-            commands.copy(&self.slice(..length), &piece)?;
-            let copied = commands.submit()?.wait();
-            let activity = self.device.activity();
-            let lost = activity.check(&self.memory, self.offset, end);
-            // What was lost here was lost there, and nobody else reads this.
-            activity.written(&piece.memory, 0, piece.size());
-            lost.and(copied)?;
-            let mapped = piece.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))?;
-            copy(mapped, 0, length);
-            return Ok(());
+            return self.read_at_once(length, |from| copy(from, 0, length));
         }
         // Failures are for those who read what was to be written, or ask the
         // device or the fence.
         let _ = self.device.own_queue().settle();
-        self.device.activity().check(&self.memory, self.offset, end)?;
+        let activity = self.device.activity();
+        activity.check(&self.memory, self.offset, self.end(length))?;
         if let Some(mapped) = mapped
-            && self.device.activity().while_idle(&self.memory, || copy(mapped, 0, length)).is_some()
+            && activity.while_idle(&self.memory, || copy(mapped, 0, length)).is_some()
         {
             return Ok(());
         }
-        // Slow for the host to read, or another queue is busy. The device
-        // copies a piece while the host copies the one before.
+        // Slow for the host to read, or another queue is busy.
+        self.read_in_pieces(length, copy)
+    }
+
+    /// The byte behind so many elements.
+    fn end(&self, length: usize) -> u64 {
+        self.offset + (length * size_of::<T>()) as u64
+    }
+
+    /// Records a copy of elements to memory that the host reads fast.
+    fn fetch(&self, range: Range<usize>) -> Result<(Commands, Self)> {
+        let memory = self.device.results((range.len() * size_of::<T>()) as u64)?;
+        let piece = Self::from_memory(&self.device, memory, range.len());
+        let mut commands = self.device.commands();
+        commands.copy(&self.slice(range), &piece)?;
+        Ok((commands, piece))
+    }
+
+    /// Where the host finds a piece that was fetched.
+    fn fetched(piece: &Self) -> Result<NonNull<T>> {
+        piece.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))
+    }
+
+    /// The device copies the elements after all other work of its queue, so that there is
+    /// one thing to wait for.
+    fn read_at_once(&self, length: usize, copy: impl FnOnce(NonNull<T>)) -> Result<()> {
+        let (commands, piece) = self.fetch(0..length)?;
+        let copied = commands.submit()?.wait();
+        let activity = self.device.activity();
+        let lost = activity.check(&self.memory, self.offset, self.end(length));
+        // What was lost here was lost there, and nobody else reads this.
+        activity.written(&piece.memory, 0, piece.size());
+        lost.and(copied)?;
+        copy(Self::fetched(&piece)?);
+        Ok(())
+    }
+
+    /// The device copies a piece while the host copies the one before. `copy` gets each
+    /// piece with its start and length.
+    fn read_in_pieces(&self, length: usize, copy: impl Fn(NonNull<T>, usize, usize)) -> Result<()> {
         let queue = self.device.own_queue();
-        let finish = |(fence, piece, start): (Fence, Buffer<T>, usize)| {
+        let finish = |(fence, piece, start): (Fence, Self, usize)| {
             fence.wait()?;
-            let mapped = piece.mapped().ok_or_else(|| Error::Invalid("host memory is not mapped".to_owned()))?;
-            copy(mapped, start, piece.length);
+            copy(Self::fetched(&piece)?, start, piece.length);
             // The next piece takes this memory again.
             queue.release_finished();
             Ok(())
         };
-        // Others cannot submit during the turn. So that they need not wait for
-        // more than the copies, it should begin when nothing runs. If they
-        // never stop, this cannot wait for ever, either.
+        let turn = self.quiet_turn(length);
+        let mut before = None;
+        for start in (0..length).step_by(Self::PIECE_LENGTH) {
+            let (commands, piece) = self.fetch(start..length.min(start + Self::PIECE_LENGTH))?;
+            let fence = commands.submit_in(&turn)?;
+            before.replace((fence, piece, start)).map_or(Ok(()), finish)?;
+        }
+        drop(turn);
+        before.map_or(Ok(()), finish)
+    }
+
+    /// Others cannot submit during a turn. So that they need not wait for more than the
+    /// copies of a large buffer, it should begin when nothing runs. If they never stop, this
+    /// does not wait for ever, either.
+    fn quiet_turn(&self, length: usize) -> Turn<'_> {
         const TRIES: usize = 16;
+        let queue = self.device.own_queue();
         let mut turn = queue.turn();
         for _ in 0..TRIES {
             if length <= Self::PIECE_LENGTH || queue.is_idle() {
@@ -298,17 +347,6 @@ impl<T: Element> Buffer<T> {
             let _ = queue.settle();
             turn = queue.turn();
         }
-        let mut before = None;
-        for start in (0..length).step_by(Self::PIECE_LENGTH) {
-            let size = Self::PIECE_LENGTH.min(length - start);
-            let memory = self.device.results((size * size_of::<T>()) as u64)?;
-            let piece = Self::from_memory(&self.device, memory, size);
-            let mut commands = self.device.commands();
-            commands.copy(&self.slice(start..start + size), &piece)?;
-            let fence = commands.submit_in(&turn)?;
-            before.replace((fence, piece, start)).map_or(Ok(()), finish)?;
-        }
-        drop(turn);
-        before.map_or(Ok(()), finish)
+        turn
     }
 }

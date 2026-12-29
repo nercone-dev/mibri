@@ -98,11 +98,10 @@ impl Benchmark {
         RunLength::decode(&mut decode, &starts.slice(..runs), &bytes.slice(..runs), &decoded.cast()?)?;
         decode.dispatch(difference(&decoded, &previous, &restored), PIXELS)?;
         self.latency([("1080p frame delta decode", decode)])?;
-        if !self.is_rehearsal {
-            assert!(restored.read()? == frame);
+        self.verify(|| {
             println!("  {} bytes in the frame, {} bytes in the delta with count", frame.len() * 4, 5 * runs + 4);
-        }
-        Ok(())
+            Ok(restored.read()? == frame)
+        })
     }
 }
 

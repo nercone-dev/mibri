@@ -1,0 +1,278 @@
+//! Loops that add up integers, with a round in each lane.
+
+use crate::ir::loops::{Divider, Values};
+use crate::ir::*;
+use std::collections::{HashMap, HashSet};
+
+/// Gives the rounds of loops that add up integers to lanes, in a kernel that has only one.
+/// Everything else is the same in all lanes, and done once.
+pub struct SumVectorizer {
+    values: Values,
+    locals: Vec<Local>,
+    has_changed: bool,
+}
+
+/// What a loop adds up: the variable, and how.
+struct Sum {
+    id: LocalID,
+    op: BinaryOp,
+    /// The value that the variable is read as.
+    before: ValueID,
+    /// The value it becomes.
+    after: ValueID,
+}
+
+/// A loop that adds up integers.
+struct SumLoop<'a> {
+    index: ValueID,
+    start: ValueID,
+    end: ValueID,
+    body: &'a Block,
+    /// The values that are computed in the loop.
+    inside: HashSet<ValueID>,
+    /// By how much numbers of 64 bits grow from one round to the next.
+    steps: HashMap<ValueID, i64>,
+    sums: Vec<Sum>,
+}
+
+impl Sum {
+    /// The same between lanes.
+    fn reduction(&self) -> SubgroupOp {
+        match self.op {
+            BinaryOp::Min => SubgroupOp::Min,
+            BinaryOp::Max => SubgroupOp::Max,
+            BinaryOp::And => SubgroupOp::And,
+            BinaryOp::Or => SubgroupOp::Or,
+            BinaryOp::Xor => SubgroupOp::Xor,
+            _ => SubgroupOp::Add,
+        }
+    }
+}
+
+impl SumVectorizer {
+    /// Enough to fill several registers, as products and sums take some time each.
+    pub const LANES: u32 = 16;
+
+    /// `None` if there is no such loop.
+    pub fn run(kernel: &Kernel) -> Option<Kernel> {
+        // (All lanes would do these, or have an array of their own.)
+        let is_atomic = |op: &Op| matches!(op, Op::Atomic { .. } | Op::CompareExchange { .. });
+        if kernel.uses(&is_atomic) || kernel.locals.iter().any(|local| local.length.is_some()) {
+            return None;
+        }
+        let values = Values::of(kernel, vec![false; kernel.values.len()]);
+        let mut vectorizer = Self { values, locals: kernel.locals.clone(), has_changed: false };
+        let body = vectorizer.block(&kernel.body);
+        if !vectorizer.has_changed {
+            return None;
+        }
+        let mut changed = Kernel { workgroup: [Self::LANES, 1, 1], body, ..kernel.clone() };
+        (changed.values, changed.locals) = (vectorizer.values.scalars, vectorizer.locals);
+        Optimizer::run(&mut changed);
+        debug_assert_eq!(Validator::check(&changed), Ok(()));
+        Some(changed)
+    }
+
+    fn block(&mut self, block: &Block) -> Block {
+        let mut out = Block::new();
+        for statement in block {
+            match statement {
+                Statement::For { index, start, end, body } => {
+                    if let Some(sum_loop) = self.sum_loop(*index, [*start, *end], body) {
+                        self.vectorize(&sum_loop, &mut out);
+                        self.has_changed = true;
+                    } else {
+                        let body = self.block(body);
+                        out.push(Statement::For { index: *index, start: *start, end: *end, body });
+                    }
+                }
+                Statement::If { condition, then, otherwise } => {
+                    let [then, otherwise] = [then, otherwise].map(|block| self.block(block));
+                    out.push(Statement::If { condition: *condition, then, otherwise });
+                }
+                Statement::While { head, condition, body } => {
+                    let [head, body] = [head, body].map(|block| self.block(block));
+                    out.push(Statement::While { head, condition: *condition, body });
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        out
+    }
+
+    /// What a loop adds up, if it does nothing else, and reads memory at even distances without
+    /// a question.
+    fn sum_loop<'a>(&self, index: ValueID, [start, end]: [ValueID; 2], body: &'a Block) -> Option<SumLoop<'a>> {
+        let mut inside = HashSet::from([index]);
+        Divider::assigned(body, &mut inside);
+        let steps = self.steps(index, body, &inside);
+        let mut found = SumLoop { index, start, end, body, inside, steps, sums: Vec::new() };
+        let mut read: HashMap<LocalID, ValueID> = HashMap::new();
+        for statement in body {
+            match statement {
+                Statement::Let(_, Op::Load(address)) if self.is_even(address, &found) => {}
+                Statement::Let(_, Op::Load(_)) => return None,
+                Statement::Let(id, Op::LoadLocal { id: local, index: None }) => {
+                    if read.insert(*local, *id).is_some() {
+                        return None;
+                    }
+                }
+                Statement::Let(_, op) if op.is_pure() => {}
+                Statement::StoreLocal { id, index: None, value } => {
+                    let sum = self.sum(*id, *read.get(id)?, *value)?;
+                    if found.sums.iter().any(|other| other.id == sum.id) {
+                        return None;
+                    }
+                    found.sums.push(sum);
+                }
+                _ => return None,
+            }
+        }
+        // Nobody else may see what a sum is on the way.
+        let mut operands = Vec::new();
+        body.iter().for_each(|statement| statement.collect_operands(&mut operands));
+        let is_used_once = |value: ValueID| operands.iter().filter(|operand| **operand == value).count() == 1;
+        let is_alone = |sum: &Sum| is_used_once(sum.before) && is_used_once(sum.after);
+        let is_complete = !found.sums.is_empty() && found.sums.len() == read.len();
+        (is_complete && found.sums.iter().all(is_alone)).then_some(found)
+    }
+
+    /// Whether a load without a question goes on by the same distance in each round.
+    fn is_even(&self, address: &Address, around: &SumLoop<'_>) -> bool {
+        let is_first = self.values.constant_of(address.index).is_some_and(|index| index.bits == 0);
+        let is_root_fixed = match address.root {
+            Root::Parameter(_) => true,
+            Root::Pointer(pointer) => !around.inside.contains(&pointer),
+        };
+        let step = match address.base {
+            Some(base) if around.inside.contains(&base) => around.steps.get(&base).copied(),
+            _ => Some(0),
+        };
+        address.bound.is_none()
+            && is_first
+            && is_root_fixed
+            && step.is_some_and(|step| (0..=Divider::MOST_STEP).contains(&step))
+    }
+
+    /// The sum that a variable becomes, if it is one whose parts can be added in any order.
+    fn sum(&self, id: LocalID, before: ValueID, after: ValueID) -> Option<Sum> {
+        let Some(Op::Binary(op, a, b)) = self.values.definition(after) else { return None };
+        let has_any_order =
+            matches!(op, BinaryOp::Add | BinaryOp::Min | BinaryOp::Max | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor);
+        let is_word = matches!(self.values.scalar(after), Scalar::U32 | Scalar::I32);
+        (has_any_order && is_word && (a == before) != (b == before)).then_some(Sum { id, op, before, after })
+    }
+
+    /// By how much numbers of 64 bits grow from one round to the next, as far as that is always
+    /// the same. (Those from outside of the loop do not, and are not listed.)
+    fn steps(&self, index: ValueID, body: &Block, inside: &HashSet<ValueID>) -> HashMap<ValueID, i64> {
+        let mut steps: HashMap<ValueID, i64> = HashMap::new();
+        for statement in body {
+            let Statement::Let(id, op) = statement else { continue };
+            if self.values.scalar(*id) != Scalar::U64 {
+                continue;
+            }
+            let of = |id: ValueID| if inside.contains(&id) { steps.get(&id).copied() } else { Some(0) };
+            let step = match *op {
+                Op::Constant(_) => Some(0),
+                Op::Cast(a) if a == index => Some(1),
+                Op::Binary(BinaryOp::Add, a, b) => of(a).zip(of(b)).and_then(|(a, b)| a.checked_add(b)),
+                Op::Binary(BinaryOp::Mul, a, by) => {
+                    let by = self.values.constant_of(by).map(|by| by.bits as i64);
+                    of(a).zip(by).and_then(|(a, by)| a.checked_mul(by))
+                }
+                _ => None,
+            };
+            steps.extend(step.map(|step| (*id, step)));
+        }
+        steps
+    }
+
+    /// Writes a loop whose rounds do as many of the old ones as there are lanes, the sums of all
+    /// lanes together, and the old loop for the rounds that are left.
+    fn vectorize(&mut self, old: &SumLoop<'_>, out: &mut Block) {
+        let v = &mut self.values;
+        let [first, last] = [old.start, old.end].map(|id| v.cast(out, id, Scalar::I64));
+        let count = v.binary(out, BinaryOp::Sub, last, first);
+        let count = v.with(out, BinaryOp::Max, count, 0);
+        let rounds = v.with(out, BinaryOp::Div, count, Self::LANES as i64);
+        let done = v.with(out, BinaryOp::Mul, rounds, Self::LANES as i64);
+        let rest = v.binary(out, BinaryOp::Add, first, done);
+        let (rounds, rest) = (v.cast(out, rounds, Scalar::U32), v.cast(out, rest, v.scalar(old.index)));
+        let zero = v.integer(out, Scalar::U32, 0);
+
+        // What each lane adds up.
+        let mut parts = Vec::new();
+        for sum in &old.sums {
+            let scalar = v.scalar(sum.after);
+            self.locals.push(Local { scalar, length: None });
+            let part = LocalID(self.locals.len() as u32 - 1);
+            let value = v.emit(out, scalar, Op::Constant(sum.reduction().identity(scalar)));
+            out.push(Statement::StoreLocal { id: part, index: None, value });
+            parts.push(part);
+        }
+        let round = v.new_value(Scalar::U32, None, false);
+        let body = self.lanes_body(old, &parts, round, zero);
+        out.push(Statement::For { index: round, start: zero, end: rounds, body });
+
+        let v = &mut self.values;
+        for (sum, part) in old.sums.iter().zip(&parts) {
+            let scalar = v.scalar(sum.after);
+            let all = v.emit(out, scalar, Op::LoadLocal { id: *part, index: None });
+            let all = v.emit(out, scalar, Op::Subgroup(sum.reduction(), all));
+            let before = v.emit(out, scalar, Op::LoadLocal { id: sum.id, index: None });
+            let value = v.binary(out, sum.op, before, all);
+            out.push(Statement::StoreLocal { id: sum.id, index: None, value });
+        }
+        out.push(Statement::For { index: old.index, start: rest, end: old.end, body: old.body.clone() });
+    }
+
+    /// The body of the old loop with one of its rounds in each lane, which adds to `parts`.
+    fn lanes_body(&mut self, old: &SumLoop<'_>, parts: &[LocalID], round: ValueID, zero: ValueID) -> Block {
+        let mut out = Block::new();
+        let v = &mut self.values;
+        let scalar = v.scalar(old.index);
+        let before = v.with(&mut out, BinaryOp::Mul, round, Self::LANES as i64);
+        let before = v.cast(&mut out, before, scalar);
+        let first = v.binary(&mut out, BinaryOp::Add, old.start, before);
+        let lane = v.emit(&mut out, Scalar::U32, Op::Builtin(Builtin::Lane));
+        let own = v.cast(&mut out, lane, scalar);
+        let place = v.binary(&mut out, BinaryOp::Add, first, own);
+        // What the old values are called for the first lane, if they are made of the index alone,
+        // and in each lane.
+        let mut in_first = HashMap::from([(old.index, first)]);
+        let mut in_each = HashMap::from([(old.index, place)]);
+        for statement in old.body {
+            let Statement::Let(id, op) = statement else { continue };
+            // (What was made of memory is no part of an index.)
+            let mut is_index = op.is_pure();
+            let mut operands = *op;
+            operands.operands(&mut |id| is_index &= !old.inside.contains(id) || in_first.contains_key(id));
+            if is_index {
+                v.copy(&vec![statement.clone()], &mut in_first, None, &mut out);
+            }
+            if let Some(at) = old.sums.iter().position(|sum| sum.before == *id) {
+                let part = Op::LoadLocal { id: parts[at], index: None };
+                in_each.insert(*id, v.emit(&mut out, v.scalar(*id), part));
+                continue;
+            }
+            let Op::Load(address) = op else {
+                v.copy(&vec![statement.clone()], &mut in_each, None, &mut out);
+                continue;
+            };
+            // From where the first lane reads, the others are at even distances.
+            let mut address = *address;
+            if let Some(base) = address.base {
+                address.base = Some(in_first.get(&base).copied().unwrap_or(base));
+                let step = old.steps.get(&base).copied().unwrap_or(0);
+                address.index = if step == 0 { zero } else { v.with(&mut out, BinaryOp::Mul, lane, step) };
+            }
+            in_each.insert(*id, v.emit(&mut out, v.scalar(*id), Op::Load(address)));
+        }
+        for (sum, part) in old.sums.iter().zip(parts) {
+            let value = in_each.get(&sum.after).copied().unwrap_or(sum.after);
+            out.push(Statement::StoreLocal { id: *part, index: None, value });
+        }
+        out
+    }
+}

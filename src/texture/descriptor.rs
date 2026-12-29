@@ -1,30 +1,7 @@
-//! What a texture is, and which part of it is meant.
+//! What a texture is.
 
-use super::TextureFormat;
+use super::{TextureArea, TextureFormat, TextureRegion};
 use crate::error::{Error, Result};
-
-/// What a texture is made of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum TextureKind {
-    /// One layer.
-    D2,
-    /// `depth` layers.
-    D2Array,
-    /// Texels along three axes.
-    D3,
-    /// Six layers: +x, -x, +y, -y, +z, -z.
-    Cube,
-}
-
-/// What a texture is for, beyond being sampled and copied.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TextureUsage {
-    /// Render passes draw to it.
-    pub target: bool,
-    /// Kernels write to it.
-    pub storage: bool,
-}
 
 /// What a texture is like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -122,9 +99,13 @@ impl TextureDescriptor {
         TextureRegion { level, origin: [0; 3], size: self.extent(level) }
     }
 
-    /// Whether a region can be copied.
-    pub(crate) fn check_region(&self, region: &TextureRegion) -> Result<()> {
-        let TextureRegion { level, origin, size } = *region;
+    /// The texels that an area means, if they can be copied.
+    pub(crate) fn region(&self, area: impl Into<TextureArea>) -> Result<TextureRegion> {
+        let region = match area.into() {
+            TextureArea::Level(level) => self.level(level),
+            TextureArea::Region(region) => region,
+        };
+        let TextureRegion { level, origin, size } = region;
         if level >= self.levels {
             return Err(Error::Invalid(format!("the texture has no level {level}")));
         }
@@ -136,7 +117,7 @@ impl TextureDescriptor {
         if !(0..3).all(fits) {
             return Err(Error::Invalid(format!("no region of {size:?} texels from {origin:?} on in {extent:?}")));
         }
-        Ok(())
+        Ok(region)
     }
 
     /// Bytes of a region, packed.
@@ -187,31 +168,25 @@ impl TextureDescriptor {
     }
 }
 
-/// A box of texels in a level of a texture.
+/// What a texture is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TextureRegion {
-    /// The mip level.
-    pub level: u32,
-    /// The first texel: x, y, and z or the layer.
-    pub origin: [u32; 3],
-    /// Width, height, and depth or the number of layers.
-    pub size: [u32; 3],
+#[non_exhaustive]
+pub enum TextureKind {
+    /// One layer.
+    D2,
+    /// `depth` layers.
+    D2Array,
+    /// Texels along three axes.
+    D3,
+    /// Six layers: +x, -x, +y, -y, +z, -z.
+    Cube,
 }
 
-impl TextureRegion {
-    /// A rectangle in the first layer of the first level.
-    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
-        Self { level: 0, origin: [x, y, 0], size: [width, height, 1] }
-    }
-
-    /// The same in another level.
-    pub const fn level(self, level: u32) -> Self {
-        Self { level, ..self }
-    }
-
-    /// The same in `count` layers, or planes of a 3D texture, from `first` on.
-    pub const fn layers(self, first: u32, count: u32) -> Self {
-        let ([x, y, _], [width, height, _]) = (self.origin, self.size);
-        Self { origin: [x, y, first], size: [width, height, count], ..self }
-    }
+/// What a texture is for, beyond being sampled and copied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextureUsage {
+    /// Render passes draw to it.
+    pub target: bool,
+    /// Kernels write to it.
+    pub storage: bool,
 }

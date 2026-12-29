@@ -1,16 +1,17 @@
-//! Kernels of processors reach numbers at any address through pointers, whatever engine runs
-//! them. That none of them takes an address for an aligned one shows in Miri only
-//! (`.docs/testing.md`).
+//! Pointers that kernels find in memory, and numbers and tiles at any address.
+//!
+//! Kernels of processors reach the latter whatever engine runs them. That none of them takes an
+//! address for an aligned one shows in Miri only (`.docs/testing.md`).
 
 mod common;
 
 use common::Devices;
+use mibri::Access;
 use mibri::compile::processor::Processor;
 use mibri::half::f16;
 use mibri::ir::TileShape;
 use mibri::kernel::{Float, IntoValue, Number, PointerValue, Tile, View};
 use mibri::prelude::*;
-use mibri::{Access, BackendKind, Device};
 
 /// Numbers from byte `start` of a buffer on, `count` of them.
 unsafe fn numbers<T: Number>(
@@ -68,21 +69,9 @@ macro_rules! bytes {
 
 bytes!(u8, u16, i16, f16, u32, i32, f32, u64, i64, f64);
 
-struct Processors;
-
-impl Processors {
-    fn each(test: impl Fn(&Device)) {
-        Devices::each(|device| {
-            if device.info().backend == BackendKind::CPU {
-                test(device);
-            }
-        });
-    }
-}
-
 fn check_copies<T: Bytes + Number + KernelType>() {
     const COUNT: usize = 100;
-    Processors::each(|device| {
+    Devices::each_processor(|device| {
         // (Miri takes a minute for each.)
         let starts: &[usize] = if cfg!(miri) { &[1] } else { &[0, 1, 2, 3, 5, 7] };
         for &start in starts {
@@ -166,7 +155,7 @@ fn move_tile<T: Float>(
 }
 
 fn check_tiles<T: Float + KernelType>(size: usize, value: impl Fn(usize) -> Vec<u8>) {
-    Processors::each(|device| {
+    Devices::each_processor(|device| {
         let shapes = device.backend().target().tiles.clone();
         // (Compiled kernels are as fast without them where the processor has no wide vectors.)
         assert!(!shapes.is_empty() || !Processor::of_host().tiles, "no tiles to test");
@@ -204,4 +193,40 @@ fn check_tiles<T: Float + KernelType>(size: usize, value: impl Fn(usize) -> Vec<
 fn tiles_lie_at_any_address() {
     check_tiles::<f32>(4, |i| (i as f32).to_ne_bytes().to_vec());
     check_tiles::<f16>(2, |i| f16::from_f32(i as f32).to_ne_bytes().to_vec());
+}
+
+#[derive(Clone, Copy, KernelType)]
+#[repr(C)]
+struct Node {
+    next: Pointer<Node>,
+    value: u32,
+    padding: u32,
+}
+
+#[kernel]
+fn through_pointer(node: Pointer<Node>, out: &mut [u32]) {
+    let mut at = node;
+    let mut sum = 0u32;
+    for _ in 0..8 {
+        let node = unsafe { at.view(1) };
+        sum += node[0].value;
+        at = node[0].next;
+    }
+    out[Global::id().x] = sum;
+}
+
+#[test]
+fn pointers_in_memory() {
+    Devices::each(|device| {
+        let nodes = device.buffer::<Node>(8).unwrap();
+        let list: Vec<Node> = (0..8usize)
+            .map(|i| Node { next: nodes.slice((i + 3) % 8..).pointer(), value: 1 << i, padding: 0 })
+            .collect();
+        nodes.write(&list).unwrap();
+        let out = device.buffer::<u32>(3).unwrap();
+        let mut kernel = through_pointer(nodes.pointer(), &out);
+        kernel.uses(&nodes, Access::Read);
+        device.run(kernel, 3).unwrap();
+        assert_eq!(out.read().unwrap(), [255; 3]);
+    });
 }

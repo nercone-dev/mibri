@@ -1,7 +1,6 @@
 //! Products of small types on processors, by way of larger ones.
 
-use super::{MatMul, Part};
-use crate::algorithm::Length;
+use super::{MatMul, Matrices, Part};
 use crate::buffer::Buffer;
 use crate::commands::Commands;
 use crate::error::Result;
@@ -20,35 +19,25 @@ impl MatMul {
         &self,
         commands: &mut Commands,
         part: Part,
-        a: &Buffer<T>,
-        b: &Buffer<T>,
-        c: &Buffer<O>,
+        Matrices { a, b, c }: Matrices<'_, T, O>,
     ) -> Result<()> {
         let device = commands.device().clone();
         let keeps = O::SCALAR.size() >= S::SCALAR.size();
         let (rows, inner) = (part.rows.min(Self::WIDENED), (part.to - part.from).min(Self::CACHED));
-        let left = Length::scratch::<S>(&device, rows * inner)?;
-        let right = Length::scratch::<S>(&device, inner * part.columns)?;
-        let sums = if keeps { None } else { Some(Length::scratch::<S>(&device, rows * part.columns)?) };
+        let left = Buffer::<S>::scratch(&device, rows * inner)?;
+        let right = Buffer::<S>::scratch(&device, inner * part.columns)?;
+        let sums = if keeps { None } else { Some(Buffer::<S>::scratch(&device, rows * part.columns)?) };
         for row in (0..part.rows).step_by(Self::WIDENED as usize) {
             let rows = Self::WIDENED.min(part.rows - row);
             let first = (part.row + row) as usize * part.c_stride as usize + part.column as usize;
             let c = c.slice(first..);
             for from in (part.from..part.to).step_by(Self::CACHED as usize) {
                 let inner = Self::CACHED.min(part.to - from);
-                let start = |transposed: bool, row: u32, column: u32, stride: u32| {
-                    let (line, place) = if transposed { (column, row) } else { (row, column) };
-                    line as usize * stride as usize + place as usize
-                };
                 let [a_turned, b_turned] = self.transposed;
-                let first = start(a_turned, part.row + row, from, part.a_stride);
-                let size = if a_turned { [rows, inner] } else { [inner, rows] };
-                commands.dispatch(Self::widen(&a.slice(first..), part.a_stride, size[0], &left), size)?;
-                let a_stride = size[0];
-                let first = start(b_turned, from, part.column, part.b_stride);
-                let size = if b_turned { [inner, part.columns] } else { [part.columns, inner] };
-                commands.dispatch(Self::widen(&b.slice(first..), part.b_stride, size[0], &right), size)?;
-                let b_stride = size[0];
+                let (a_place, b_place) = ([part.row + row, from], [from, part.column]);
+                let a_stride = Self::widen_block(commands, a, part.a_stride, a_turned, a_place, [rows, inner], &left)?;
+                let size = [inner, part.columns];
+                let b_stride = Self::widen_block(commands, b, part.b_stride, b_turned, b_place, size, &right)?;
                 let accumulate = (keeps && self.accumulate) || from > part.from;
                 let part = Part {
                     a_stride,
@@ -62,9 +51,10 @@ impl MatMul {
                     to: inner,
                 };
                 let product = Self { accumulate, ..*self };
+                let (a, b) = (&left, &right);
                 match &sums {
-                    None => product.general::<S, O, S>(commands, part, &left, &right, &c)?,
-                    Some(sums) => product.general::<S, S, S>(commands, part, &left, &right, sums)?,
+                    None => product.general::<S, O, S>(commands, part, Matrices { a, b, c: &c })?,
+                    Some(c) => product.general::<S, S, S>(commands, part, Matrices { a, b, c })?,
                 }
             }
             if let Some(sums) = &sums {
@@ -72,6 +62,25 @@ impl MatMul {
             }
         }
         Ok(())
+    }
+
+    /// Copies `rows` and `columns` of a factor from a place on to the start of `to`, without gaps. Gives
+    /// the stride there.
+    fn widen_block<T: Float, S: Float>(
+        commands: &mut Commands,
+        factor: &Buffer<T>,
+        stride: u32,
+        transposed: bool,
+        [row, column]: [u32; 2],
+        [rows, columns]: [u32; 2],
+        to: &Buffer<S>,
+    ) -> Result<u32> {
+        let (line, place, size) =
+            if transposed { (column, row, [rows, columns]) } else { (row, column, [columns, rows]) };
+        let first = line as usize * stride as usize + place as usize;
+        let [width, _] = size;
+        commands.dispatch(Self::widen(&factor.slice(first..), stride, width, to), size)?;
+        Ok(width)
     }
 
     /// Copies rows that are `stride` elements apart to rows of `width`.

@@ -1,16 +1,6 @@
-//! What a kernel does, one after the other.
+//! Statements: what a kernel does, one after the other.
 
-use super::operation::{Address, MemoryPlace, Op, TextureOp};
-use super::{Block, LocalID, SharedID, TileID, ValueID};
-use std::hash::Hash;
-
-/// What a tile is in a product.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TileUse {
-    A,
-    B,
-    Accumulator,
-}
+use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Statement {
@@ -147,6 +137,15 @@ impl Statement {
         copy.operands(&mut |v| out.push(*v));
     }
 
+    /// The values that this statement itself assigns.
+    pub fn results(&self) -> &[ValueID] {
+        match self {
+            Self::Let(id, _) | Self::For { index: id, .. } => std::slice::from_ref(id),
+            Self::Texture(ids, _) => ids,
+            _ => &[],
+        }
+    }
+
     /// The blocks directly inside this statement.
     pub fn blocks(&self) -> [Option<&Block>; 2] {
         match self {
@@ -154,6 +153,33 @@ impl Statement {
             Self::For { body, .. } => [Some(body), None],
             Self::While { head, body, .. } => [Some(head), Some(body)],
             _ => [None, None],
+        }
+    }
+
+    /// The same, to change them.
+    pub fn blocks_mut(&mut self) -> [Option<&mut Block>; 2] {
+        match self {
+            Self::If { then, otherwise, .. } => [Some(then), Some(otherwise)],
+            Self::For { body, .. } => [Some(body), None],
+            Self::While { head, body, .. } => [Some(head), Some(body)],
+            _ => [None, None],
+        }
+    }
+
+    /// Calls `f` on every statement of a block, each before those inside of it.
+    pub fn walk<'a>(block: &'a [Self], f: &mut dyn FnMut(&'a Self)) {
+        for statement in block {
+            f(statement);
+            statement.blocks().into_iter().flatten().for_each(|block| Self::walk(block, f));
+        }
+    }
+
+    /// Whether the lanes of a subgroup do it together, which all of them have to reach.
+    pub fn is_collective(&self) -> bool {
+        match self {
+            Self::Let(_, op) => op.is_collective(),
+            Self::TileZero(_) | Self::TileLoad { .. } | Self::TileStore { .. } | Self::TileMultiply { .. } => true,
+            _ => false,
         }
     }
 

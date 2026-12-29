@@ -1,8 +1,11 @@
-//! What is measured. The build script goes through it, too, to find the kernels.
+//! What is measured, a file for each part.
+//!
+//! The build script goes through all of it, too, to find the kernels. (Both include this
+//! directory, so it is `mod.rs`: Rust looks for the parts in the same place for both then.)
 
 mod basics;
-mod many;
 mod matrices;
+mod overhead;
 mod plans;
 mod triangles;
 mod video;
@@ -24,7 +27,7 @@ impl Benchmark {
         ("workloads", Self::workloads),
         ("video", Self::video),
         ("matrices", Self::matrices),
-        ("many", Self::many),
+        ("overhead", Self::overhead),
         ("plans", Self::plans),
         ("triangles", Self::triangles),
     ];
@@ -102,11 +105,24 @@ impl Benchmark {
         Ok(())
     }
 
-    fn report(name: &str, amount: f64, unit: &str, seconds: f64) {
-        if seconds == f64::INFINITY {
-            return;
+    /// Measures a list of commands that does `amount` of something, and says how much that is
+    /// in a second.
+    fn measure(&self, name: &str, amount: f64, unit: &str, record: impl Fn(&mut Commands) -> Result<()>) -> Result<()> {
+        let seconds = self.time(record)?;
+        if !self.is_rehearsal {
+            Self::report(name, amount, unit, seconds);
         }
-        println!("  {name:<28} {:>10.1} {unit}  ({:.3} ms)", amount / seconds, seconds * 1e3);
+        Ok(())
+    }
+
+    /// Checks results, which only a device that computes has.
+    fn verify(&self, is_right: impl FnOnce() -> Result<bool>) -> Result<()> {
+        assert!(self.is_rehearsal || is_right()?, "wrong results");
+        Ok(())
+    }
+
+    fn report(name: &str, amount: f64, unit: &str, seconds: f64) {
+        println!("  {name:<28} {:>10.1} {unit:<6}  ({:.3} ms)", amount / seconds, seconds * 1e3);
     }
 
     fn report_latency(name: &str, times: &[f64; Self::ROUNDS]) {

@@ -1,35 +1,46 @@
-//! What functions do, as calls that record it.
+//! The translation of bodies: what a function does becomes calls that record it.
+//!
+//! [`Translator::block`] goes through the statements and [`Translator::value`] through
+//! expressions. Each kind of syntax has its file:
+//!
+//! | | |
+//! |---|---|
+//! | `declarations` | `let` |
+//! | `expressions` | The choice by the kind of an expression, operators, `as`, calls, closures and structures |
+//! | `literals` | Numbers, whose type follows from their use |
+//! | `places` | What can be assigned to, `=` and `+=` |
+//! | `branches` | `if` and `match` |
+//! | `loops` | `for`, `while` and `loop` |
+//! | `exits` | `return`, `break` and `continue` |
+//! | `host` | What stays as it is: `host!` and the conditions of `if let` |
+//! | `names` | What the names in scope stand for |
+//! | `attributes` | `#[cfg]` and others |
 
-mod control;
-mod locals;
+mod attributes;
+mod branches;
+mod declarations;
+mod exits;
+mod expressions;
+mod host;
+mod literals;
+mod loops;
 mod names;
-mod values;
+mod places;
 
-use control::Loop;
-use names::Name;
-use proc_macro2::{Ident, Span, TokenStream};
+pub use exits::Return;
+pub use names::Name;
+
+use loops::Loop;
+use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::HashMap;
-use syn::{Attribute, Block, Expr, Result, Stmt};
-
-/// What `return` means where it stands.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Return {
-    /// In a compute kernel it ends the invocation.
-    Kernel,
-    /// In a function without a result it leaves the function.
-    Procedure,
-    /// In a function with a result it gives that.
-    Function,
-    /// Shaders give their result as the last expression.
-    Shader,
-    /// A closure runs as a part of the kernel around it.
-    Closure,
-}
+use syn::{Block, Result, Stmt};
 
 /// Turns the body of a kernel into code that records it.
 pub struct Translator {
+    /// What names stand for, the innermost scope last.
     scopes: Vec<HashMap<String, Name>>,
+    /// The loops around the current expression, the innermost last.
     loops: Vec<Loop>,
     returns: Return,
     /// Whether the body has a `return`.
@@ -41,65 +52,38 @@ impl Translator {
         Self { scopes: vec![HashMap::new()], loops: Vec::new(), returns, returned: false }
     }
 
-    /// The variable `return` writes the result of a function to.
-    pub fn result() -> Ident {
-        Ident::new("result", Span::mixed_site())
-    }
-
-    fn attributes(expr: &Expr) -> &[Attribute] {
-        macro_rules! of {
-            ($($kind:ident)*) => {
-                match expr {
-                    $(Expr::$kind(expr) => &expr.attrs,)*
-                    _ => &[],
-                }
-            };
-        }
-        of!(Array Assign Binary Block Break Call Cast Closure Continue Field ForLoop If Index Lit Loop Macro Match
-            MethodCall Paren Path Range Reference Repeat Return Struct Tuple Unary Unsafe While)
-    }
-
-    const NO_COPIES: &str = "an array cannot be copied in a kernel; borrow it with `&mut`, or copy its elements";
-
     /// The statements of a block, without braces.
     pub fn block(&mut self, block: &Block) -> Result<TokenStream> {
-        self.open_scope();
-        let mut out = TokenStream::new();
-        for (index, statement) in block.stmts.iter().enumerate() {
-            let last = index + 1 == block.stmts.len();
-            out.extend(self.statement(statement, last)?);
-        }
-        self.close_scope();
-        Ok(out)
+        self.scoped(|this| {
+            let mut out = TokenStream::new();
+            for (index, statement) in block.stmts.iter().enumerate() {
+                out.extend(this.statement(statement, index + 1 == block.stmts.len())?);
+            }
+            Ok(out)
+        })
     }
 
-    fn statement(&mut self, statement: &Stmt, last: bool) -> Result<TokenStream> {
+    fn statement(&mut self, statement: &Stmt, is_last: bool) -> Result<TokenStream> {
         match statement {
             Stmt::Local(local) => self.local(local),
             Stmt::Item(item) => Ok(quote!(#item)),
-            Stmt::Expr(expr, end) => {
-                let attributes = Self::attributes(expr).iter();
-                // Loops see to `unroll` themselves.
-                let is_unroll = |a: &&Attribute| matches!(expr, Expr::ForLoop(_)) && a.path().is_ident("unroll");
-                let attributes: Vec<_> = attributes.filter(|a| !is_unroll(a)).cloned().collect();
-                let conditions = Self::conditions(&attributes)?;
+            Stmt::Expr(expr, semicolon) => {
+                let conditions = Self::statement_conditions(expr)?;
                 if !conditions.is_empty() {
                     // It may be gone, so it gives nothing.
                     let expr = self.value(expr)?;
                     return Ok(quote!(#conditions { let () = #expr; }));
                 }
-                if last && end.is_none() {
+                if is_last && semicolon.is_none() {
                     return self.staged(expr);
                 }
                 let expr = self.value(expr)?;
                 Ok(quote!(#expr;))
             }
-            Stmt::Macro(m) => {
-                let conditions = Self::conditions(&m.attrs)?;
-                let inner = &m.mac;
-                let expr = self.macro_call(inner);
-                // (With `cfg` it may be gone, so it gives nothing.)
-                let is_result = last && m.semi_token.is_none() && conditions.is_empty();
+            Stmt::Macro(call) => {
+                let conditions = Self::conditions(&call.attrs)?;
+                let expr = Self::macro_call(&call.mac);
+                let is_result = is_last && call.semi_token.is_none() && conditions.is_empty();
                 Ok(if is_result { expr } else { quote!(#conditions { #expr; }) })
             }
         }

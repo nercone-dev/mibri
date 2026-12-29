@@ -49,7 +49,7 @@ impl<'a> Place<'a> {
         match &texture.storage {
             TextureStorage::Object(_) => Self::texture(texture, level..level + 1),
             TextureStorage::Memory { texels, .. } => {
-                let start = Texels::layout(&texture.descriptor).1[level as usize];
+                let start = Texels::level_offset(&texture.descriptor, level);
                 Self::memory(texels, start, start + texture.descriptor.level_size(level))
             }
         }

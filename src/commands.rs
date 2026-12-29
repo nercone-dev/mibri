@@ -2,49 +2,31 @@
 //! is complete, before it reaches a queue.
 
 mod access;
+mod activity;
+mod backlog;
+mod bump;
 mod dispatch;
+mod fence;
 mod losses;
 mod plan;
 mod queue;
 mod schedule;
 mod transfer;
 
+pub(crate) use activity::Activity;
 pub use dispatch::Dispatch;
+pub use fence::Fence;
 pub use plan::Plan;
-pub use queue::Fence;
-pub(crate) use queue::{Activity, Queue, Turn};
+pub(crate) use queue::{Queue, Turn};
 
-use crate::backend::{Allocation, Command};
-use crate::device::{Device, Lock, QueueKind};
+use crate::backend::Command;
+use crate::device::{Device, QueueKind};
 use crate::error::{Error, Result};
 use crate::render::{Pass, Targets};
+use crate::system::Lock;
+use bump::Bump;
 use schedule::Recording;
 use std::sync::Arc;
-
-/// Memory that small pieces are taken from, one after the other.
-#[derive(Default)]
-struct Room(Option<(Arc<dyn Allocation>, u64)>);
-
-impl Room {
-    /// `size` bytes and their offset, a multiple of 256. `make` gives new memory
-    /// when there is too little left, of the size it is asked for: twice as
-    /// much each time, so that a list with little to take gets little.
-    fn take(
-        &mut self,
-        size: u64,
-        make: impl FnOnce(u64) -> Result<Arc<dyn Allocation>>,
-    ) -> Result<(Arc<dyn Allocation>, u64)> {
-        const LARGE: u64 = 1 << 20;
-        let (memory, offset) = match self.0.take() {
-            Some((memory, used)) if memory.size() - used >= size => (memory, used),
-            Some((memory, _)) => (make(size.max(LARGE.min(memory.size().saturating_mul(2))))?, 0),
-            None => (make(size)?, 0),
-        };
-        let used = (offset + size).next_multiple_of(256).min(memory.size());
-        self.0 = Some((memory.clone(), used));
-        Ok((memory, offset))
-    }
-}
 
 /// A list of work for a queue. Commands take effect as if they ran one after
 /// the other; those that do not touch the same memory may run at the same
@@ -54,9 +36,9 @@ pub struct Commands {
     queue: Arc<Queue>,
     recording: Recording,
     waits: Vec<Fence>,
-    staging: Room,
+    staging: Bump,
     /// For the sizes of indirect dispatches.
-    counts: Room,
+    counts: Bump,
 }
 
 impl std::fmt::Debug for Commands {
@@ -75,8 +57,8 @@ impl Commands {
             queue,
             recording: Recording::default(),
             waits: Vec::new(),
-            staging: Room::default(),
-            counts: Room::default(),
+            staging: Bump::default(),
+            counts: Bump::default(),
         }
     }
 

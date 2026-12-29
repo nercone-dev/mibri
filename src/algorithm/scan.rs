@@ -1,7 +1,7 @@
 //! Running sums.
 
 use super::reduce::Reduce;
-use super::{Length, Long, Operation};
+use super::{Length, LongLoops, Operation};
 use crate::buffer::Buffer;
 use crate::commands::{Commands, Dispatch};
 use crate::error::{Error, Result};
@@ -49,19 +49,19 @@ impl Scan {
         if input.overlaps(output) && input.pointer().address() != output.pointer().address() {
             return Err(Error::Invalid("a scan cannot be written over another part of its input".to_owned()));
         }
-        let blocks = length.div_ceil(Reduce::reach(commands.device(), Self::ITEMS));
+        let blocks = length.div_ceil(LongLoops::block_or(commands.device(), Reduce::WORKGROUP * Self::ITEMS));
         let single = blocks == 1;
         commands.together(|commands| {
             let before = if single {
                 // Not read: nothing is before the only block.
                 input.clone()
             } else {
-                let before = Length::scratch::<T>(input.device(), blocks)?;
+                let before = Buffer::<T>::scratch(input.device(), blocks)?;
                 Reduce::blocks(commands, self.operation, Self::ITEMS, input, &before)?;
                 Self::exclusive(self.operation).record(commands, &before, &before)?;
                 before
             };
-            let kernel = if Long::suits(input.device()) {
+            let kernel = if LongLoops::suit(input.device()) {
                 Self::long_block(self.operation, self.inclusive, single, input, &before, output)
             } else {
                 Self::block(self.operation, self.inclusive, single, input, &before, output)
@@ -70,7 +70,10 @@ impl Scan {
             Ok(())
         })
     }
+}
 
+// Kernels for GPUs.
+impl Scan {
     #[kernel(workgroup = Reduce::WORKGROUP)]
     fn block<T: Number>(
         #[constant] operation: Operation,
@@ -106,7 +109,10 @@ impl Scan {
             running = next;
         }
     }
+}
 
+// Kernels for processors.
+impl Scan {
     #[kernel(workgroup = 1)]
     fn long_block<T: Number>(
         #[constant] operation: Operation,
@@ -116,8 +122,8 @@ impl Scan {
         before: &[T],
         output: &mut [T],
     ) {
-        let first = Group::id().x * Long::BLOCK;
-        let end = input.len().min(first + Long::BLOCK);
+        let first = Group::id().x * LongLoops::BLOCK;
+        let end = input.len().min(first + LongLoops::BLOCK);
         let nothing = operation.identity::<T>().constant();
         let start = if single { nothing } else { before[Group::id().x] };
         // Integer arithmetic is associative, even when wrapping. Carry

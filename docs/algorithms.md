@@ -1,10 +1,23 @@
 # Algorithms
 
-`mibri::algorithm` has building blocks for kernels of your own. Each is recorded into
-a list of commands like a dispatch.
+`mibri::algorithm` has building blocks to use beside your own kernels. Each is recorded into a list
+of [commands](commands.md) like a dispatch.
+
+| | |
+|---|---|
+| [`Reduce`](#reductions-running-sums-and-sorting) | One value from all elements |
+| [`Scan`](#reductions-running-sums-and-sorting) | Running sums |
+| [`Sort`](#reductions-running-sums-and-sorting) | Sorts numbers, and values along with them |
+| [`MatMul`](#matrix-products) | The product of two matrices |
+| [`Luma`, `over_opaque`](#images) | Brightness of pixels, and alpha compositing |
+| [`RunLength`](#runs-of-equal-bytes) | Compresses runs of equal bytes |
+
+If one of them fails while it is recorded, nothing of it stays in the list.
+
+## Reductions, running sums and sorting
 
 ```rust
-use mibri::algorithm::{MatMul, Operation, Reduce, Scan, Sort};
+use mibri::algorithm::{Operation, Reduce, Scan, Sort};
 use mibri::prelude::*;
 
 # fn main() -> mibri::Result<()> {
@@ -22,10 +35,35 @@ commands.submit()?;
 assert_eq!(total.read()?, [6]);
 assert_eq!(starts.read()?, [0, 3, 4]);
 assert_eq!(numbers.read()?, [3, 2, 1]);
+# Ok(())
+# }
+```
 
+| | |
+|---|---|
+| `Reduce::new(operation)` | One value from all elements. The operation is `Sum`, `Product`, `Min` or `Max` |
+| `Scan::inclusive(operation)`, `exclusive` | For each element, the value of all up to it, with or without itself. The output may be the same buffer as the input, but must not overlap it otherwise |
+| `Sort::ascending()`, `descending` | Sorts numbers of any type in place, and keeps the order of equal ones. `record_pairs` moves values along with their keys. Floats are ordered as by `total_cmp` |
+
+Limits:
+
+- They take up to 2^31 elements.
+- On GPUs they need workgroups of 256 invocations (`DeviceInfo::max_workgroup_invocations`), which
+  all but a few small GPUs allow.
+- Sums and products of floats depend on the order of the operations, which differs between devices.
+
+## Matrix products
+
+```rust
+use mibri::algorithm::MatMul;
+use mibri::prelude::*;
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
 let a = device.buffer_from(&[1.0f32, 2.0, 3.0, 4.0])?;
 let b = device.buffer_from(&[5.0f32, 6.0, 7.0, 8.0])?;
 let c = device.buffer::<f32>(4)?;
+
 let mut commands = device.commands();
 MatMul::new(2, 2, 2).record(&mut commands, &a, &b, &c)?;
 commands.submit()?;
@@ -34,41 +72,31 @@ assert_eq!(c.read()?, [19.0, 22.0, 43.0, 50.0]);
 # }
 ```
 
+`MatMul::new(rows, inner, columns)` multiplies two matrices that are stored row after row. These
+functions change that:
+
 | | |
 |---|---|
-| `Reduce::new(operation)` | One value from all elements: `Sum`, `Product`, `Min` or `Max` |
-| `Scan::inclusive(operation)`, `exclusive` | For each element, the value of all up to it, with or without itself. Input and output may be the same buffer, but not overlap otherwise |
-| `Sort::ascending()`, `descending` | Sorts numbers of any type in place, and keeps the order of equal ones. `record_pairs` moves values along with their keys. Floats are ordered as by `total_cmp` |
-| `MatMul::new(rows, inner, columns)` | The product of two matrices stored row after row. `transposed` says which factors are stored column after column, `strides` leaves gaps between rows, `accumulate` adds to the result |
-| `Luma::new(width, height, order)` | Full-range luma from interleaved RGB, BGR, RGBA or BGRA bytes, with optional straight alpha over white |
-| `RunLength::encode`, `decode` | Convert bytes to and from runs stored as offsets and values |
-
-If one of them fails while it is recorded, nothing of it stays in the list.
-
-Reductions, scans and sorts take up to 2^31 elements. On GPUs they need workgroups of 256 invocations
-(`DeviceInfo::max_workgroup_invocations`), which all but a few small ones allow.
+| `transposed(a, b)` | Says which factors are stored column after column |
+| `strides(a, b, c)` | Leaves gaps between rows. Set it after `transposed` |
+| `accumulate()` | Adds the product to the result instead of replacing it |
 
 Layers of neural networks often store the weights of each output in a row, which is a transposed
-second factor: `MatMul::new(tokens, inputs, outputs).transposed(false, true)`. Products with a single
-row or column have kernels of their own, and are limited by the speed of the memory.
+second factor: `MatMul::new(tokens, inputs, outputs).transposed(false, true)`.
 
-Sums of floats depend on the order of the additions, which differs between devices.
-The product of matrices uses the device's matrix units for `f16`, and for `f32` where
-they have it. Sums of `f16` products are held as `f32`, except on Vulkan devices whose units
-only add up 16-bit numbers: there long sums stop growing at some thousands, and end at 65504. Give
-such devices `f32`, or divide the inner dimension with `accumulate`.
+`MatMul` uses the device's [matrix units](performance.md#matrix-units) for `f16`, and for `f32`
+where they have it. Products with a single row or column have kernels of their own, and are limited
+by the speed of the memory.
+
+**Precision of `f16`:** sums of `f16` products are held as `f32`. The exception are Vulkan devices
+whose units only add up 16-bit numbers: there, long sums stop growing at some thousands, and end at
+65504. Give such devices `f32`, or divide the inner dimension with `accumulate`.
 
 ## Images
 
-`Luma` writes one byte per pixel. It rounds the weighted sum of red, green and blue
-(0.299, 0.587, 0.114) to the nearest integer. It uses the stored color space.
-`over_white()` composites straight alpha first, rounding each channel separately.
-Without it alpha is ignored. Give both row strides **in bytes** if the rows have
-padding. The input and output must be disjoint, and the padding is left alone.
-
-For an opaque background of your choice, `over_opaque` works inside a kernel.
-Use two `u32` pixels with the same channel order and alpha in the top byte.
-On a little-endian device these are the words of an aligned RGBA or BGRA image.
+`Luma::new(width, height, order)` writes one byte of brightness per pixel. It takes interleaved RGB,
+BGR, RGBA or BGRA bytes. `over_opaque` is a function for your own kernels that blends a pixel over
+an opaque background:
 
 ```rust
 use mibri::algorithm::{Luma, PixelOrder, over_opaque};
@@ -92,15 +120,26 @@ assert_eq!(gray.read()?, [76, 255]);
 # }
 ```
 
+`Luma`:
+
+- The result is full-range: the weighted sum of red, green and blue (0.299, 0.587, 0.114), rounded
+  to the nearest integer. The bytes are used as stored, without a change of colour space.
+- Alpha is ignored. With `over_white()`, pixels with straight alpha are first blended over white,
+  and each channel is rounded separately.
+- If the rows have padding, give both row strides **in bytes** with `strides`. The padding of the
+  output is left alone.
+- The input and output must not overlap.
+
+`over_opaque`:
+
+- It takes two `u32` pixels with the same order of channels, and alpha in the top byte. On a
+  little-endian device these are the words of an aligned RGBA or BGRA image.
+- The front pixel has straight alpha. The alpha of the background is ignored.
+
 ## Runs of equal bytes
 
-Each run takes a `u32` start and a `u8` value. This is useful for masks and
-differences between similar frames. A stream in which every byte changes grows
-to five times its size. The encoder can write into smaller buffers. It reports
-the full count even when the arrays are too short, so the caller can keep the
-original instead. Check this count before slicing. The decoder needs the original
-byte length and a valid sequence of strictly increasing starts beginning at zero.
-Validate streams from outside the program before decoding them.
+`RunLength` stores each run of equal bytes as a `u32` start and a `u8` value. This is useful for
+masks, and for differences between similar frames.
 
 ```rust
 use mibri::algorithm::RunLength;
@@ -127,3 +166,14 @@ assert_eq!(out.read()?, data);
 # Ok(())
 # }
 ```
+
+**Encoding.** If every byte changes, the result is five times as large as the input. The buffers for
+starts and values may be shorter than the input. The encoder still reports the full count, so check
+the count before you slice. If it is larger than the buffers, keep the original instead.
+
+**Decoding.** The decoder needs slices of exactly the number of runs, and an output of the original
+length. The starts must begin at zero and increase strictly. The decoder does not check this. Wrong
+starts give wrong bytes, though nothing outside of the output is written. So validate data from
+outside the program first.
+
+The buffers must not overlap, and the original may have up to 2^31 bytes.

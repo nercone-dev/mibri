@@ -2,15 +2,14 @@
 
 mod common;
 
-use common::Devices;
+use common::{Devices, Directory};
 use mibri::algorithm::{MatMul, Operation, Reduce, Scan, Sort};
 use mibri::backend::{Backend, Backends};
 use mibri::compile::processor::{Instructions, Processor};
 use mibri::half::f16;
-use mibri::precompile::{Format, Precompiled};
+use mibri::precompile::Format;
 use mibri::prelude::*;
-use mibri::{DeviceOptions, Engine, Engines, Error, Precompiler, Profile, Result};
-use std::path::PathBuf;
+use mibri::{DeviceOptions, Engine, Engines, Error, MemoryLocation, Precompiler, Profile, Result};
 use std::sync::Arc;
 
 #[kernel]
@@ -38,36 +37,7 @@ fn red() -> Float4 {
     float4(1.0, 0.0, 0.0, 1.0)
 }
 
-/// A directory that is gone after the test.
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("mibri-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Program;
-
-/// Devices whose kernels are built to be compiled, also if none are.
-struct Compiling;
-
-impl Compiling {
-    fn open(device: &Device, options: DeviceOptions) -> Arc<dyn Backend> {
-        let processors = vec![(Processor::of_host().instructions, Processor::LANES)].leak();
-        // SAFETY: there is no code in it.
-        let nothing: &'static Precompiled = Box::leak(Box::new(unsafe { Precompiled::new(processors, &[]) }));
-        Backends::open(device.info(), &DeviceOptions { precompiled: vec![nothing], ..options }, true).unwrap()
-    }
-}
 
 impl Program {
     /// Something of everything that brings kernels of its own.
@@ -91,6 +61,16 @@ impl Program {
         })?;
         commands.submit()?.wait()?;
         target.read(0).map(|_| ())
+    }
+}
+
+/// Devices whose kernels are built to be compiled, also if none are.
+struct Compiling;
+
+impl Compiling {
+    fn open(device: &Device, options: DeviceOptions) -> Arc<dyn Backend> {
+        let options = DeviceOptions { precompiled: vec![Devices::no_kernels()], ..options };
+        Backends::open(device.info(), &options, true).unwrap()
     }
 }
 
@@ -136,7 +116,7 @@ fn known_profiles_are_those_of_devices() {
     });
 }
 
-/// The directory for kernels may have the name of something else.
+/// The directory for kernels may have the name of something else, and lie beside anything.
 #[test]
 fn files_of_others_stay() {
     let directory = Directory::new("others");
@@ -144,12 +124,15 @@ fn files_of_others_stay() {
     std::fs::create_dir_all(code.join("src")).unwrap();
     let name = "0123456789abcdef".repeat(4);
     let (own, kernel) = (code.join(&name), code.join(format!("{name}.rs")));
-    let others = [code.join("notes"), code.join("src/lib.rs"), code.join("lib.rs")];
+    let inside = ["notes", "src/lib.rs", "lib.rs"].map(|file| code.join(file));
+    let beside = ["kernels.rs", &name, &format!("{name}.metal")].map(|file| directory.0.join(file));
+    let others: Vec<_> = inside.into_iter().chain(beside).collect();
     [&own, &kernel].iter().for_each(|file| std::fs::write(file, "old").unwrap());
     others.iter().for_each(|file| std::fs::write(file, "precious").unwrap());
     Precompiler::new(&directory.0).finish().unwrap();
     assert!(others.iter().all(|file| std::fs::read(file).unwrap() == b"precious"));
     assert!(!own.exists() && !kernel.exists(), "what an earlier run left");
+    assert!(code.join("kernels.rs").exists());
 }
 
 /// Every target of Rust gives processors, and they build all kernels.
@@ -202,7 +185,7 @@ fn engines_that_are_not_allowed_do_not_run() {
 #[test]
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn broken_libraries_are_replaced() {
-    use mibri::precompile::{Fingerprint, PrecompiledCode, PrecompiledKernel};
+    use mibri::precompile::{Fingerprint, Precompiled, PrecompiledCode, PrecompiledKernel};
     for device in Devices::all().iter().filter(|device| device.info().backend == BackendKind::Metal) {
         let mut noted = Precompiler::new("broken");
         let run = |device: &Device| {
@@ -231,7 +214,7 @@ fn broken_libraries_are_replaced() {
 #[test]
 fn what_is_written_is_read_without_the_device() {
     let mut precompiler = Precompiler::new("written");
-    for location in [mibri::MemoryLocation::Device, mibri::MemoryLocation::HostWrite] {
+    for location in [MemoryLocation::Device, MemoryLocation::HostWrite] {
         precompiler
             .record(Profile::metal(false), |device| {
                 let (values, copy) = (device.buffer_in::<u32>(4, location)?, device.buffer::<u32>(4)?);

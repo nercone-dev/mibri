@@ -1,14 +1,15 @@
 //! Functions that kernels call.
 
-use crate::attributes::Marker;
-use crate::body::{Return, Translator};
+use crate::body::{Name, Return, Translator};
+use crate::parameter::Parameter;
 use crate::types::Types;
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use syn::spanned::Spanned;
-use syn::{Error, FnArg, ImplItemFn, Pat, Result, ReturnType, Type};
+use syn::{Error, FnArg, ImplItemFn, Result, ReturnType, Type};
 
-/// A function that kernels, shaders and other such functions can call.
+/// A function that kernels, shaders and other such functions can call. It becomes one that
+/// takes and gives values of the kernel, and records its body wherever it is called.
 pub struct Function(pub ImplItemFn);
 
 impl Function {
@@ -17,103 +18,105 @@ impl Function {
         if sig.asyncness.is_some() || sig.constness.is_some() || sig.abi.is_some() {
             return Err(Error::new(sig.span(), "a function of a kernel is a plain or `unsafe` function"));
         }
-        let safety = &sig.safety;
-        let result = Translator::result();
-        let has_result = matches!(sig.output, ReturnType::Type(..));
-        let mut translator = Translator::new(if has_result { Return::Function } else { Return::Procedure });
-        let mut parameters = TokenStream::new();
+        let returns = match sig.output {
+            ReturnType::Default => Return::Procedure,
+            ReturnType::Type(..) => Return::Function,
+        };
+        let mut translator = Translator::new(returns);
+        let mut parameters = Vec::new();
         let mut declarations = TokenStream::new();
         for input in &sig.inputs {
             let FnArg::Typed(input) = input else {
-                parameters.extend(quote!(#input,));
+                parameters.push(quote!(#input));
                 continue;
             };
-            let (pattern, ty) = (&input.pat, Types::plain(&input.ty));
-            Marker::check(&input.attrs)?;
-            if Marker::has(&input.attrs, "input") {
-                return Err(Error::new(input.span(), "only a fragment shader has an `#[input]`"));
-            }
-            let Pat::Ident(name) = &**pattern else {
-                return Err(Error::new(pattern.span(), "a parameter needs a plain name"));
-            };
-            let ident = &name.ident;
-            if Marker::has(&input.attrs, "constant") || matches!(ty, Type::ImplTrait(_)) {
-                parameters.extend(quote!(#ident: #ty,));
-                continue;
-            }
-            match ty {
-                Type::Reference(reference) => match (&*reference.elem, reference.mutability.is_some()) {
-                    (Type::Slice(slice), is_mutable) => {
-                        let element = &slice.elem;
-                        parameters.extend(quote!(#ident: ::mibri::kernel::View<#element>,));
-                        if !is_mutable {
-                            translator.declare_read_only(ident);
-                        }
-                    }
-                    (ty, true) => {
-                        parameters.extend(quote!(#ident: <#ty as ::mibri::kernel::KernelType>::Place,));
-                        translator.declare_variable(ident);
-                    }
-                    (ty, false) => {
-                        let ty = Types::value(ty);
-                        parameters.extend(quote!(#ident: #ty,));
-                    }
-                },
-                Type::Tuple(_) => {
-                    let ty = Types::value(ty);
-                    parameters.extend(quote!(#ident: #ty,));
-                }
-                ty => {
-                    parameters.extend(quote!(#ident: impl ::mibri::kernel::IntoValue<#ty>,));
-                    declarations.extend(quote!(let #ident = ::mibri::kernel::IntoValue::<#ty>::into_value(#ident);));
-                }
-            }
-            if name.mutability.is_some() {
-                translator.declare_variable(ident);
-                declarations.extend(quote!(let #ident = ::mibri::kernel::Flow::variable(#ident);));
-            }
+            let parameter = Parameter::new(input, "a parameter needs a plain name")?;
+            let (ty, declaration) = Self::parameter(&parameter, &mut translator)?;
+            let name = parameter.name;
+            parameters.push(quote!(#name: #ty));
+            declarations.extend(declaration);
         }
         let body = translator.block(block)?;
-        let leaves = Translator::block_leaves(block);
-        let (output, body) = match &sig.output {
-            ReturnType::Default if translator.returned => {
-                (TokenStream::new(), quote!(::mibri::kernel::Flow::procedure(|| { #body });))
-            }
-            ReturnType::Default => (TokenStream::new(), quote!(let () = { #body };)),
-            ReturnType::Type(_, ty) => {
-                let value = Types::value(ty);
-                let is_tuple = matches!(&**ty, Type::Tuple(_));
-                if is_tuple && translator.returned {
-                    return Err(Error::new(ty.span(), "a function with `return` in it gives one value, not a tuple"));
-                }
-                let body = if is_tuple {
-                    quote!({ #body })
-                } else if leaves && translator.returned {
-                    // `return` set the result, so the one at the end is not used.
-                    quote!(::mibri::kernel::Flow::function::<#ty>(|#result| {
-                        let () = { #body };
-                        ::mibri::kernel::Variable::get(&#result)
-                    }))
-                } else if translator.returned {
-                    quote!(::mibri::kernel::Flow::function::<#ty>(|#result| {
-                        ::mibri::kernel::IntoValue::<#ty>::into_value({ #body })
-                    }))
-                } else {
-                    quote!(::mibri::kernel::IntoValue::<#ty>::into_value({ #body }))
-                };
-                (quote!(-> #value), body)
-            }
-        };
-        let (name, generics) = (&sig.ident, &sig.generics);
-        let (_, _, conditions) = generics.split_for_impl();
+        let (output, body) = self.result(body, translator.returned)?;
+        let (safety, name, generics) = (&sig.safety, &sig.ident, &sig.generics);
+        let conditions = &generics.where_clause;
+        let entered = Ident::new("_entered", Span::mixed_site());
         Ok(quote! {
             #(#attrs)*
             #[allow(clippy::let_unit_value, clippy::redundant_locals, unused_braces, unused_parens, clippy::too_many_arguments)]
-            #vis #safety fn #name #generics(#parameters) #output #conditions {
-                let _entered = ::mibri::kernel::Flow::enter();
+            #vis #safety fn #name #generics(#(#parameters,)*) #output #conditions {
+                let #entered = ::mibri::support::Support::enter();
                 #declarations
                 #body
             }
         })
+    }
+
+    /// The type that a parameter gets, and what the body does with it first.
+    fn parameter(parameter: &Parameter, translator: &mut Translator) -> Result<(TokenStream, TokenStream)> {
+        let Parameter { name, ty, .. } = parameter;
+        if parameter.is_input {
+            return Err(Error::new(parameter.span, "only a fragment shader has an `#[input]`"));
+        }
+        if parameter.is_constant || matches!(ty, Type::ImplTrait(_)) {
+            return Ok((quote!(#ty), TokenStream::new()));
+        }
+        let mut declaration = TokenStream::new();
+        let ty = match ty {
+            Type::Reference(reference) => match (&*reference.elem, reference.mutability) {
+                (Type::Slice(slice), mutability) => {
+                    if mutability.is_none() {
+                        translator.declare(name, Name::ReadOnly);
+                    }
+                    let element = &slice.elem;
+                    quote!(::mibri::support::View<#element>)
+                }
+                (ty, Some(_)) => {
+                    translator.declare(name, Name::Variable);
+                    quote!(<#ty as ::mibri::support::KernelType>::Place)
+                }
+                (ty, None) => Types::value(ty),
+            },
+            Type::Tuple(_) => Types::value(ty),
+            ty => {
+                declaration.extend(quote!(let #name = ::mibri::support::IntoValue::<#ty>::into_value(#name);));
+                quote!(impl ::mibri::support::IntoValue<#ty>)
+            }
+        };
+        declaration.extend(parameter.variable(translator));
+        Ok((ty, declaration))
+    }
+
+    /// The type of the result with its arrow, and the body that gives one. `returned` says
+    /// whether there is a `return` in it.
+    fn result(&self, body: TokenStream, returned: bool) -> Result<(TokenStream, TokenStream)> {
+        let ReturnType::Type(_, ty) = &self.0.sig.output else {
+            let body = if returned {
+                quote!(::mibri::support::Support::procedure(|| { #body });)
+            } else {
+                quote!(let () = { #body };)
+            };
+            return Ok((TokenStream::new(), body));
+        };
+        let is_tuple = matches!(&**ty, Type::Tuple(_));
+        let body = match (is_tuple, returned) {
+            (true, true) => {
+                return Err(Error::new(ty.span(), "a function with `return` in it gives one value, not a tuple"));
+            }
+            (true, false) => quote!({ #body }),
+            (false, false) => quote!(::mibri::support::IntoValue::<#ty>::into_value({ #body })),
+            (false, true) => {
+                let result = Translator::result();
+                let last = if Translator::block_leaves(&self.0.block) {
+                    // `return` set the result, so the one at the end is not used.
+                    quote!(let () = { #body }; ::mibri::support::Variable::get(&#result))
+                } else {
+                    quote!(::mibri::support::IntoValue::<#ty>::into_value({ #body }))
+                };
+                quote!(::mibri::support::Support::function::<#ty>(|#result| { #last }))
+            }
+        };
+        let value = Types::value(ty);
+        Ok((quote!(-> #value), body))
     }
 }

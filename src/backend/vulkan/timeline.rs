@@ -1,4 +1,6 @@
-//! What is done of the work of a queue.
+//! How far a queue has come with its work.
+//!
+//! A semaphore counts the submissions that are done. It is not trusted alone, see [`Timeline::proof`].
 
 use super::context::Context;
 use super::memory::VulkanAllocation;
@@ -20,9 +22,9 @@ pub(super) struct Timeline {
     /// work were done, and drivers may say nothing until something is submitted.
     pub(super) proof: VulkanAllocation,
     /// The last submission that is known to be done.
-    known: AtomicU64,
+    confirmed: AtomicU64,
     /// The last one that was given to the driver, or is about to be.
-    pub(super) given: AtomicU64,
+    pub(super) submitted: AtomicU64,
 }
 
 impl Timeline {
@@ -35,8 +37,8 @@ impl Timeline {
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut ty);
         // SAFETY: the structures live until after the call.
         let semaphore = unsafe { context.device.create_semaphore(&info, None) }.map_err(Context::error)?;
-        let (known, given) = (AtomicU64::new(0), AtomicU64::new(0));
-        Ok(Self { context: context.clone(), semaphore, proof, known, given })
+        let (confirmed, submitted) = (AtomicU64::new(0), AtomicU64::new(0));
+        Ok(Self { context: context.clone(), semaphore, proof, confirmed, submitted })
     }
 
     /// The point where a submission is done, to be waited for or signalled.
@@ -49,11 +51,11 @@ impl Timeline {
 
     /// Takes note of what the semaphore says is done, if it is true.
     fn confirm(&self, done: u64) -> Result<()> {
-        if self.known.load(Ordering::Acquire) >= done {
+        if self.confirmed.load(Ordering::Acquire) >= done {
             return Ok(());
         }
         // Some drivers count to the end of all numbers when the device is gone.
-        if done > self.given.load(Ordering::Acquire) {
+        if done > self.submitted.load(Ordering::Acquire) {
             return Err(self.context.lose());
         }
         let Some(proof) = self.proof.mapped() else { return Err(self.context.lose()) };
@@ -64,14 +66,14 @@ impl Timeline {
         if (proof.wrapping_sub(done as u32) as i32) < 0 {
             return Err(self.context.lose());
         }
-        self.known.fetch_max(done, Ordering::AcqRel);
+        self.confirmed.fetch_max(done, Ordering::AcqRel);
         Ok(())
     }
 
     /// Whether work is over. Only a lost device ends it with an error; others
     /// say that the driver could not answer.
     pub(super) fn is_over(&self, submission: u64) -> Result<bool> {
-        if self.known.load(Ordering::Acquire) >= submission {
+        if self.confirmed.load(Ordering::Acquire) >= submission {
             return Ok(true);
         }
         // SAFETY: the semaphore is a timeline.
@@ -86,7 +88,7 @@ impl Timeline {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let (semaphores, values) = ([self.semaphore], [submission]);
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        while self.known.load(Ordering::Acquire) < submission {
+        while self.confirmed.load(Ordering::Acquire) < submission {
             let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let timeout = left.map_or(u64::MAX, |left| left.as_nanos().try_into().unwrap_or(u64::MAX));
             // SAFETY: the structures live until after the call.
@@ -120,6 +122,11 @@ impl FrameUse {
     pub(super) fn is_over(&self) -> bool {
         // If the device is lost the work is over, too.
         self.timeline.is_over(self.submission).unwrap_or(true)
+    }
+
+    /// Whether it is work of the queue with this timeline.
+    pub(super) fn is_of(&self, timeline: &Arc<Timeline>) -> bool {
+        Arc::ptr_eq(&self.timeline, timeline)
     }
 
     #[cfg(feature = "surface")]

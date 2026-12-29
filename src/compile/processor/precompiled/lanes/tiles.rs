@@ -1,7 +1,7 @@
 //! Matrix tiles.
 
 use super::{Tile, TileShape};
-use crate::compile::processor::tile::ProcessorTile;
+use crate::compile::processor::tiles::ProcessorTile;
 
 /// Matrix tiles, which lie in the context of a subgroup.
 pub struct Tiles;

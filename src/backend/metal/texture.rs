@@ -1,9 +1,9 @@
-//! Textures and samplers, and the tables where kernels find them.
+//! Textures and samplers.
 
 use super::Object;
 use super::context::Context;
-use crate::backend::{SamplerObject, Slots, TextureObject};
-use crate::device::Lock;
+use super::table::TableEntry;
+use crate::backend::{SamplerObject, TextureObject};
 use crate::error::{Error, Result};
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
 use objc2::rc::autoreleasepool;
@@ -11,58 +11,14 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::any::Any;
-use std::sync::{Arc, Mutex};
-
-/// Ids of resources in memory, where kernels find them by number.
-pub(super) struct Table {
-    pub(super) buffer: Object<dyn MTLBuffer>,
-    slots: Mutex<Slots>,
-}
-
-impl Table {
-    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, length: u32) -> Result<Self> {
-        let bytes = length as usize * size_of::<MTLResourceID>();
-        let buffer = device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared);
-        let buffer = buffer.ok_or(Error::OutOfMemory { bytes: bytes as u64 })?;
-        Ok(Self { buffer, slots: Mutex::new(Slots::new(length)) })
-    }
-
-    fn insert(&self, id: MTLResourceID) -> Result<u32> {
-        let slot = Lock::get(&self.slots).take();
-        // (Finished work may still hold some, which the frontend lets go of.)
-        let slot = slot.ok_or(Error::OutOfMemory { bytes: 0 })?;
-        // SAFETY: the slot is inside of the buffer, and no work uses it.
-        unsafe { self.buffer.contents().cast::<MTLResourceID>().add(slot as usize).write(id) };
-        Ok(slot)
-    }
-}
-
-/// A place in one of the tables, free again when dropped.
-pub(super) struct TablePlace {
-    context: Arc<Context>,
-    table: fn(&Context) -> &Table,
-    slot: u32,
-}
-
-impl TablePlace {
-    fn new(context: &Arc<Context>, table: fn(&Context) -> &Table, id: MTLResourceID) -> Result<Self> {
-        let slot = table(context).insert(id)?;
-        Ok(Self { context: context.clone(), table, slot })
-    }
-}
-
-impl Drop for TablePlace {
-    fn drop(&mut self) {
-        Lock::get(&(self.table)(&self.context).slots).give(self.slot);
-    }
-}
+use std::sync::Arc;
 
 pub(super) struct MetalTexture {
     pub(super) texture: Object<dyn MTLTexture>,
     /// What kernels sample, if it is not the texture itself.
     _view: Option<Object<dyn MTLTexture>>,
     /// `None` if kernels cannot use it.
-    place: Option<TablePlace>,
+    entry: Option<TableEntry>,
 }
 
 impl MetalTexture {
@@ -106,14 +62,14 @@ impl MetalTexture {
             }
             let view = if texture.format.is_depth() { Some(Self::depth_view(&object)?) } else { None };
             let id = view.as_ref().unwrap_or(&object).gpuResourceID();
-            let place = Some(TablePlace::new(context, |context| &context.textures, id)?);
-            Ok(Self { texture: object, _view: view, place })
+            let entry = Some(TableEntry::new(context, |context| &context.textures, id)?);
+            Ok(Self { texture: object, _view: view, entry })
         })
     }
 
     /// Takes an image that kernels do not sample.
     pub(super) fn of_image(texture: Object<dyn MTLTexture>) -> Self {
-        Self { texture, _view: None, place: None }
+        Self { texture, _view: None, entry: None }
     }
 
     pub(super) fn format_of(format: TextureFormat) -> MTLPixelFormat {
@@ -168,7 +124,7 @@ unsafe impl Sync for MetalTexture {}
 
 impl TextureObject for MetalTexture {
     fn handle(&self, _storage: bool) -> Option<u64> {
-        self.place.as_ref().map(|place| place.slot as u64)
+        self.entry.as_ref().map(|entry| entry.slot as u64)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -178,7 +134,7 @@ impl TextureObject for MetalTexture {
 
 pub(super) struct MetalSampler {
     _sampler: Object<dyn MTLSamplerState>,
-    place: TablePlace,
+    entry: TableEntry,
 }
 
 impl MetalSampler {
@@ -208,8 +164,8 @@ impl MetalSampler {
             descriptor.setSupportArgumentBuffers(true);
             let object = context.device.newSamplerStateWithDescriptor(&descriptor);
             let object = object.ok_or_else(|| Context::failed("no sampler could be made"))?;
-            let place = TablePlace::new(context, |context| &context.samplers, object.gpuResourceID())?;
-            Ok(Self { _sampler: object, place })
+            let entry = TableEntry::new(context, |context| &context.samplers, object.gpuResourceID())?;
+            Ok(Self { _sampler: object, entry })
         })
     }
 }
@@ -221,7 +177,7 @@ unsafe impl Sync for MetalSampler {}
 
 impl SamplerObject for MetalSampler {
     fn handle(&self) -> u64 {
-        self.place.slot as u64
+        self.entry.slot as u64
     }
 
     fn as_any(&self) -> &dyn Any {

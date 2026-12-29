@@ -1,35 +1,48 @@
 //! How textures are sampled.
 
-use super::Texels;
-use crate::backend::{Allocation, SamplerObject};
+use super::SamplerStorage;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernel::Handle;
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::Arc;
 
-/// How a value is made of the texels around a place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Filter {
-    /// The texel that is nearest.
-    Nearest,
-    /// A mean of the texels around, by their distance.
-    Linear,
+/// How textures are filtered. Clones are the same sampler.
+#[derive(Clone)]
+pub struct Sampler {
+    pub(crate) device: Device,
+    pub(crate) storage: SamplerStorage,
 }
 
-/// What lies beyond the edge of a texture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-#[non_exhaustive]
-pub enum AddressMode {
-    /// The texel at the edge.
-    Clamp,
-    /// The texture again.
-    Repeat,
-    /// The texture again, turned around every other time.
-    Mirror,
+impl fmt::Debug for Sampler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sampler").finish_non_exhaustive()
+    }
+}
+
+impl Sampler {
+    pub(crate) fn new(device: &Device, descriptor: SamplerDescriptor) -> Result<Self> {
+        let (lowest, highest) = descriptor.levels;
+        // Also false for numbers that are none.
+        if !matches!(lowest.partial_cmp(&highest), Some(Ordering::Less | Ordering::Equal)) {
+            return Err(Error::Invalid(format!("sampler: no mip levels lie from {lowest} to {highest}")));
+        }
+        let storage = SamplerStorage::new(device, &descriptor)?;
+        Ok(Self { device: device.clone(), storage })
+    }
+
+    /// The device that the sampler belongs to.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// What stands for the sampler in buffers.
+    pub fn handle(&self) -> Handle<crate::kernel::Sampler> {
+        Handle::new(match &self.storage {
+            SamplerStorage::Object(object) => object.handle(),
+            SamplerStorage::Memory(memory) => memory.address(),
+        })
+    }
 }
 
 /// How a sampler filters.
@@ -67,60 +80,25 @@ impl SamplerDescriptor {
     }
 }
 
-/// How textures are filtered. Clones are the same sampler.
-#[derive(Clone)]
-pub struct Sampler {
-    pub(crate) device: Device,
-    pub(crate) storage: SamplerStorage,
+/// How a value is made of the texels around a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Filter {
+    /// The texel that is nearest.
+    Nearest,
+    /// A mean of the texels around, by their distance.
+    Linear,
 }
 
-/// Where a sampler lives.
-#[derive(Clone, Debug)]
-pub enum SamplerStorage {
-    /// The driver made it.
-    Object(Arc<dyn SamplerObject>),
-    /// What it does, as kernels read it.
-    Memory(Arc<dyn Allocation>),
-}
-
-impl fmt::Debug for Sampler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Sampler").finish_non_exhaustive()
-    }
-}
-
-impl Sampler {
-    pub(crate) fn new(device: &Device, descriptor: SamplerDescriptor) -> Result<Self> {
-        let (lowest, highest) = descriptor.levels;
-        // Also false for numbers that are none.
-        if !matches!(lowest.partial_cmp(&highest), Some(Ordering::Less | Ordering::Equal)) {
-            return Err(Error::Invalid(format!("sampler: no mip levels lie from {lowest} to {highest}")));
-        }
-        let backend = device.backend();
-        let storage = if backend.target().textures == crate::ir::TextureModel::Hardware {
-            SamplerStorage::Object(device.with_room(|| backend.sampler(&descriptor))?)
-        } else {
-            let words = Texels::sampler_descriptor(&descriptor);
-            let bytes: &[u8] = bytemuck::cast_slice(&words);
-            let memory = device.allocate(bytes.len() as u64, crate::MemoryLocation::Device)?;
-            let mut commands = device.commands();
-            commands.upload_bytes(memory.clone(), 0, bytes)?;
-            commands.submit_upload()?;
-            SamplerStorage::Memory(memory)
-        };
-        Ok(Self { device: device.clone(), storage })
-    }
-
-    /// The device that the sampler belongs to.
-    pub fn device(&self) -> &Device {
-        &self.device
-    }
-
-    /// What stands for the sampler in buffers.
-    pub fn handle(&self) -> Handle<crate::kernel::Sampler> {
-        Handle::new(match &self.storage {
-            SamplerStorage::Object(object) => object.handle(),
-            SamplerStorage::Memory(memory) => memory.address(),
-        })
-    }
+/// What lies beyond the edge of a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[non_exhaustive]
+pub enum AddressMode {
+    /// The texel at the edge.
+    Clamp,
+    /// The texture again.
+    Repeat,
+    /// The texture again, turned around every other time.
+    Mirror,
 }

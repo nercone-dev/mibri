@@ -1,17 +1,25 @@
 //! SPIR-V for Vulkan, written word by word.
+//!
+//! A module has its parts in a fixed order, but what belongs into them shows only while the body is written. So
+//! [`SPIRVWriter`] keeps a list for each part, and puts them together at the end. Every result, type and constant has a
+//! number, its `ID`; types and constants are declared when they are first used, and found again afterwards.
 
 mod control;
+mod conversions;
 pub mod grammar;
 mod interface;
 mod memory;
 mod operations;
+mod subgroups;
 mod textures;
 mod tiles;
 mod types;
 
 use crate::ir::*;
 use grammar::{Capability, Decoration, ExecutionMode, GlslStd450Op as GLOp, Op as Code, StorageClass};
+use interface::Arguments;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use types::TypeKey;
 
 /// What the driver allows modules to use.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -48,28 +56,11 @@ pub struct SPIRVOptions {
 /// The number of something in a module.
 type ID = u32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum TypeKey {
-    Void,
-    Scalar(Scalar),
-    /// An integer with a sign, which only the elements of matrices have.
-    Signed(Scalar),
-    Vector(Scalar, u32),
-    /// Elements, their number and, for memory with a layout, their size.
-    Array(ID, u32, u32),
-    /// Of descriptors.
-    RuntimeArray(ID),
-    /// Elements in memory and their size.
-    Elements(ID, u32),
-    Struct(ID),
-    /// Two words, as wide products give them.
-    WordPair,
-    Pointer(StorageClass, ID),
-    Image(TextureShape),
-    StorageImage,
-    SampledImage(TextureShape),
-    Sampler,
-    Matrix(Scalar, u32, u32, u32),
+/// Where `break` and `continue` go in a loop.
+#[derive(Clone, Copy)]
+struct Loop {
+    exit: ID,
+    next: ID,
 }
 
 /// Writes one kernel or shader.
@@ -79,41 +70,50 @@ enum TypeKey {
 pub struct SPIRVWriter<'a> {
     kernel: &'a Kernel,
     options: &'a SPIRVOptions,
+
+    // The parts of the module.
     capabilities: BTreeSet<u32>,
     extensions: BTreeSet<&'static str>,
     modes: Vec<(ExecutionMode, Vec<u32>)>,
     decorations: Vec<u32>,
+    /// Types, constants and variables outside of the function.
     globals: Vec<u32>,
     /// Variables at the start of the function.
     variables: Vec<u32>,
     code: Vec<u32>,
+
+    /// The next free number.
     next: ID,
+    /// The instructions of GLSL.
     library: ID,
     entry: ID,
+    /// All variables outside of the function.
     interface: Vec<ID>,
+
+    // What was declared already.
     types: HashMap<TypeKey, ID>,
     constants: HashMap<(Scalar, u64), ID>,
-    builtins: BTreeMap<u32, ID>,
-    images: HashMap<TypeKey, ID>,
-    values: Vec<Option<ID>>,
-    locals: Vec<ID>,
     /// The zero of each type.
     nulls: HashMap<ID, ID>,
+    builtins: BTreeMap<u32, ID>,
+    /// The arrays of descriptors.
+    images: HashMap<TypeKey, ID>,
+
+    // What stands for the parts of the kernel.
+    values: Vec<Option<ID>>,
+    /// The addresses of the buffers.
+    parameters: Vec<Option<ID>>,
+    locals: Vec<ID>,
+    /// Shared arrays, and the types they are declared with.
     shared: Vec<(Scalar, ID)>,
     tiles: Vec<ID>,
-    parameters: Vec<Option<ID>>,
-    /// The push constants, or the address of the argument block in them.
     arguments: Arguments,
-    /// The positions in the workgroup, if they follow from the subgroup.
+    /// The index in the workgroup, if it follows from the subgroup.
     local_index: Option<ID>,
-    loops: Vec<(ID, ID)>,
+    /// What a vertex shader gives to the fragment shader.
     outputs: Vec<(LocalID, Scalar, ID)>,
-}
-
-#[derive(Clone, Copy)]
-enum Arguments {
-    Words(ID),
-    Address(ID),
+    /// The loops around, the innermost last.
+    loops: Vec<Loop>,
 }
 
 impl<'a> SPIRVWriter<'a> {
@@ -161,32 +161,21 @@ impl<'a> SPIRVWriter<'a> {
             loops: Vec::new(),
             outputs: Vec::new(),
         };
-        writer.function();
+        writer.float_modes();
+        writer.declarations();
+        writer.inputs();
+        if writer.block(&kernel.body) {
+            writer.outputs();
+            writer.act(Code::Return, &[]);
+        }
+        writer.act(Code::FunctionEnd, &[]);
+        let body = std::mem::take(&mut writer.code);
+        writer.signature();
+        writer.code.extend(body);
         writer.module()
     }
 
-    /// Whether lanes work together or ask who they are.
-    pub fn uses_subgroups(kernel: &Kernel) -> bool {
-        !kernel.tiles.is_empty()
-            || kernel.uses(&|op| {
-                matches!(
-                    op,
-                    Op::Subgroup(..)
-                        | Op::Shuffle(..)
-                        | Op::Any(_)
-                        | Op::All(_)
-                        | Op::Builtin(
-                            Builtin::Lane | Builtin::SubgroupID | Builtin::SubgroupCount | Builtin::SubgroupSize
-                        )
-                )
-            })
-    }
-
-    /// Whether a workgroup is made of whole subgroups that work together.
-    pub fn has_full_subgroups(kernel: &Kernel, lanes: u32) -> bool {
-        Self::uses_subgroups(kernel) && kernel.workgroup.iter().product::<u32>().is_multiple_of(lanes)
-    }
-
+    /// Puts the parts of the module in their order.
     fn module(mut self) -> Vec<u32> {
         let kernel = self.kernel;
         self.capability(Capability::Shader);
@@ -253,6 +242,7 @@ impl<'a> SPIRVWriter<'a> {
         }
     }
 
+    /// A new number.
     fn id(&mut self) -> ID {
         self.next += 1;
         self.next - 1
@@ -275,6 +265,7 @@ impl<'a> SPIRVWriter<'a> {
         Self::instruction(&mut self.code, code, operands);
     }
 
+    /// A declaration outside of the function.
     fn global(&mut self, code: Code, ty: ID, operands: &[u32]) -> ID {
         let id = self.id();
         let mut words = vec![ty, id];
@@ -283,6 +274,7 @@ impl<'a> SPIRVWriter<'a> {
         id
     }
 
+    /// An instruction with a result.
     fn result(&mut self, code: Code, ty: ID, operands: &[u32]) -> ID {
         let id = self.id();
         let mut words = vec![ty, id];
@@ -291,12 +283,14 @@ impl<'a> SPIRVWriter<'a> {
         id
     }
 
+    /// An instruction of GLSL.
     fn library_call(&mut self, op: GLOp, ty: ID, operands: &[u32]) -> ID {
         let mut words = vec![self.library, op as u32];
         words.extend(operands);
         self.result(Code::ExtInst, ty, &words)
     }
 
+    /// A variable of the function.
     fn variable(&mut self, ty: ID) -> ID {
         let class = StorageClass::Function;
         let pointer = self.pointer_type(class, ty);
@@ -305,62 +299,8 @@ impl<'a> SPIRVWriter<'a> {
         id
     }
 
-    fn function(&mut self) {
-        let kernel = self.kernel;
-        self.float_modes();
-        self.declare_arguments();
-        for index in 0..kernel.parameters.len() as u32 {
-            if let Parameter::Buffer { offset, .. } = kernel.parameters[index as usize] {
-                self.parameters[index as usize] = Some(self.argument(offset, Scalar::U64));
-            }
-        }
-        for local in &kernel.locals {
-            let mut ty = self.scalar_type(local.scalar);
-            if let Some(length) = local.length {
-                ty = self.type_id(TypeKey::Array(ty, length, 0));
-            }
-            let id = self.variable(ty);
-            if local.length.is_none() {
-                let zero = self.null(ty);
-                self.act(Code::Store, &[id, zero]);
-            }
-            self.locals.push(id);
-        }
-        for (index, shared) in (0..).zip(&kernel.shared) {
-            let scalar = if self.holds_bits(SharedID(index)) { Scalar::U32 } else { shared.scalar };
-            let ty = self.scalar_type(scalar);
-            let ty = self.type_id(TypeKey::Array(ty, shared.length, 0));
-            let id = self.interface_variable(StorageClass::Workgroup, ty);
-            self.shared.push((scalar, id));
-        }
-        for tile in &kernel.tiles {
-            let ty = self.tile_type(tile);
-            let id = self.variable(ty);
-            self.tiles.push(id);
-        }
-        match kernel.stage {
-            Stage::Compute => self.compute_interface(),
-            Stage::Vertex => self.vertex_interface(),
-            Stage::Fragment => self.fragment_interface(),
-        }
-        if self.block(&kernel.body) {
-            self.give_outputs();
-            self.act(Code::Return, &[]);
-        }
-        self.act(Code::FunctionEnd, &[]);
-        // The start of the function goes before what was written so far.
-        let void = self.type_id(TypeKey::Void);
-        let signature = self.id();
-        Self::instruction(&mut self.globals, Code::TypeFunction, &[signature, void]);
-        let mut start = Vec::new();
-        Self::instruction(&mut start, Code::Function, &[void, self.entry, 0, signature]);
-        let label = self.id();
-        Self::instruction(&mut start, Code::Label, &[label]);
-        start.append(&mut self.variables);
-        start.append(&mut self.code);
-        self.code = start;
-    }
-
+    /// Asks for arithmetic on floats that keeps to IEEE 754, as far as the device
+    /// can.
     fn float_modes(&mut self) {
         let uses = |scalar: Scalar| {
             self.kernel.values.contains(&scalar) || self.kernel.locals.iter().any(|l| l.scalar == scalar)
@@ -384,6 +324,13 @@ impl<'a> SPIRVWriter<'a> {
                     self.modes.push((mode, vec![bits]));
                 }
             }
+        }
+    }
+
+    fn value(&self, id: ValueID) -> ID {
+        match self.values[id.0 as usize] {
+            Some(value) => value,
+            None => unreachable!("the validator checked that values are computed before they are used"),
         }
     }
 }

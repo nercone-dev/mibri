@@ -1,11 +1,10 @@
-//! Kernels that the processor can run, by whatever engine.
+//! Kernels that the processor can run, by whatever engine, and the loop over their subgroups.
 
 use super::ProcessorCode;
 use super::interpreter::Interpreter;
 use super::jit::JITCode;
-use super::rows::Rows;
-use crate::device::BackendKind;
-use crate::engine::Engine;
+use super::machine::MachineKernel;
+use crate::device::{BackendKind, Engine};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Statement};
 
@@ -24,8 +23,8 @@ pub struct Frame {
     pub group: [u32; 3],
     pub count: [u32; 3],
     pub subgroup: u32,
-    /// Workgroups along x to go through, from `group` on. More than one only if the program
-    /// [joins them](ProcessorProgram::groups_at_once).
+    /// Workgroups along x to go through, from `group` on, at most
+    /// [`ProcessorProgram::groups_at_once`].
     pub groups: u32,
 }
 
@@ -60,7 +59,7 @@ impl ProcessorProgram {
     /// The code was made of this kernel, for subgroups of so many lanes, and
     /// the processor has the instructions it uses.
     pub unsafe fn precompiled(kernel: &Kernel, lanes: u32, code: ProcessorCode) -> Self {
-        Self::new(kernel, lanes, Code::Precompiled(code), code.context_size())
+        Self::new(kernel, lanes, Code::Precompiled(code))
     }
 
     /// Compiles a kernel now, for subgroups of one of [`LANES`](Self::LANES). An
@@ -70,18 +69,14 @@ impl ProcessorProgram {
             if !JITCode::is_supported() {
                 return Err("no machine code can be made for this processor or system".to_owned());
             }
-            let (code, size) = JITCode::compile(kernel, lanes)?;
-            Ok((Code::JIT(Box::new(code)), size))
+            Ok(Code::JIT(Box::new(JITCode::compile(kernel, lanes)?)))
         })
     }
 
     /// Prepares a kernel to be interpreted, with subgroups of one of
     /// [`LANES`](Self::LANES).
     pub fn interpreted(kernel: &Kernel, lanes: u32) -> Result<Self> {
-        Self::prepared(kernel, lanes, || {
-            let (code, size) = Interpreter::compile(kernel, lanes)?;
-            Ok((Code::Interpreted(code), size))
-        })
+        Self::prepared(kernel, lanes, || Interpreter::compile(kernel, lanes).map(Code::Interpreted))
     }
 
     /// Refuses what no engine runs.
@@ -95,46 +90,46 @@ impl ProcessorProgram {
             return Err("textures are memory for processors, and shaders are parts of kernels".to_owned());
         }
         // Offsets have 32 bits, and memory that is given for one of these has to be there.
-        // (An element takes eight bytes at most, and the interpreter has the most lanes for
-        // every size of subgroups.)
-        let elements = kernel.locals.iter().filter_map(|local| local.length);
-        let row = 8 * Self::LANES[Self::LANES.len() - 1] as u64;
-        let private = elements.fold(0u64, |sum, length| sum.saturating_add(length as u64 * row));
+        // (An element takes eight bytes at most, and the interpreter has the most lanes.)
+        let row = 8 * Interpreter::LANES as u64;
+        let lengths = kernel.locals.iter().filter_map(|local| local.length);
+        let private = lengths.fold(0u64, |sum, length| sum.saturating_add(length as u64 * row));
         if private.max(kernel.shared_size()) > 1 << 30 {
             return Err("its arrays need more than 1 GiB".to_owned());
         }
         Ok(())
     }
 
-    fn prepared(
-        kernel: &Kernel,
-        lanes: u32,
-        make: impl FnOnce() -> std::result::Result<(Code, u32), String>,
-    ) -> Result<Self> {
+    fn prepared(kernel: &Kernel, lanes: u32, make: impl FnOnce() -> std::result::Result<Code, String>) -> Result<Self> {
         let made = Self::check(kernel, lanes).and_then(|()| make());
-        let (code, context_size) =
+        let code =
             made.map_err(|message| Error::Compile { backend: BackendKind::CPU, kernel: kernel.name.clone(), message })?;
-        Ok(Self::new(kernel, lanes, code, context_size))
+        Ok(Self::new(kernel, lanes, code))
     }
 
-    fn new(kernel: &Kernel, lanes: u32, code: Code, context_size: u32) -> Self {
+    fn new(kernel: &Kernel, lanes: u32, code: Code) -> Self {
+        let context_size = match &code {
+            Code::Precompiled(code) => code.context_size(),
+            Code::JIT(code) => code.context_size(),
+            Code::Interpreted(code) => code.context_size(),
+        };
         let stack = match code {
             Code::Precompiled(code) => code.stack(),
             Code::JIT(_) | Code::Interpreted(_) => Self::USUAL_STACK,
         };
         let joins_groups = match &code {
-            Code::Precompiled(_) => Rows::are_joined(kernel),
+            Code::Precompiled(_) => MachineKernel::joins_groups(kernel),
             Code::JIT(code) => code.joins_groups(),
             Code::Interpreted(_) => false,
         };
         Self {
             code,
-            stack,
             context_size: (context_size as usize + Self::PADDING).next_multiple_of(64),
             shared_size: (kernel.shared_size() as usize + Self::PADDING).next_multiple_of(64),
             subgroups: if joins_groups { 1 } else { kernel.workgroup.iter().product::<u32>().div_ceil(lanes) },
             // (All of their invocations are counted with 32 bits.)
             groups_at_once: if joins_groups { ((1 << 31) / kernel.workgroup[0].max(1)).max(1) } else { 1 },
+            stack,
         }
     }
 
@@ -165,8 +160,7 @@ impl ProcessorProgram {
         self.groups_at_once
     }
 
-    /// Subgroups that need a context of their own. Joined workgroups are gone through one
-    /// subgroup after the other, in the same context.
+    /// Subgroups that need a context of their own. Joined workgroups need one for all.
     pub fn subgroups(&self) -> u32 {
         self.subgroups
     }
@@ -196,7 +190,8 @@ impl ProcessorProgram {
         }
     }
 
-    /// Runs one workgroup, or as many as `frame` says if they are joined. `false` if its subgroups came to different
+    /// Runs one workgroup, or as many as `frame` says if they are joined: all subgroups up to the
+    /// next barrier, and then all of them again from there. `false` if they came to different
     /// barriers, or some to none: then the rest of the kernel did not run.
     ///
     /// # Safety

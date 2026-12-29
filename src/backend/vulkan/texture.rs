@@ -1,13 +1,13 @@
 //! Textures and samplers.
 
-use super::allocator::{Part, Purpose};
-use super::context::{Context, Resident};
+use super::allocator::{Part, Purpose, Resident};
+use super::context::Context;
 use super::queue::VulkanQueue;
 use super::timeline::FrameUse;
 use crate::backend::{SamplerObject, TextureObject};
 use crate::compile::spirv::SPIRVWriter;
-use crate::device::Lock;
 use crate::error::{Error, Result};
+use crate::system::Lock;
 use crate::texture::{AddressMode, Filter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureKind};
 use ash::vk;
 use std::any::Any;
@@ -24,9 +24,9 @@ pub(super) struct VulkanTexture {
     format: vk::Format,
     pub(super) aspect: vk::ImageAspectFlags,
     /// The layout between uses.
-    pub(super) home: vk::ImageLayout,
-    /// What gives the image its first layout, unless it is a window's.
-    begun: Option<(Arc<VulkanQueue>, u64)>,
+    pub(super) layout: vk::ImageLayout,
+    /// The submission that gives the image its first layout, unless it is a window's.
+    initialized: Option<(Arc<VulkanQueue>, u64)>,
     views: Vec<vk::ImageView>,
     /// Views of single levels and layers, made when they are drawn to.
     targets: Mutex<HashMap<(u32, u32), vk::ImageView>>,
@@ -39,12 +39,72 @@ pub(super) struct VulkanTexture {
 }
 
 impl VulkanTexture {
-    /// Makes a texture, which `beginner` gives its first layout.
+    /// Makes a texture, which `initializer` gives its first layout and zeros: its memory may hold what
+    /// another one left.
     pub(super) fn new(
         context: &Arc<Context>,
-        beginner: &Arc<VulkanQueue>,
+        initializer: &Arc<VulkanQueue>,
         texture: &TextureDescriptor,
     ) -> Result<Self> {
+        let info = Self::info(context, texture);
+        Self::check_limits(context, texture, &info)?;
+        // SAFETY: the structures live until after the call.
+        let image = unsafe { context.device.create_image(&info, None) }.map_err(Context::error)?;
+        let layout = Self::layout_between_uses(context, texture);
+        // From here on dropping the object cleans up.
+        let mut object = Self::of_image(context, image, true, texture.format, layout);
+        object.allocate()?;
+        object.bind(texture)?;
+        object.initialized = Some((initializer.clone(), initializer.initialize(&object)?));
+        Ok(object)
+    }
+
+    /// Takes an image; it is destroyed with the texture if it is `owned`.
+    pub(super) fn of_image(
+        context: &Arc<Context>,
+        image: vk::Image,
+        owned: bool,
+        format: TextureFormat,
+        layout: vk::ImageLayout,
+    ) -> Self {
+        Self {
+            context: context.clone(),
+            image,
+            memory: None,
+            owned,
+            format: Self::format_of(format),
+            aspect: if format.is_depth() { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
+            layout,
+            initialized: None,
+            views: Vec::new(),
+            targets: Mutex::default(),
+            sampled: Vec::new(),
+            storage: None,
+            gone: AtomicBool::new(false),
+            uses: Mutex::default(),
+        }
+    }
+
+    fn info<'a>(context: &'a Context, texture: &TextureDescriptor) -> vk::ImageCreateInfo<'a> {
+        let is_volume = texture.kind == TextureKind::D3;
+        let (depth, layers) = if is_volume { (texture.depth, 1) } else { (1, texture.depth) };
+        let is_cube = texture.kind == TextureKind::Cube;
+        let (sharing, families) = context.families.sharing();
+        vk::ImageCreateInfo::default()
+            .flags(if is_cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .image_type(if is_volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
+            .format(Self::format_of(texture.format))
+            .extent(vk::Extent3D { width: texture.width, height: texture.height, depth })
+            .mip_levels(texture.levels)
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::from_raw(texture.samples))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(Self::usage(texture))
+            .sharing_mode(sharing)
+            .queue_family_indices(families)
+    }
+
+    fn usage(texture: &TextureDescriptor) -> vk::ImageUsageFlags {
         let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
         if texture.samples == 1 {
             usage |= vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
@@ -59,115 +119,87 @@ impl VulkanTexture {
         if texture.usage.storage {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
+        usage
+    }
+
+    fn layout_between_uses(context: &Context, texture: &TextureDescriptor) -> vk::ImageLayout {
         // Targets are drawn to in a layout of their own where that can be faster.
         let has_own = texture.usage.target && !texture.usage.storage && !context.abilities.unifies_layouts;
-        let home = match (has_own, texture.samples) {
+        match (has_own, texture.samples) {
             (false, _) => vk::ImageLayout::GENERAL,
             (true, 1) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             (true, _) if texture.format.is_depth() => vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
             (true, _) => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        };
-        let is_volume = texture.kind == TextureKind::D3;
-        let (depth, layers) = if is_volume { (texture.depth, 1) } else { (1, texture.depth) };
-        let mut info = vk::ImageCreateInfo::default()
-            .image_type(if is_volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
-            .format(Self::format_of(texture.format))
-            .extent(vk::Extent3D { width: texture.width, height: texture.height, depth })
-            .mip_levels(texture.levels)
-            .array_layers(layers)
-            .samples(vk::SampleCountFlags::from_raw(texture.samples))
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage);
-        if texture.kind == TextureKind::Cube {
-            info = info.flags(vk::ImageCreateFlags::CUBE_COMPATIBLE);
         }
-        if context.sharing.len() > 1 {
-            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&context.sharing);
-        }
-        // SAFETY: the structures live until after each call; what was made is
-        // destroyed when `object` is dropped.
-        unsafe {
-            let limits = context.instance.instance.get_physical_device_image_format_properties(
+    }
+
+    /// Whether the device can have an image like this.
+    fn check_limits(context: &Context, texture: &TextureDescriptor, info: &vk::ImageCreateInfo<'_>) -> Result<()> {
+        // SAFETY: the device is one of the instance.
+        let limits = unsafe {
+            context.instance.instance.get_physical_device_image_format_properties(
                 context.physical,
                 info.format,
                 info.image_type,
                 info.tiling,
                 info.usage,
                 info.flags,
-            );
-            let bytes = (0..texture.levels).map(|level| texture.level_size(level)).sum();
-            if limits.is_ok_and(|limits| limits.max_resource_size < bytes) {
-                return Err(Error::OutOfMemory { bytes });
-            }
-            let fits = limits.is_ok_and(|limits| {
-                limits.max_extent.width >= texture.width
-                    && limits.max_extent.height >= texture.height
-                    && limits.max_extent.depth >= depth
-                    && limits.max_array_layers >= layers
-                    && limits.max_mip_levels >= texture.levels
-                    && limits.sample_counts.contains(info.samples)
-            });
-            if !fits {
-                return Err(Error::Unavailable(format!(
-                    "{} has no textures like {texture:?}",
-                    context.abilities.info.name
-                )));
-            }
-            let image = context.device.create_image(&info, None).map_err(Context::error)?;
-            let mut object = Self::of_image(context, image, true, texture.format, home);
-            let requirements = context.device.get_image_memory_requirements(image);
-            let memory = context.allocate(requirements, Purpose::Device, Resident::Image(image))?;
-            let bound = context.device.bind_image_memory(image, memory.memory, memory.offset);
-            object.memory = Some(memory);
-            bound.map_err(Context::error)?;
-            if texture.samples == 1 {
-                let (first, second) = match texture.kind {
-                    TextureKind::D2 => (vk::ImageViewType::TYPE_2D, None),
-                    TextureKind::D2Array => (vk::ImageViewType::TYPE_2D_ARRAY, None),
-                    TextureKind::D3 => (vk::ImageViewType::TYPE_3D, None),
-                    TextureKind::Cube => (vk::ImageViewType::CUBE, Some(vk::ImageViewType::TYPE_2D_ARRAY)),
-                };
-                for ty in std::iter::once(first).chain(second) {
-                    let view = object.view(ty, object.range())?;
-                    object.views.push(view);
-                    object.sampled.push(context.bind_image(SPIRVWriter::TEXTURES, view, home)?);
-                }
-            }
-            if texture.usage.storage {
-                let range = vk::ImageSubresourceRange { level_count: 1, ..object.range() };
-                let view = object.view(vk::ImageViewType::TYPE_2D, range)?;
-                object.views.push(view);
-                object.storage = Some(context.bind_image(SPIRVWriter::STORAGE, view, home)?);
-            }
-            object.begin(beginner)?;
-            Ok(object)
+            )
+        };
+        let bytes = (0..texture.levels).map(|level| texture.level_size(level)).sum();
+        if limits.is_ok_and(|limits| limits.max_resource_size < bytes) {
+            return Err(Error::OutOfMemory { bytes });
+        }
+        let fits = limits.is_ok_and(|limits| {
+            limits.max_extent.width >= info.extent.width
+                && limits.max_extent.height >= info.extent.height
+                && limits.max_extent.depth >= info.extent.depth
+                && limits.max_array_layers >= info.array_layers
+                && limits.max_mip_levels >= info.mip_levels
+                && limits.sample_counts.contains(info.samples)
+        });
+        if !fits {
+            let name = &context.abilities.info.name;
+            return Err(Error::Unavailable(format!("{name} has no textures like {texture:?}")));
+        }
+        Ok(())
+    }
+
+    /// Gives a new image its memory.
+    fn allocate(&mut self) -> Result<()> {
+        let device = &self.context.device;
+        // SAFETY: the image is new, and the memory is allocated for it.
+        unsafe {
+            let requirements = device.get_image_memory_requirements(self.image);
+            let memory = self.context.allocate(requirements, Purpose::Device, Resident::Image(self.image))?;
+            let bound = device.bind_image_memory(self.image, memory.memory, memory.offset);
+            self.memory = Some(memory);
+            bound.map_err(Context::error)
         }
     }
 
-    /// Takes an image; it is destroyed with the texture if it is `owned`.
-    pub(super) fn of_image(
-        context: &Arc<Context>,
-        image: vk::Image,
-        owned: bool,
-        format: TextureFormat,
-        home: vk::ImageLayout,
-    ) -> Self {
-        Self {
-            context: context.clone(),
-            image,
-            memory: None,
-            owned,
-            format: Self::format_of(format),
-            aspect: if format.is_depth() { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
-            home,
-            begun: None,
-            views: Vec::new(),
-            targets: Mutex::default(),
-            sampled: Vec::new(),
-            storage: None,
-            gone: AtomicBool::new(false),
-            uses: Mutex::default(),
+    /// Lets kernels find a new texture.
+    fn bind(&mut self, texture: &TextureDescriptor) -> Result<()> {
+        if texture.samples == 1 {
+            let (first, second) = match texture.kind {
+                TextureKind::D2 => (vk::ImageViewType::TYPE_2D, None),
+                TextureKind::D2Array => (vk::ImageViewType::TYPE_2D_ARRAY, None),
+                TextureKind::D3 => (vk::ImageViewType::TYPE_3D, None),
+                TextureKind::Cube => (vk::ImageViewType::CUBE, Some(vk::ImageViewType::TYPE_2D_ARRAY)),
+            };
+            for ty in std::iter::once(first).chain(second) {
+                let view = self.view(ty, self.range())?;
+                self.views.push(view);
+                self.sampled.push(self.context.bind_image(SPIRVWriter::TEXTURES, view, self.layout)?);
+            }
         }
+        if texture.usage.storage {
+            let range = vk::ImageSubresourceRange { level_count: 1, ..self.range() };
+            let view = self.view(vk::ImageViewType::TYPE_2D, range)?;
+            self.views.push(view);
+            self.storage = Some(self.context.bind_image(SPIRVWriter::STORAGE, view, self.layout)?);
+        }
+        Ok(())
     }
 
     /// An error if this was the frame of a window, which has its image back.
@@ -178,16 +210,9 @@ impl VulkanTexture {
         Ok(())
     }
 
-    /// The submission that has to be over before anyone uses the texture.
-    pub(super) fn begun(&self) -> u64 {
-        self.begun.as_ref().map_or(0, |(_, submission)| *submission)
-    }
-
-    /// Gives the image its first layout and zeros, before anyone uses it: its memory may hold
-    /// what another one left.
-    fn begin(&mut self, beginner: &Arc<VulkanQueue>) -> Result<()> {
-        self.begun = Some((beginner.clone(), beginner.begin(self)?));
-        Ok(())
+    /// The submission of `VulkanBackend::initializer` that has to be over before anyone uses the texture.
+    pub(super) fn initialized(&self) -> u64 {
+        self.initialized.as_ref().map_or(0, |(_, submission)| *submission)
     }
 
     fn view(&self, ty: vk::ImageViewType, range: vk::ImageSubresourceRange) -> Result<vk::ImageView> {
@@ -200,6 +225,7 @@ impl VulkanTexture {
         unsafe { self.context.device.create_image_view(&info, None) }.map_err(Context::error)
     }
 
+    /// All of the image.
     pub(super) fn range(&self) -> vk::ImageSubresourceRange {
         vk::ImageSubresourceRange {
             aspect_mask: self.aspect,
@@ -210,20 +236,24 @@ impl VulkanTexture {
         }
     }
 
+    /// One level and layer of the image.
+    pub(super) fn part(&self, level: u32, layer: u32) -> vk::ImageSubresourceRange {
+        vk::ImageSubresourceRange {
+            aspect_mask: self.aspect,
+            base_mip_level: level,
+            level_count: 1,
+            base_array_layer: layer,
+            layer_count: 1,
+        }
+    }
+
     /// The view of a level and layer to draw to.
     pub(super) fn target(&self, level: u32, layer: u32) -> Result<vk::ImageView> {
         let mut targets = Lock::get(&self.targets);
         if let Some(view) = targets.get(&(level, layer)) {
             return Ok(*view);
         }
-        let range = vk::ImageSubresourceRange {
-            base_mip_level: level,
-            level_count: 1,
-            base_array_layer: layer,
-            layer_count: 1,
-            ..self.range()
-        };
-        let view = self.view(vk::ImageViewType::TYPE_2D, range)?;
+        let view = self.view(vk::ImageViewType::TYPE_2D, self.part(level, layer))?;
         targets.insert((level, layer), view);
         Ok(view)
     }
@@ -247,41 +277,6 @@ impl VulkanTexture {
     }
 }
 
-/// What is left to destroy of a texture that nobody has any more.
-pub(super) struct TextureRemains {
-    context: Arc<Context>,
-    /// `None` for the images of a window, which belong to it.
-    image: Option<vk::Image>,
-    memory: Option<Part>,
-    views: Vec<vk::ImageView>,
-    sampled: Vec<u32>,
-    storage: Option<u32>,
-}
-
-impl Drop for TextureRemains {
-    fn drop(&mut self) {
-        for slot in &self.sampled {
-            self.context.unbind(SPIRVWriter::TEXTURES, *slot);
-        }
-        if let Some(slot) = self.storage {
-            self.context.unbind(SPIRVWriter::STORAGE, slot);
-        }
-        // SAFETY: running work keeps its textures, and what gave this one its
-        // first layout is done, so nothing uses it.
-        unsafe {
-            for view in &self.views {
-                self.context.device.destroy_image_view(*view, None);
-            }
-            if let Some(image) = self.image {
-                self.context.device.destroy_image(image, None);
-            }
-        }
-        if let Some(memory) = self.memory.take() {
-            self.context.free(memory);
-        }
-    }
-}
-
 impl Drop for VulkanTexture {
     fn drop(&mut self) {
         let mut views = std::mem::take(&mut self.views);
@@ -296,8 +291,8 @@ impl Drop for VulkanTexture {
         };
         // Its first layout was given long ago, unless nobody used it.
         // (The images of windows have it from work that uses them.)
-        if let Some((beginner, submission)) = self.begun.take() {
-            beginner.leave(submission, remains);
+        if let Some((initializer, submission)) = self.initialized.take() {
+            initializer.leave(submission, remains);
         }
     }
 }
@@ -315,6 +310,41 @@ impl TextureObject for VulkanTexture {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// What is left to destroy of a texture that nobody has any more.
+pub(super) struct TextureRemains {
+    context: Arc<Context>,
+    /// `None` for the images of a window, which belong to it.
+    image: Option<vk::Image>,
+    memory: Option<Part>,
+    views: Vec<vk::ImageView>,
+    sampled: Vec<u32>,
+    storage: Option<u32>,
+}
+
+impl Drop for TextureRemains {
+    fn drop(&mut self) {
+        for slot in &self.sampled {
+            self.context.descriptors.unbind(SPIRVWriter::TEXTURES, *slot);
+        }
+        if let Some(slot) = self.storage {
+            self.context.descriptors.unbind(SPIRVWriter::STORAGE, slot);
+        }
+        // SAFETY: running work keeps its textures, and what gave this one its
+        // first layout is done, so nothing uses it.
+        unsafe {
+            for view in &self.views {
+                self.context.device.destroy_image_view(*view, None);
+            }
+            if let Some(image) = self.image {
+                self.context.device.destroy_image(image, None);
+            }
+        }
+        if let Some(memory) = self.memory.take() {
+            self.context.free(memory);
+        }
     }
 }
 
@@ -358,7 +388,7 @@ impl VulkanSampler {
 impl Drop for VulkanSampler {
     fn drop(&mut self) {
         if let Some(slot) = self.slot {
-            self.context.unbind(SPIRVWriter::SAMPLERS, slot);
+            self.context.descriptors.unbind(SPIRVWriter::SAMPLERS, slot);
         }
         // SAFETY: running work keeps its samplers.
         unsafe { self.context.device.destroy_sampler(self.sampler, None) };

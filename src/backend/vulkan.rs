@@ -1,4 +1,16 @@
 //! Vulkan 1.3, or 1.2 with some extensions, on GPUs of every vendor.
+//!
+//! | | |
+//! |---|---|
+//! | `context` | The device: what it can do, how it is opened, and what all parts share |
+//! | `allocator`, `memory` | Memory of the driver, divided, and the buffers in it |
+//! | `texture`, `program` | Textures, samplers and pipelines |
+//! | `queue`, `timeline` | Submissions, and how far they have come |
+//! | `encoder` | Turns commands into those of a command buffer |
+//! | `surface` | The images of a window |
+//!
+//! Kernels get buffers as addresses, and textures and samplers as numbers in the one descriptor set of the device. So all that
+//! changes from one dispatch to the next are the pipeline and the arguments.
 
 mod allocator;
 mod context;
@@ -11,13 +23,12 @@ mod surface;
 mod texture;
 mod timeline;
 
-use super::{Allocation, Backend, Program, QueueObject, SamplerObject, TextureObject};
+use super::{Allocation, Backend, PipelineState, Program, QueueObject, SamplerObject, TextureObject};
 use crate::buffer::MemoryLocation;
 use crate::device::{DeviceInfo, DeviceOptions, QueueKind};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
 use crate::precompile::Profile;
-use crate::render::PipelineState;
 use crate::system::MemoryStatus;
 use crate::texture::{SamplerDescriptor, TextureDescriptor};
 use context::{Abilities, Context, Instance};
@@ -31,8 +42,8 @@ use texture::{VulkanSampler, VulkanTexture};
 
 pub struct VulkanBackend {
     context: Arc<Context>,
-    /// Gives textures their first layout.
-    beginner: Arc<VulkanQueue>,
+    /// Gives textures their first layout and zeros.
+    initializer: Arc<VulkanQueue>,
 }
 
 impl VulkanBackend {
@@ -48,8 +59,8 @@ impl VulkanBackend {
         let device = instance.devices().get(index).copied().ok_or_else(missing)?;
         let abilities = Abilities::of(&instance, device, index, checked).ok_or_else(missing)?;
         let context = Context::new(instance, device, abilities, options)?;
-        let beginner = Arc::new(VulkanQueue::new(context.clone(), QueueKind::General, None)?);
-        Ok(Arc::new(Self { context, beginner }))
+        let initializer = Arc::new(VulkanQueue::new(context.clone(), QueueKind::General, None)?);
+        Ok(Arc::new(Self { context, initializer }))
     }
 }
 
@@ -85,7 +96,7 @@ impl Backend for VulkanBackend {
     }
 
     fn settle(&self) {
-        self.beginner.release_left();
+        self.initializer.release_left();
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
@@ -93,11 +104,11 @@ impl Backend for VulkanBackend {
     }
 
     fn queue(&self, kind: QueueKind) -> Result<Arc<dyn QueueObject>> {
-        Ok(Arc::new(VulkanQueue::new(self.context.clone(), kind, Some(self.beginner.clone()))?))
+        Ok(Arc::new(VulkanQueue::new(self.context.clone(), kind, Some(self.initializer.clone()))?))
     }
 
     fn texture(&self, texture: &TextureDescriptor) -> Result<Arc<dyn TextureObject>> {
-        Ok(Arc::new(VulkanTexture::new(&self.context, &self.beginner, texture)?))
+        Ok(Arc::new(VulkanTexture::new(&self.context, &self.initializer, texture)?))
     }
 
     fn sampler(&self, sampler: &SamplerDescriptor) -> Result<Arc<dyn SamplerObject>> {

@@ -1,26 +1,25 @@
-//! Device-specific compilation. Kernel and graphics pipeline caches share
-//! validation and eviction policy, but have separate capacity limits.
+//! What becomes of kernels and pairs of shaders on a device: they are checked against its
+//! limits, changed to suit it, compiled, and kept.
 
-use super::known::Known;
+use super::cache::Cache;
 use super::{BackendKind, Device};
-use crate::backend::Program;
+use crate::backend::{PipelineState, Program};
 use crate::error::{Error, Result};
+use crate::invocation::{Invocation, ProgramKey};
 use crate::ir::loops::Divider;
 use crate::ir::{AtomicOp, Gatherer, Kernel, Op, Parameter, Scalar, Stage, Statement, TextureModel};
-use crate::program::{Invocation, ProgramKey};
-use crate::render::PipelineState;
 use std::sync::Arc;
 
 pub(super) struct Programs {
-    kernels: Known<ProgramKey, Compiled>,
+    kernels: Cache<ProgramKey, Compiled>,
     /// Those whose small workgroups may be gathered.
-    gathered: Known<ProgramKey, Compiled>,
-    pipelines: Known<PipelineKey, Pair>,
+    gathered: Cache<ProgramKey, Compiled>,
+    pipelines: Cache<PipelineKey, Pair>,
 }
 
 impl Programs {
     pub(super) fn new(capacity: usize) -> Self {
-        Self { kernels: Known::new(capacity), gathered: Known::new(capacity), pipelines: Known::new(capacity) }
+        Self { kernels: Cache::new(capacity), gathered: Cache::new(capacity), pipelines: Cache::new(capacity) }
     }
 }
 
@@ -55,41 +54,43 @@ impl Device {
     /// that more would not fit on any device.
     const PRIVATE_MEMORY: u64 = 64 << 10;
 
-    /// Compiles a kernel, unless that is done already. `may_gather` says that the host knows how
+    /// The compiled kernel of an invocation. `may_gather` says that the host knows how
     /// many workgroups there are, and can start others in their place.
     pub(crate) fn compiled(&self, invocation: &Invocation, may_gather: bool) -> Result<Compiled> {
         invocation.check(self, Stage::Compute)?;
-        let target = self.backend().target();
-        let has_room = self.info().max_workgroup_invocations >= Gatherer::SIZE;
-        let may_gather =
-            may_gather && has_room && !target.long_loops && Gatherer::few(invocation.key.workgroup).is_some();
+        let may_gather = may_gather
+            && self.info().max_workgroup_invocations >= Gatherer::SIZE
+            && !self.backend().target().long_loops
+            && Gatherer::few(invocation.key.workgroup).is_some();
         let programs = &self.0.programs;
         let known = if may_gather { &programs.gathered } else { &programs.kernels };
-        let compiled = known.get_or_make(&invocation.key, || {
-            self.check_workgroup(invocation.name(), invocation.key.workgroup)?;
-            let (kernel, is_gathered) = self.variant(invocation, may_gather)?;
-            if may_gather && !is_gathered {
-                return self.compiled(invocation, false);
-            }
-            if self.backend().is_recorded() && Gatherer::few(invocation.key.workgroup).is_some() {
-                // Whether memory says how many workgroups there are may be different then.
-                self.backend().compile(&self.variant(invocation, !is_gathered)?.0)?;
-            }
-            let program = match self.with_room(|| self.backend().compile(&kernel)) {
-                // A device may have no room for so many invocations in a workgroup.
-                Err(Error::Compile { .. }) if is_gathered => return self.compiled(invocation, false),
-                program => program?,
-            };
-            Ok(Compiled {
-                program,
-                collective: kernel.collective,
-                workgroup: kernel.workgroup,
-                is_gathered,
-                parameters: kernel.parameters.into(),
-            })
-        })?;
+        let compiled = known.get_or_make(&invocation.key, || self.compile(invocation, may_gather))?;
         invocation.check_parameters(&compiled.parameters)?;
         Ok(compiled)
+    }
+
+    fn compile(&self, invocation: &Invocation, may_gather: bool) -> Result<Compiled> {
+        self.check_workgroup(invocation.name(), invocation.key.workgroup)?;
+        let (kernel, is_gathered) = self.variant(invocation, may_gather)?;
+        if may_gather && !is_gathered {
+            return self.compiled(invocation, false);
+        }
+        if self.backend().is_recorded() && Gatherer::few(invocation.key.workgroup).is_some() {
+            // Whether memory says how many workgroups there are may be different then.
+            self.backend().compile(&self.variant(invocation, !is_gathered)?.0)?;
+        }
+        let program = match self.with_room(|| self.backend().compile(&kernel)) {
+            // A device may have no room for so many invocations in a workgroup.
+            Err(Error::Compile { .. }) if is_gathered => return self.compiled(invocation, false),
+            program => program?,
+        };
+        Ok(Compiled {
+            program,
+            collective: kernel.collective,
+            workgroup: kernel.workgroup,
+            is_gathered,
+            parameters: kernel.parameters.into(),
+        })
     }
 
     /// The kernel as this device runs it, and whether its workgroups are gathered. That is only

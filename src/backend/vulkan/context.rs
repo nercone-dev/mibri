@@ -1,53 +1,47 @@
-//! The device, and what the parts of the backend share.
+//! The open device, and what all parts of the backend share.
+//!
+//! How a device is opened: [`Instance`] is the connection to the loader. [`Abilities`] are what a device can do, made of its
+//! [`extensions`], [`features`] and limits ([`properties`]). [`Context::new`] opens it with those of them that
+//! Mibri uses.
 
 mod abilities;
+mod descriptors;
+mod extensions;
+mod families;
 mod features;
 mod instance;
+mod properties;
+mod structures;
 
 pub use abilities::Abilities;
 pub use instance::Instance;
 
-use super::allocator::{Allocator, Failure, Part, Purpose, Sizes};
-use crate::backend::Slots;
+use super::allocator::{Allocator, Failure, Part, Purpose, Resident, Sizes};
+use crate::backend::Supply;
 use crate::compile::spirv::SPIRVWriter;
-use crate::device::{BackendKind, DeviceOptions, Lock, QueueKind};
-use crate::engine::Supply;
+use crate::device::{BackendKind, DeviceOptions};
 use crate::error::{Error, Result};
 use crate::precompile::Format;
-use crate::system::MemoryStatus;
+use crate::system::{Lock, MemoryStatus};
 use ash::vk;
+use descriptors::Descriptors;
+use extensions::Extensions;
+use families::Families;
 use features::Features;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-
-/// What memory is allocated for.
-#[derive(Clone, Copy)]
-pub enum Resident {
-    Buffer(vk::Buffer),
-    Image(vk::Image),
-}
-
-/// The queues of a kind.
-struct Family {
-    index: u32,
-    queues: Vec<Arc<Mutex<vk::Queue>>>,
-    next: AtomicUsize,
-    copies_texels: bool,
-}
 
 /// An open device.
 pub struct Context {
     pub abilities: Abilities,
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
+    pub families: Families,
+    pub descriptors: Descriptors,
+    /// The layout of all pipelines: the descriptor set, and room for arguments.
     pub layout: vk::PipelineLayout,
-    pub set: vk::DescriptorSet,
-    pool: vk::DescriptorPool,
-    set_layout: vk::DescriptorSetLayout,
+    /// `None` before the device is ready, and once it is closed.
     allocator: Mutex<Option<Allocator>>,
-    /// Bytes the allocator takes from the driver at once.
-    memory_block: u64,
-    slots: Mutex<[Slots; 3]>,
     /// Whether the device was found to be lost. The driver need not say so to
     /// everyone who asks.
     lost: AtomicBool,
@@ -56,26 +50,88 @@ pub struct Context {
     /// Held shared while commands are submitted, and alone while a window
     /// takes its images back.
     pub images: RwLock<()>,
-    /// For the kinds of queues, in order; kinds may share one.
-    families: Vec<Family>,
-    kinds: [usize; 3],
-    /// The families' numbers.
-    pub sharing: Vec<u32>,
+    /// Fences that a window system was given, and did not signal in time.
+    late: Mutex<Vec<vk::Fence>>,
     pub instance: Arc<Instance>,
 }
 
 impl Context {
+    /// The stages that see descriptors and arguments.
     pub const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
         vk::ShaderStageFlags::COMPUTE.as_raw()
             | vk::ShaderStageFlags::VERTEX.as_raw()
             | vk::ShaderStageFlags::FRAGMENT.as_raw(),
     );
 
-    /// Bytes of the first block of memory. What is larger than the next block
-    /// gets an allocation of its own, of which drivers allow some thousands: of
-    /// this size, they are enough for any card.
-    const FIRST_BLOCK: u64 = 16 << 20;
+    pub fn new(
+        instance: Arc<Instance>,
+        physical: vk::PhysicalDevice,
+        abilities: Abilities,
+        asked: &DeviceOptions,
+    ) -> Result<Arc<Self>> {
+        let functions = &instance.instance;
+        // SAFETY: the device is one of the instance.
+        let properties = unsafe { functions.get_physical_device_queue_family_properties(physical) };
+        let mut families = Families::choose(&properties)
+            .ok_or_else(|| Error::Unavailable("the device has no queue for graphics and compute".to_owned()))?;
+        let queues = families.create_infos();
+        // SAFETY: only queues, features and extensions that the device has are asked for.
+        let device = unsafe { Features::used(&abilities).open(functions, physical, &abilities, &queues) }?;
+        // SAFETY: the device was just opened with these queues.
+        unsafe { families.fill(&device) };
+        // From here on dropping the context cleans up.
+        let mut context = Self {
+            physical,
+            device,
+            families,
+            descriptors: Descriptors::empty(),
+            layout: vk::PipelineLayout::null(),
+            allocator: Mutex::new(None),
+            lost: AtomicBool::new(false),
+            supply: Supply::new(Format::SPIRV(abilities.options.clone()), asked),
+            images: RwLock::default(),
+            late: Mutex::default(),
+            abilities,
+            instance,
+        };
+        // SAFETY: the instance and the device are alive, and this is called once.
+        unsafe {
+            context.descriptors.fill(&context.device, context.abilities.descriptors)?;
+            context.layout = context.pipeline_layout()?;
+            let sizes = Sizes::up_to(asked.memory_block);
+            context.allocator = Mutex::new(Some(Allocator::new(&context.instance.instance, physical, sizes)));
+        }
+        Ok(Arc::new(context))
+    }
 
+    /// Destroys a fence as soon as it is signalled, which may already be so.
+    pub fn destroy_later(&self, fence: vk::Fence) {
+        let mut late = Lock::get(&self.late);
+        late.push(fence);
+        late.retain(|fence| {
+            // SAFETY: the fence belongs to this device, and is destroyed only once.
+            let is_signalled = unsafe { self.device.get_fence_status(*fence) } == Ok(true);
+            if is_signalled {
+                // SAFETY: nothing uses a fence that is signalled.
+                unsafe { self.device.destroy_fence(*fence, None) };
+            }
+            !is_signalled
+        });
+    }
+
+    fn pipeline_layout(&self) -> Result<vk::PipelineLayout> {
+        let layouts = [self.descriptors.layout];
+        let ranges = [vk::PushConstantRange {
+            stage_flags: Self::STAGES,
+            offset: 0,
+            size: self.abilities.options.push_constants,
+        }];
+        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges);
+        // SAFETY: the pointers in the structures live until after the call.
+        unsafe { self.device.create_pipeline_layout(&info, None) }.map_err(Self::error)
+    }
+
+    /// The error for what the driver answered.
     pub fn error(result: vk::Result) -> Error {
         match result {
             // The frontend makes room, and tries again.
@@ -89,6 +145,10 @@ impl Context {
         }
     }
 
+    pub fn failed(message: impl Into<String>) -> Error {
+        Error::Driver { backend: BackendKind::Vulkan, message: message.into() }
+    }
+
     /// Notes that the device is lost, and gives the error.
     pub fn lose(&self) -> Error {
         self.lost.store(true, Ordering::Release);
@@ -99,243 +159,12 @@ impl Context {
         self.lost.load(Ordering::Acquire)
     }
 
-    pub fn failed(message: impl Into<String>) -> Error {
-        Error::Driver { backend: BackendKind::Vulkan, message: message.into() }
-    }
-
-    /// Finds queues for each kind: beside each other if there are any.
-    fn choose_families(families: &[vk::QueueFamilyProperties]) -> Option<([usize; 3], Vec<u32>)> {
-        use vk::QueueFlags as Flags;
-        let find = |has: Flags, lacks: Flags| {
-            let fits = |f: &vk::QueueFamilyProperties| f.queue_flags.contains(has) && !f.queue_flags.intersects(lacks);
-            families.iter().position(|f| f.queue_count > 0 && fits(f)).map(|i| i as u32)
-        };
-        let general = find(Flags::GRAPHICS | Flags::COMPUTE, Flags::empty())?;
-        let compute = find(Flags::COMPUTE, Flags::GRAPHICS).unwrap_or(general);
-        let unfit = Flags::GRAPHICS | Flags::COMPUTE | Flags::VIDEO_DECODE_KHR | Flags::VIDEO_ENCODE_KHR;
-        let copy = find(Flags::TRANSFER, unfit).unwrap_or(compute);
-        let mut distinct: Vec<u32> = Vec::new();
-        let kinds = [general, compute, copy].map(|family| {
-            distinct.iter().position(|f| *f == family).unwrap_or_else(|| {
-                distinct.push(family);
-                distinct.len() - 1
-            })
-        });
-        Some((kinds, distinct))
-    }
-
-    pub fn new(
-        instance: Arc<Instance>,
-        physical: vk::PhysicalDevice,
-        abilities: Abilities,
-        asked: &DeviceOptions,
-    ) -> Result<Arc<Self>> {
-        /// Queues of a family that are used at the same time.
-        const QUEUES: u32 = 4;
-        const TEXEL: vk::Extent3D = vk::Extent3D { width: 1, height: 1, depth: 1 };
-        let functions = &instance.instance;
-        // SAFETY: the pointers in the structures live until after each call,
-        // and only features and extensions the device has are asked for.
-        unsafe {
-            let properties = functions.get_physical_device_queue_family_properties(physical);
-            let (kinds, families) = Self::choose_families(&properties)
-                .ok_or_else(|| Error::Unavailable("the device has no queue for graphics and compute".to_owned()))?;
-            let priorities = [1.0; QUEUES as usize];
-            let count = |family: u32| properties[family as usize].queue_count.min(QUEUES);
-            let queues: Vec<_> = families
-                .iter()
-                .map(|family| {
-                    vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(*family)
-                        .queue_priorities(&priorities[..count(*family) as usize])
-                })
-                .collect();
-            let device = Features::used(&abilities).open(functions, physical, &abilities, &queues)?;
-            let families = families.iter().map(|family| Family {
-                index: *family,
-                queues: (0..count(*family))
-                    .map(|i| Arc::new(Mutex::new(device.get_device_queue(*family, i))))
-                    .collect(),
-                next: AtomicUsize::new(0),
-                copies_texels: properties[*family as usize].min_image_transfer_granularity == TEXEL,
-            });
-            let families: Vec<_> = families.collect();
-            // From here on dropping the context cleans up.
-            let mut context = Self {
-                physical,
-                layout: vk::PipelineLayout::null(),
-                set: vk::DescriptorSet::null(),
-                pool: vk::DescriptorPool::null(),
-                set_layout: vk::DescriptorSetLayout::null(),
-                allocator: Mutex::new(None),
-                supply: Supply::new(Format::SPIRV(abilities.options.clone()), asked),
-                memory_block: asked.memory_block.clamp(4 << 20, 256 << 20).next_multiple_of(4 << 20),
-                slots: Mutex::new(abilities.descriptors.map(Slots::new)),
-                images: RwLock::default(),
-                lost: AtomicBool::new(false),
-                kinds,
-                sharing: families.iter().map(|f| f.index).collect(),
-                families,
-                device,
-                abilities,
-                instance,
-            };
-            context.fill()?;
-            Ok(Arc::new(context))
-        }
-    }
-
-    /// Descriptors change while work runs that uses others of the set.
-    const BINDING_FLAGS: [vk::DescriptorBindingFlags; 3] = [vk::DescriptorBindingFlags::from_raw(
-        vk::DescriptorBindingFlags::PARTIALLY_BOUND.as_raw()
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_raw()
-            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING.as_raw(),
-    ); 3];
-
-    /// As many descriptors as one set can have on this device, up to `counts`.
-    fn supported_descriptors(&self, types: [(u32, vk::DescriptorType); 3], mut counts: [u32; 3]) -> [u32; 3] {
-        let flags = Self::BINDING_FLAGS;
-        loop {
-            let bindings = Self::bindings(types, counts);
-            let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-            let info = vk::DescriptorSetLayoutCreateInfo::default()
-                .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-                .bindings(&bindings)
-                .push_next(&mut flags);
-            let mut support = vk::DescriptorSetLayoutSupport::default();
-            // SAFETY: the structures live until after the call.
-            unsafe { self.device.get_descriptor_set_layout_support(&info, &mut support) };
-            if support.supported == vk::TRUE || counts.iter().all(|count| *count <= 1) {
-                return counts;
-            }
-            counts = counts.map(|count| (count / 2).max(1));
-        }
-    }
-
-    fn bindings(
-        types: [(u32, vk::DescriptorType); 3],
-        counts: [u32; 3],
-    ) -> [vk::DescriptorSetLayoutBinding<'static>; 3] {
-        std::array::from_fn(|i| {
-            let (binding, ty) = types[i];
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(binding)
-                .descriptor_type(ty)
-                .descriptor_count(counts[i])
-                .stage_flags(Self::STAGES)
-        })
-    }
-
-    /// Makes what every program and texture uses.
-    ///
-    /// # Safety
-    ///
-    /// To be called once, by `new`.
-    unsafe fn fill(&mut self) -> Result<()> {
-        let types = [
-            (SPIRVWriter::TEXTURES, vk::DescriptorType::SAMPLED_IMAGE),
-            (SPIRVWriter::SAMPLERS, vk::DescriptorType::SAMPLER),
-            (SPIRVWriter::STORAGE, vk::DescriptorType::STORAGE_IMAGE),
-        ];
-        let counts = self.supported_descriptors(types, self.abilities.descriptors);
-        self.slots = Mutex::new(counts.map(Slots::new));
-        let bindings = Self::bindings(types, counts);
-        let flags = Self::BINDING_FLAGS;
-        let device = &self.device;
-        let sizes: Vec<_> = types
-            .iter()
-            .zip(counts)
-            .map(|((_, ty), count)| vk::DescriptorPoolSize { ty: *ty, descriptor_count: count })
-            .collect();
-        // SAFETY: the pointers in the structures live until after each call.
-        unsafe {
-            let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-            let info = vk::DescriptorSetLayoutCreateInfo::default()
-                .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-                .bindings(&bindings)
-                .push_next(&mut flags);
-            self.set_layout = device.create_descriptor_set_layout(&info, None).map_err(Self::error)?;
-            let info = vk::DescriptorPoolCreateInfo::default()
-                .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
-                .max_sets(1)
-                .pool_sizes(&sizes);
-            self.pool = device.create_descriptor_pool(&info, None).map_err(Self::error)?;
-            let layouts = [self.set_layout];
-            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts);
-            let sets = device.allocate_descriptor_sets(&info).map_err(Self::error)?;
-            self.set = sets.first().copied().ok_or_else(|| Self::failed("no descriptor set"))?;
-            let range = vk::PushConstantRange {
-                stage_flags: Self::STAGES,
-                offset: 0,
-                size: self.abilities.options.push_constants,
-            };
-            let ranges = [range];
-            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges);
-            self.layout = device.create_pipeline_layout(&info, None).map_err(Self::error)?;
-        }
-        let first = Self::FIRST_BLOCK.min(self.memory_block);
-        // Each block is twice as large as the one before. Memory of the host is
-        // used for less, so its blocks stay smaller.
-        let most_of_host = (self.memory_block / 4).next_multiple_of(4 << 20).max(first);
-        let sizes = Sizes { first, most: self.memory_block, most_of_host };
-        // SAFETY: the instance and the device are alive.
-        self.allocator = Mutex::new(Some(unsafe { Allocator::new(&self.instance.instance, self.physical, sizes) }));
-        Ok(())
-    }
-
-    fn family(&self, kind: QueueKind) -> &Family {
-        let kind = match kind {
-            QueueKind::General => 0,
-            QueueKind::Compute => 1,
-            QueueKind::Copy => 2,
-        };
-        &self.families[self.kinds[kind]]
-    }
-
-    /// The number of the family whose queues do work of a kind.
-    #[cfg(feature = "surface")]
-    pub fn family_index(&self, kind: QueueKind) -> u32 {
-        self.family(kind).index
-    }
-
-    /// A queue for work of a kind, and the number of its family.
-    pub fn queue(&self, kind: QueueKind) -> (Arc<Mutex<vk::Queue>>, u32) {
-        let family = self.family(kind);
-        let next = family.next.fetch_add(1, Ordering::Relaxed);
-        (family.queues[next % family.queues.len()].clone(), family.index)
-    }
-
-    /// Whether work of the general kind is all that queues of a family do.
-    pub fn is_general(&self, family: u32) -> bool {
-        self.families[self.kinds[0]].index == family
-    }
-
-    /// Whether queues of a family run kernels.
-    pub fn computes(&self, family: u32) -> bool {
-        self.is_general(family) || self.families[self.kinds[1]].index == family
-    }
-
-    /// Whether queues of a family copy any part of a texture.
-    pub fn copies_texels(&self, family: u32) -> bool {
-        self.families.iter().any(|f| f.index == family && f.copies_texels)
-    }
-
+    /// Memory for a buffer or an image.
     pub fn allocate(&self, requirements: vk::MemoryRequirements, purpose: Purpose, resident: Resident) -> Result<Part> {
         let mut allocator = Lock::get(&self.allocator);
         let allocator = allocator.as_mut().ok_or_else(|| Self::failed("the device is closed"))?;
-        // In a block, something large would leave most of the rest to nobody.
-        let is_own = requirements.size > self.memory_block / 2;
         // SAFETY: the resident was made with this device.
-        let result = unsafe {
-            match allocator.allocate(&self.device, requirements, purpose, resident, is_own) {
-                // There may be room for this, but not for a whole new block.
-                // Nor may others go without what is kept for later.
-                Err(Failure::OutOfMemory) if allocator.trim(&self.device) || !is_own => {
-                    allocator.allocate(&self.device, requirements, purpose, resident, true)
-                }
-                result => result,
-            }
-        };
+        let result = unsafe { allocator.allocate(&self.device, requirements, purpose, resident) };
         result.map_err(|failure| match failure {
             Failure::OutOfMemory => Error::OutOfMemory { bytes: requirements.size },
             Failure::NoSuchMemory => Self::failed("the device has no memory of the kind that is needed"),
@@ -343,34 +172,7 @@ impl Context {
         })
     }
 
-    /// The device's own memory. Without the driver's word on what is left, all
-    /// is that this program does not hold.
-    pub fn memory(&self) -> MemoryStatus {
-        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
-        if self.abilities.extensions.contains(Abilities::BUDGET) {
-            properties = properties.push_next(&mut budget);
-        }
-        // SAFETY: the structures live until after the call, and the device
-        // knows both.
-        unsafe { self.instance.instance.get_physical_device_memory_properties2(self.physical, &mut properties) };
-        let heaps = properties.memory_properties;
-        let own = |i: &usize| heaps.memory_heaps[*i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-        let own: Vec<usize> = (0..heaps.memory_heap_count as usize).filter(own).collect();
-        let total = own.iter().map(|i| heaps.memory_heaps[*i].size).sum();
-        let available = if self.abilities.extensions.contains(Abilities::BUDGET) {
-            // (Some drivers allow more than they have.)
-            let budget_of = |i: &usize| budget.heap_budget[*i].min(heaps.memory_heaps[*i].size);
-            own.iter().map(|i| budget_of(i).saturating_sub(budget.heap_usage[*i])).sum()
-        } else {
-            // (With the blocks of the host's memory, which are few and not told
-            // apart.)
-            let held = Lock::get(&self.allocator).as_ref().map_or(0, Allocator::capacity);
-            total - held.min(total)
-        };
-        MemoryStatus { total, available }
-    }
-
+    /// Gives back what [`allocate`](Self::allocate) gave.
     pub fn free(&self, part: Part) {
         if let Some(allocator) = Lock::get(&self.allocator).as_mut() {
             // SAFETY: whoever held the memory does not use it any more.
@@ -404,41 +206,45 @@ impl Context {
         }
     }
 
+    /// The device's own memory. Without the driver's word on what is left, all
+    /// is that this program does not hold.
+    pub fn memory(&self) -> MemoryStatus {
+        let has_budget = self.abilities.extensions.has(Extensions::BUDGET);
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
+        if has_budget {
+            properties = properties.push_next(&mut budget);
+        }
+        // SAFETY: the structures live until after the call, and the device
+        // knows both.
+        unsafe { self.instance.instance.get_physical_device_memory_properties2(self.physical, &mut properties) };
+        let heaps = properties.memory_properties;
+        let own = |i: &usize| heaps.memory_heaps[*i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let own: Vec<usize> = (0..heaps.memory_heap_count as usize).filter(own).collect();
+        let total = own.iter().map(|i| heaps.memory_heaps[*i].size).sum();
+        let available = if has_budget {
+            // (Some drivers allow more than they have.)
+            let budget_of = |i: &usize| budget.heap_budget[*i].min(heaps.memory_heaps[*i].size);
+            own.iter().map(|i| budget_of(i).saturating_sub(budget.heap_usage[*i])).sum()
+        } else {
+            // (With the blocks of the host's memory, which are few and not told
+            // apart.)
+            let held = Lock::get(&self.allocator).as_ref().map_or(0, Allocator::capacity);
+            total - held.min(total)
+        };
+        MemoryStatus { total, available }
+    }
+
     /// Puts an image into the descriptor set and gives its number there.
     pub fn bind_image(&self, binding: u32, view: vk::ImageView, layout: vk::ImageLayout) -> Result<u32> {
-        let ty = if binding == SPIRVWriter::STORAGE {
-            vk::DescriptorType::STORAGE_IMAGE
-        } else {
-            vk::DescriptorType::SAMPLED_IMAGE
-        };
         let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(layout);
-        self.bind(binding, ty, info)
+        self.descriptors.bind(&self.device, binding, info)
     }
 
+    /// Puts a sampler into the descriptor set and gives its number there.
     pub fn bind_sampler(&self, sampler: vk::Sampler) -> Result<u32> {
         let info = vk::DescriptorImageInfo::default().sampler(sampler);
-        self.bind(SPIRVWriter::SAMPLERS, vk::DescriptorType::SAMPLER, info)
-    }
-
-    fn bind(&self, binding: u32, ty: vk::DescriptorType, info: vk::DescriptorImageInfo) -> Result<u32> {
-        let mut slots = Lock::get(&self.slots);
-        // (Finished work may still hold some, which the frontend lets go of.)
-        let slot = slots[binding as usize].take().ok_or(Error::OutOfMemory { bytes: 0 })?;
-        let infos = [info];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(binding)
-            .dst_array_element(slot)
-            .descriptor_type(ty)
-            .image_info(&infos);
-        // SAFETY: the bindings may be updated while the set is in use, and no
-        // work uses this descriptor.
-        unsafe { self.device.update_descriptor_sets(&[write], &[]) };
-        Ok(slot)
-    }
-
-    pub fn unbind(&self, binding: u32, slot: u32) {
-        Lock::get(&self.slots)[binding as usize].give(slot);
+        self.descriptors.bind(&self.device, SPIRVWriter::SAMPLERS, info)
     }
 }
 
@@ -447,13 +253,14 @@ impl Drop for Context {
         // SAFETY: everything made with the device keeps the context, so
         // nothing else is left. Null handles are ignored.
         unsafe {
+            // (Which waits for the fences of what windows showed, too.)
             let _ = self.device.device_wait_idle();
+            Lock::get(&self.late).drain(..).for_each(|fence| self.device.destroy_fence(fence, None));
             if let Some(allocator) = Lock::get(&self.allocator).take() {
                 allocator.close(&self.device);
             }
             self.device.destroy_pipeline_layout(self.layout, None);
-            self.device.destroy_descriptor_pool(self.pool, None);
-            self.device.destroy_descriptor_set_layout(self.set_layout, None);
+            self.descriptors.destroy(&self.device);
             self.device.destroy_device(None);
         }
     }

@@ -2,73 +2,6 @@
 
 use crate::texture::Texture;
 
-/// What a target holds when a pass starts.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum Load<T> {
-    /// This colour or depth in every pixel.
-    Clear(T),
-    /// What it held before.
-    Keep,
-}
-
-/// What becomes of a target after a pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Store {
-    /// It holds what was drawn.
-    #[default]
-    Keep,
-    /// Nobody needs it any more, and what it holds is undefined. GPUs that draw in tiles, as those of
-    /// Apple and of phones do, then never write it to memory.
-    Discard,
-}
-
-/// A level and layer of a texture that a pass draws to.
-#[derive(Clone, Copy, Debug)]
-pub struct ColorTarget<'a> {
-    /// The texture.
-    pub texture: &'a Texture,
-    /// The mip level.
-    pub level: u32,
-    /// The layer, or the side of a cube.
-    pub layer: u32,
-    /// What it holds when the pass starts.
-    pub load: Load<[f32; 4]>,
-    /// Gets the average of each pixel's samples after the pass.
-    pub resolve: Option<&'a Texture>,
-    /// What becomes of the texture itself after the pass.
-    pub store: Store,
-}
-
-impl<'a> ColorTarget<'a> {
-    /// The first level and layer of a texture.
-    pub const fn new(texture: &'a Texture, load: Load<[f32; 4]>) -> Self {
-        Self { texture, level: 0, layer: 0, load, resolve: None, store: Store::Keep }
-    }
-
-    /// Another mip level.
-    pub const fn level(self, level: u32) -> Self {
-        Self { level, ..self }
-    }
-
-    /// Another layer, or side of a cube.
-    pub const fn layer(self, layer: u32) -> Self {
-        Self { layer, ..self }
-    }
-
-    /// Averages the samples of each pixel into `texture` after the pass.
-    pub const fn resolve(self, texture: &'a Texture) -> Self {
-        Self { resolve: Some(texture), ..self }
-    }
-
-    /// Says that nobody needs the texture itself after the pass, as when its samples were
-    /// averaged into another one.
-    pub const fn discard(self) -> Self {
-        Self { store: Store::Discard, ..self }
-    }
-}
-
 /// What a pass draws to.
 #[derive(Clone, Default, Debug)]
 pub struct Targets<'a> {
@@ -116,4 +49,71 @@ impl<'a> Targets<'a> {
         let colors = self.colors.iter().flat_map(|c| std::iter::once(c.texture).chain(c.resolve));
         colors.chain(self.depth.map(|(texture, _)| texture))
     }
+}
+
+/// A level and layer of a texture that a pass draws to.
+#[derive(Clone, Copy, Debug)]
+pub struct ColorTarget<'a> {
+    /// The texture.
+    pub texture: &'a Texture,
+    /// The mip level.
+    pub level: u32,
+    /// The layer, or the side of a cube.
+    pub layer: u32,
+    /// What it holds when the pass starts.
+    pub load: Load<[f32; 4]>,
+    /// Gets the average of each pixel's samples after the pass.
+    pub resolve: Option<&'a Texture>,
+    /// What becomes of the texture itself after the pass.
+    pub store: Store,
+}
+
+impl<'a> ColorTarget<'a> {
+    /// The first level and layer of a texture.
+    pub const fn new(texture: &'a Texture, load: Load<[f32; 4]>) -> Self {
+        Self { texture, level: 0, layer: 0, load, resolve: None, store: Store::Keep }
+    }
+
+    /// Another mip level.
+    pub const fn level(self, level: u32) -> Self {
+        Self { level, ..self }
+    }
+
+    /// Another layer, or side of a cube.
+    pub const fn layer(self, layer: u32) -> Self {
+        Self { layer, ..self }
+    }
+
+    /// Averages the samples of each pixel into `texture` after the pass.
+    pub const fn resolve(self, texture: &'a Texture) -> Self {
+        Self { resolve: Some(texture), ..self }
+    }
+
+    /// Says that nobody needs the texture itself after the pass, as when its samples were
+    /// averaged into another one.
+    pub const fn discard(self) -> Self {
+        Self { store: Store::Discard, ..self }
+    }
+}
+
+/// What a target holds when a pass starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Load<T> {
+    /// This colour or depth in every pixel.
+    Clear(T),
+    /// What it held before.
+    Keep,
+}
+
+/// What becomes of a target after a pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Store {
+    /// It holds what was drawn.
+    #[default]
+    Keep,
+    /// Nobody needs it any more, and what it holds is undefined. GPUs that draw in tiles, as those of
+    /// Apple and of phones do, then never write it to memory.
+    Discard,
 }

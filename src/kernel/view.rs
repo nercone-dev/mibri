@@ -1,40 +1,9 @@
-//! Slices of memory.
+//! Slices of memory, and what indexes them.
 
-use super::{Element, Expr, Flow, IntoValue, KernelType, PlaceBase, PlaceRoot, Variable};
-use crate::ir::{Access, Address, BinaryOp, Builder, Constant, LocalID, Root, Scalar, SharedID, ValueID};
+use super::place::PlaceBase;
+use super::{Element, Expr, Flow, IntoValue, KernelType, PlaceRoot, Variable};
+use crate::ir::{Access, Address, BinaryOp, Builder, CompareOp, LocalID, Root, Scalar, SharedID, ValueID};
 use std::marker::PhantomData;
-
-/// What can index a buffer or array: a `u32` of the kernel or a constant.
-pub trait IntoIndex {
-    /// The index as a value of the kernel.
-    fn into_index(self) -> Expr<u32>;
-}
-
-impl IntoIndex for Expr<u32> {
-    fn into_index(self) -> Expr<u32> {
-        self
-    }
-}
-
-macro_rules! constant_index {
-    ($($type:ty),*) => {
-        $(
-            impl IntoIndex for $type {
-                fn into_index(self) -> Expr<u32> {
-                    match u32::try_from(self) {
-                        Ok(index) => index.constant(),
-                        Err(_) => {
-                            Builder::with(|b| b.error(format!("the constant index {self} is out of range")));
-                            0u32.constant()
-                        }
-                    }
-                }
-            }
-        )*
-    };
-}
-
-constant_index!(u32, i32, usize);
 
 /// Consecutive elements inside a kernel: a buffer, a part of one, an array
 /// shared by a workgroup or an array of the invocation.
@@ -56,13 +25,6 @@ impl<T> std::fmt::Debug for View<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("View").field("root", &self.root).field("length", &self.length).finish_non_exhaustive()
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum ViewRoot {
-    Buffer(Root),
-    Shared(SharedID),
-    Local(LocalID, u32),
 }
 
 impl<T> Clone for View<T> {
@@ -101,16 +63,13 @@ impl<T: KernelType> View<T> {
         })
     }
 
-    /// An array of the invocation, whose elements are zero.
+    /// An array of the invocation, whose elements are zero. [`Flow::array`] makes one
+    /// with other values.
     pub fn private(length: u32) -> Self {
         const { assert!(T::PLAIN, "textures and samplers need a value: use `Flow::array`") };
         let array = Self::unfilled(length);
-        let zeros: Vec<_> = T::leaf_list()
-            .iter()
-            .map(|leaf| Builder::with(|b| b.constant(Constant { scalar: leaf.scalar, bits: 0 })))
-            .collect();
         // SAFETY: the type is plain.
-        array.fill(length, unsafe { T::from_leaves(&zeros) });
+        array.fill(length, unsafe { Flow::zero::<T>() });
         array
     }
 
@@ -136,7 +95,7 @@ impl<T: KernelType> View<T> {
 
     /// Whether there are no elements.
     pub fn is_empty(self) -> Expr<bool> {
-        self.len().compare(crate::ir::CompareOp::Eq, 0)
+        self.len().compare(CompareOp::Eq, 0)
     }
 
     /// The element at `index`: what `view[index]` means in a kernel. Outside of a buffer it reads as zero and is
@@ -206,3 +165,45 @@ impl<T: KernelType> View<T> {
         Self { start: Some(start.id()), length: length.id(), ..self }
     }
 }
+
+/// What the elements of a view are in.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ViewRoot {
+    Buffer(Root),
+    /// The first of the arrays, one for each leaf.
+    Shared(SharedID),
+    /// The same, and the block they were declared in.
+    Local(LocalID, u32),
+}
+
+/// What can index a buffer or array: a `u32` of the kernel or a constant.
+pub trait IntoIndex {
+    /// The index as a value of the kernel.
+    fn into_index(self) -> Expr<u32>;
+}
+
+impl IntoIndex for Expr<u32> {
+    fn into_index(self) -> Expr<u32> {
+        self
+    }
+}
+
+macro_rules! constant_index {
+    ($($type:ty),*) => {
+        $(
+            impl IntoIndex for $type {
+                fn into_index(self) -> Expr<u32> {
+                    match u32::try_from(self) {
+                        Ok(index) => index.constant(),
+                        Err(_) => {
+                            Builder::with(|b| b.error(format!("the constant index {self} is out of range")));
+                            0u32.constant()
+                        }
+                    }
+                }
+            }
+        )*
+    };
+}
+
+constant_index!(u32, i32, usize);

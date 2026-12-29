@@ -1,9 +1,10 @@
-//! What the source of precompiled kernels is made of: values of a whole
-//! subgroup, and the ways its lanes reach memory.
+//! What the source of precompiled kernels is made of: [`Lanes`], a value of a whole subgroup, and
+//! how lanes reach [`Memory`].
 //!
-//! Everything is inlined into the kernel, whose compiler turns the loops over
-//! lanes into vectors. A row of `bool` is a mask: all bits of a lane are equal.
+//! The source has all of this in scope and calls it by these names. Everything is inlined into the
+//! kernel, whose compiler turns the loops over lanes into vectors.
 
+mod atomics;
 mod memory;
 mod tiles;
 
@@ -15,7 +16,8 @@ pub use crate::compile::processor::scalar::{
     Anywhere, Convert, Element, Flag, Float, Half, Integer, Number, Reinterpret, Word,
 };
 pub use crate::ir::{Scalar, Tile, TileShape, TileUse};
-pub use memory::{Atomic, Memory};
+pub use atomics::Atomic;
+pub use memory::Memory;
 use std::array::from_fn;
 pub use tiles::Tiles;
 
@@ -24,7 +26,7 @@ pub use tiles::Tiles;
 #[repr(transparent)]
 pub struct Lanes<T, const N: usize>(pub [T; N]);
 
-/// The lanes for which something is true, with all bits.
+/// The lanes for which something is true: they have all bits set, and the others none.
 pub type Mask<const N: usize> = Lanes<u32, N>;
 
 impl<T: Default, const N: usize> Default for Lanes<T, N> {

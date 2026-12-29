@@ -1,8 +1,34 @@
 //! Types and constants.
 
 use super::grammar::{Capability, Decoration, Op as Code, Scope, StorageClass};
-use super::{ID, SPIRVWriter, TypeKey, grammar};
+use super::{ID, SPIRVWriter, grammar};
 use crate::ir::*;
+
+/// What a type is, so that each is declared once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum TypeKey {
+    Void,
+    Scalar(Scalar),
+    /// An integer with a sign, which only the elements of matrices have.
+    Signed(Scalar),
+    Vector(Scalar, u32),
+    /// Elements, their number and, for memory with a layout, their size.
+    Array(ID, u32, u32),
+    /// Of descriptors.
+    RuntimeArray(ID),
+    /// Elements in memory and their size.
+    Elements(ID, u32),
+    Struct(ID),
+    /// Two words, as wide products give them.
+    WordPair,
+    Pointer(StorageClass, ID),
+    Image(TextureShape),
+    StorageImage,
+    SampledImage(TextureShape),
+    Sampler,
+    /// Elements, rows, columns and the use in a product.
+    Matrix(Scalar, u32, u32, u32),
+}
 
 impl<'a> SPIRVWriter<'a> {
     /// The type values of a scalar have; the sign of integers is not one.
@@ -149,13 +175,7 @@ impl<'a> SPIRVWriter<'a> {
         self.constant(Constant::float(held, value))
     }
 
-    pub(super) fn value(&self, id: ValueID) -> ID {
-        match self.values[id.0 as usize] {
-            Some(value) => value,
-            None => unreachable!("the validator checked that values are computed before they are used"),
-        }
-    }
-
+    /// The zero of a type.
     pub(super) fn null(&mut self, ty: ID) -> ID {
         if let Some(null) = self.nulls.get(&ty) {
             return *null;

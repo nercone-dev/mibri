@@ -7,16 +7,17 @@ mod program;
 mod queue;
 #[cfg(feature = "surface")]
 mod surface;
+mod table;
 mod texture;
 
-use super::{Allocation, Backend, Program, QueueObject, SamplerObject, TextureObject};
+#[cfg(feature = "surface")]
+use super::SurfaceObject;
+use super::{Allocation, Backend, PipelineState, Program, QueueObject, SamplerObject, Supply, TextureObject};
 use crate::buffer::MemoryLocation;
 use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions, QueueKind};
-use crate::engine::Supply;
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
 use crate::precompile::Profile;
-use crate::render::PipelineState;
 use crate::system::MemoryStatus;
 use crate::texture::{SamplerDescriptor, TextureDescriptor};
 use context::Context;
@@ -31,8 +32,10 @@ use queue::MetalQueue;
 use std::any::Any;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
-use texture::{MetalSampler, MetalTexture, Table};
+use table::Table;
+use texture::{MetalSampler, MetalTexture};
 
+/// An object of Metal's that has this interface.
 type Object<T> = Retained<ProtocolObject<T>>;
 
 pub struct MetalBackend {
@@ -45,6 +48,34 @@ impl MetalBackend {
     /// The most textures and samplers that can exist at a time.
     const TEXTURES: u32 = 1 << 18;
     const SAMPLERS: u32 = 2048;
+
+    pub fn list() -> Vec<DeviceInfo> {
+        autoreleasepool(|_| {
+            let devices = Self::devices();
+            let devices = devices.iter().enumerate().filter(|(_, device)| Self::is_supported(device));
+            devices.map(|(index, device)| Self::describe(index, device)).collect()
+        })
+    }
+
+    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
+        autoreleasepool(|_| -> Result<Arc<dyn Backend>> {
+            let device = Self::devices().into_iter().nth(index).filter(|device| Self::is_supported(device));
+            let device = device.ok_or_else(|| Error::Unavailable(format!("there is no Metal device {index}")))?;
+            let Profile { target, format, .. } = Profile::metal(Self::has_tensors(&device));
+            let target = Target { checked, ..target };
+            let info = Self::describe(index, &device);
+            let samplers = device.maxArgumentBufferSamplerCount().min(Self::SAMPLERS as usize) as u32;
+            let context = Context {
+                textures: Table::new(&device, Self::TEXTURES)?,
+                samplers: Table::new(&device, samplers)?,
+                transfer_kernels: OnceLock::new(),
+                listener: MTLSharedEventListener::new(),
+                supply: Supply::new(format, options),
+                device,
+            };
+            Ok(Arc::new(Self { context: Arc::new(context), info, target }))
+        })
+    }
 
     fn devices() -> Vec<Object<dyn MTLDevice>> {
         #[cfg(target_os = "macos")]
@@ -95,34 +126,6 @@ impl MetalBackend {
             float32_filter: device.supports32BitFloatFiltering(),
             indirect_draws: true,
         }
-    }
-
-    pub fn list() -> Vec<DeviceInfo> {
-        autoreleasepool(|_| {
-            let devices = Self::devices();
-            let devices = devices.iter().enumerate().filter(|(_, device)| Self::is_supported(device));
-            devices.map(|(index, device)| Self::describe(index, device)).collect()
-        })
-    }
-
-    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
-        autoreleasepool(|_| -> Result<Arc<dyn Backend>> {
-            let device = Self::devices().into_iter().nth(index).filter(|device| Self::is_supported(device));
-            let device = device.ok_or_else(|| Error::Unavailable(format!("there is no Metal device {index}")))?;
-            let Profile { target, format, .. } = Profile::metal(Self::has_tensors(&device));
-            let target = Target { checked, ..target };
-            let info = Self::describe(index, &device);
-            let samplers = device.maxArgumentBufferSamplerCount().min(Self::SAMPLERS as usize) as u32;
-            let context = Context {
-                textures: Table::new(&device, Self::TEXTURES)?,
-                samplers: Table::new(&device, samplers)?,
-                tools: OnceLock::new(),
-                listener: MTLSharedEventListener::new(),
-                supply: Supply::new(format, options),
-                device,
-            };
-            Ok(Arc::new(Self { context: Arc::new(context), info, target }))
-        })
     }
 }
 
@@ -190,7 +193,7 @@ impl Backend for MetalBackend {
         &self,
         _display: raw_window_handle::RawDisplayHandle,
         window: raw_window_handle::RawWindowHandle,
-    ) -> Result<Box<dyn super::SurfaceObject>> {
+    ) -> Result<Box<dyn SurfaceObject>> {
         // SAFETY: passed on to the caller.
         Ok(Box::new(unsafe { surface::MetalSurface::new(&self.context.device, window) }?))
     }

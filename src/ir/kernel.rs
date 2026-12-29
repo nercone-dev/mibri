@@ -1,63 +1,149 @@
 //! A kernel and what it declares.
 
-use super::builder::TileShape;
-use super::operation::{Op, TextureShape};
-use super::scalar::{Constant, Scalar};
-use super::statement::{Statement, TileUse};
-use super::{Block, LocalID, ValueID};
+use super::*;
 use std::hash::{Hash, Hasher};
 
-/// A variable or array private to an invocation. Variables are zero at the
-/// start, the contents of arrays undefined.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Local {
-    pub scalar: Scalar,
-    /// `None` for a plain variable.
-    pub length: Option<u32>,
+/// A function to compile: a compute kernel or a shader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kernel {
+    pub name: String,
+    pub stage: Stage,
+    pub workgroup: [u32; 3],
+    pub parameters: Vec<Parameter>,
+    /// Bytes of the argument block, a multiple of 16.
+    pub argument_size: u32,
+    /// The type of every value.
+    pub values: Vec<Scalar>,
+    pub locals: Vec<Local>,
+    pub shared: Vec<Shared>,
+    pub tiles: Vec<Tile>,
+    pub interface: Interface,
+    /// Whether lanes or invocations work together, which they can only do if
+    /// all of them take part.
+    pub collective: bool,
+    pub body: Block,
 }
 
-/// An array shared by a workgroup. Its contents are undefined at the start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Shared {
-    pub scalar: Scalar,
-    pub length: u32,
-}
+impl Kernel {
+    /// Bytes at the start of every argument block, as `U32`: the size of the
+    /// dispatch in invocations (three), whether the device reads it from
+    /// memory, the first workgroup of this part of the dispatch (three), and
+    /// one that is not used.
+    pub const HEADER: u32 = 32;
+    /// Where the header says whether the device reads the size from memory.
+    pub const IS_INDIRECT: u32 = 12;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Tile {
-    /// The product it belongs to.
-    pub shape: TileShape,
-    pub role: TileUse,
-}
-
-impl Tile {
-    pub const fn scalar(&self) -> Scalar {
-        match self.role {
-            TileUse::A => self.shape.a,
-            TileUse::B => self.shape.b,
-            TileUse::Accumulator => self.shape.accumulator,
-        }
+    /// Where the header has the size of the dispatch along an axis.
+    pub const fn dispatch_size(axis: u8) -> u32 {
+        axis as u32 * 4
     }
 
-    pub const fn rows(&self) -> u32 {
-        match self.role {
-            TileUse::A | TileUse::Accumulator => self.shape.rows,
-            TileUse::B => self.shape.inner,
-        }
+    /// Where the header has the first workgroup of this part of the dispatch along an axis.
+    pub const fn first_group(axis: u8) -> u32 {
+        16 + axis as u32 * 4
     }
 
-    pub const fn columns(&self) -> u32 {
-        match self.role {
-            TileUse::A => self.shape.inner,
-            TileUse::B | TileUse::Accumulator => self.shape.columns,
-        }
+    pub fn scalar(&self, value: ValueID) -> Scalar {
+        self.values[value.0 as usize]
+    }
+
+    /// Whether any statement satisfies `test`.
+    pub fn contains(&self, test: &dyn Fn(&Statement) -> bool) -> bool {
+        self.body.iter().any(|s| s.contains(test))
+    }
+
+    /// Whether any operation satisfies `test`.
+    pub fn uses(&self, test: &dyn Fn(&Op) -> bool) -> bool {
+        self.contains(&|s| matches!(s, Statement::Let(_, op) if test(op)))
+    }
+
+    /// Whether no invocation can tell which others are in its workgroup or subgroup.
+    pub fn is_independent(&self) -> bool {
+        let is_together = |s: &Statement| match s {
+            Statement::Barrier | Statement::StoreShared { .. } => true,
+            Statement::Let(_, Op::LoadShared { .. }) => true,
+            Statement::Let(_, Op::Builtin(builtin)) => builtin.is_about_subgroups(),
+            other => other.is_collective(),
+        };
+        self.stage == Stage::Compute
+            && !self.collective
+            && self.shared.is_empty()
+            && self.tiles.is_empty()
+            && !self.contains(&is_together)
+    }
+
+    /// The constant a value is, by value index.
+    pub fn constants(&self) -> Vec<Option<Constant>> {
+        let mut constants = vec![None; self.values.len()];
+        Statement::walk(&self.body, &mut |statement| {
+            if let Statement::Let(id, Op::Constant(constant)) = statement {
+                constants[id.0 as usize] = Some(*constant);
+            }
+        });
+        constants
+    }
+
+    /// Where each shared array starts in the memory of a workgroup, for targets that lay it out
+    /// themselves.
+    pub fn shared_offsets(&self) -> Vec<u32> {
+        let mut end = 0;
+        let offsets = self.shared.iter().map(|array| {
+            let start = end;
+            end += (array.length * array.scalar.size()).next_multiple_of(16);
+            start
+        });
+        offsets.collect()
+    }
+
+    /// Bytes of shared memory a workgroup needs.
+    pub fn shared_size(&self) -> u64 {
+        self.shared_size_with(&Scalar::size)
+    }
+
+    /// The same where elements take as many bytes as `size` says.
+    pub fn shared_size_with(&self, size: &dyn Fn(Scalar) -> u32) -> u64 {
+        self.shared.iter().map(|s| (s.length as u64 * size(s.scalar) as u64).next_multiple_of(16)).sum()
+    }
+
+    /// Bytes of the private arrays of an invocation.
+    pub fn private_size(&self) -> u64 {
+        self.locals.iter().filter_map(|l| Some(l.length? as u64 * l.scalar.size().max(4) as u64)).sum()
     }
 }
 
+/// The name does not count: it changes nothing.
+impl Hash for Kernel {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            name: _,
+            stage,
+            workgroup: [x, y, z],
+            parameters,
+            argument_size,
+            values,
+            locals,
+            shared,
+            tiles,
+            interface,
+            collective,
+            body,
+        } = self;
+        // (Not as an array: numbers in a row are hashed as the machine holds them.)
+        (stage, x, y, z, argument_size, collective).hash(state);
+        (parameters, values, locals, shared, tiles, interface, body).hash(state);
+    }
+}
+
+/// What a kernel is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Access {
-    Read,
-    ReadWrite,
+#[non_exhaustive]
+pub enum Stage {
+    /// Computing: `#[kernel]`.
+    Compute,
+    /// The corners of triangles: `#[vertex]`.
+    Vertex,
+    /// The pixels of triangles: `#[fragment]`.
+    Fragment,
 }
 
 /// One entry of the argument block.
@@ -102,6 +188,15 @@ impl Parameter {
     }
 }
 
+/// What a kernel does with a resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Access {
+    /// It only reads.
+    Read,
+    /// It also writes, or may do so.
+    ReadWrite,
+}
+
 /// What a handle leads to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HandleKind {
@@ -111,18 +206,20 @@ pub enum HandleKind {
     Sampler,
 }
 
+/// A variable or array private to an invocation. Variables are zero at the
+/// start, the contents of arrays undefined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Stage {
-    Compute,
-    Vertex,
-    Fragment,
+pub struct Local {
+    pub scalar: Scalar,
+    /// `None` for a plain variable.
+    pub length: Option<u32>,
 }
 
-/// How a value travels from the vertex to the fragment shader: floats are
-/// interpolated with perspective, other types are taken from the first vertex.
+/// An array shared by a workgroup. Its contents are undefined at the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Varying {
+pub struct Shared {
     pub scalar: Scalar,
+    pub length: u32,
 }
 
 /// Inputs and outputs of the rendering stages. All of them are locals that are
@@ -152,116 +249,9 @@ impl Interface {
     }
 }
 
-/// A compiled-to-be function: a compute kernel or a shader.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Kernel {
-    pub name: String,
-    pub stage: Stage,
-    pub workgroup: [u32; 3],
-    pub parameters: Vec<Parameter>,
-    /// Bytes of the argument block, a multiple of 16.
-    pub argument_size: u32,
-    /// The type of every value.
-    pub values: Vec<Scalar>,
-    pub locals: Vec<Local>,
-    pub shared: Vec<Shared>,
-    pub tiles: Vec<Tile>,
-    pub interface: Interface,
-    /// Whether lanes or invocations work together, which they can only do if
-    /// all of them take part.
-    pub collective: bool,
-    pub body: Block,
-}
-
-/// The name does not count: it changes nothing.
-impl Hash for Kernel {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let Self {
-            name: _,
-            stage,
-            workgroup: [x, y, z],
-            parameters,
-            argument_size,
-            values,
-            locals,
-            shared,
-            tiles,
-            interface,
-            collective,
-            body,
-        } = self;
-        // (Not as an array: numbers in a row are hashed as the machine holds them.)
-        (stage, x, y, z, argument_size, collective).hash(state);
-        (parameters, values, locals, shared, tiles, interface, body).hash(state);
-    }
-}
-
-impl Kernel {
-    /// Bytes at the start of every argument block, as `U32`: the size of the
-    /// dispatch in invocations (three), whether the device reads it from
-    /// memory, the first workgroup of this part of the dispatch (three), and
-    /// one that is not used.
-    pub const HEADER: u32 = 32;
-
-    pub fn scalar(&self, value: ValueID) -> Scalar {
-        self.values[value.0 as usize]
-    }
-
-    /// Whether any statement satisfies `test`.
-    pub fn contains(&self, test: &dyn Fn(&Statement) -> bool) -> bool {
-        self.body.iter().any(|s| s.contains(test))
-    }
-
-    /// Whether any operation satisfies `test`.
-    pub fn uses(&self, test: &dyn Fn(&Op) -> bool) -> bool {
-        self.contains(&|s| matches!(s, Statement::Let(_, op) if test(op)))
-    }
-
-    /// The constant a value is, by value index.
-    pub fn constants(&self) -> Vec<Option<Constant>> {
-        fn collect(block: &Block, out: &mut Vec<Option<Constant>>) {
-            for statement in block {
-                if let Statement::Let(id, Op::Constant(constant)) = statement {
-                    out[id.0 as usize] = Some(*constant);
-                }
-                statement.blocks().into_iter().flatten().for_each(|b| collect(b, out));
-            }
-        }
-        let mut out = vec![None; self.values.len()];
-        collect(&self.body, &mut out);
-        out
-    }
-
-    /// Whether the body assigns a value, by value index. (The optimizer leaves no numbers
-    /// without a value.)
-    pub fn assigned(&self) -> Vec<bool> {
-        fn collect(block: &Block, out: &mut Vec<bool>) {
-            for statement in block {
-                match statement {
-                    Statement::Let(id, _) | Statement::For { index: id, .. } => out[id.0 as usize] = true,
-                    Statement::Texture(ids, _) => ids.iter().for_each(|id| out[id.0 as usize] = true),
-                    _ => {}
-                }
-                statement.blocks().into_iter().flatten().for_each(|b| collect(b, out));
-            }
-        }
-        let mut out = vec![false; self.values.len()];
-        collect(&self.body, &mut out);
-        out
-    }
-
-    /// Bytes of shared memory a workgroup needs.
-    pub fn shared_size(&self) -> u64 {
-        self.shared_size_with(&Scalar::size)
-    }
-
-    /// The same where elements take as many bytes as `size` says.
-    pub fn shared_size_with(&self, size: &dyn Fn(Scalar) -> u32) -> u64 {
-        self.shared.iter().map(|s| (s.length as u64 * size(s.scalar) as u64).next_multiple_of(16)).sum()
-    }
-
-    /// Bytes of the private arrays of an invocation.
-    pub fn private_size(&self) -> u64 {
-        self.locals.iter().filter_map(|l| Some(l.length? as u64 * l.scalar.size().max(4) as u64)).sum()
-    }
+/// How a value travels from the vertex to the fragment shader: floats are
+/// interpolated with perspective, other types are taken from the first vertex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Varying {
+    pub scalar: Scalar,
 }

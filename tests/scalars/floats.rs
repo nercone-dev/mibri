@@ -131,19 +131,21 @@ fn f16_operations() {
     });
 }
 
+#[kernel]
+fn remainders<T: Float>(a: &[T], b: &[T], out: &mut [T]) {
+    let i = Global::id().x;
+    out[i] = a[i] % b[i];
+}
+
 /// The remainder of a division is a number of the same type, so it is exact.
 #[test]
 fn remainders_of_far_numbers() {
-    let mut state = 7u64;
-    let mut random = || {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        state >> 32
-    };
-    let mut singles: Vec<f32> = (0..20_000).map(|_| f32::from_bits(random() as u32)).collect();
+    let mut random = Random::new(7);
+    let mut singles: Vec<f32> = (0..20_000).map(|_| f32::from_bits((random.bits() >> 32) as u32)).collect();
     // Numbers of similar size, and some without full precision.
-    singles.extend((0..10_000).map(|_| (random() % 100_000) as f32 * 0.37));
-    singles.extend((0..2000).map(|_| f32::from_bits((random() % (1 << 23)) as u32)));
-    let doubles: Vec<f64> = (0..20_000).map(|_| f64::from_bits(random() << 32 | random())).collect();
+    singles.extend((0..10_000).map(|_| random.below(100_000) as f32 * 0.37));
+    singles.extend((0..2000).map(|_| f32::from_bits(random.below(1 << 23))));
+    let doubles: Vec<f64> = (0..20_000).map(|_| f64::from_bits(random.bits())).collect();
     fn halves<T: Copy>(values: &[T]) -> (Vec<T>, Vec<T>) {
         values.chunks(2).map(|pair| (pair[0], pair[1])).unzip()
     }

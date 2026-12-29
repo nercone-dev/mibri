@@ -1,10 +1,10 @@
 //! The device, and libraries of code for it.
 
 use super::Object;
-use super::texture::Table;
+use super::table::Table;
+use crate::backend::{DriverCode, Supply};
 use crate::compile::c::CWriter;
 use crate::device::BackendKind;
-use crate::engine::{DriverCode, Supply};
 use crate::error::{Error, Result};
 use crate::ir::Kernel;
 use dispatch2::DispatchData;
@@ -14,21 +14,12 @@ use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use std::sync::OnceLock;
 
-/// Kernels that commands other than dispatches are made of.
-pub(super) struct Tools {
-    /// Fills memory with words; Metal itself fills with bytes.
-    pub(super) fill: Object<dyn MTLComputePipelineState>,
-    /// Copies words.
-    pub(super) copy: Object<dyn MTLComputePipelineState>,
-    pub(super) copy_bytes: Object<dyn MTLComputePipelineState>,
-}
-
 /// What the parts of the backend share.
 pub(super) struct Context {
     pub(super) device: Object<dyn MTLDevice>,
     pub(super) textures: Table,
     pub(super) samplers: Table,
-    pub(super) tools: OnceLock<Tools>,
+    pub(super) transfer_kernels: OnceLock<TransferKernels>,
     /// Hears when queues are done with what others wait for.
     pub(super) listener: Retained<MTLSharedEventListener>,
     pub(super) supply: Supply,
@@ -46,21 +37,13 @@ impl Context {
     /// What a compiled library starts with.
     const LIBRARY: &[u8] = b"MTLB";
 
-    const TOOLS: &'static str = "#include <metal_stdlib>
+    const TRANSFER_KERNELS: &'static str = "#include <metal_stdlib>
 kernel void mibri_fill(device uint* to [[buffer(0)]], constant uint& value [[buffer(3)]],
                        uint i [[thread_position_in_grid]]) { to[i] = value; }
 kernel void mibri_copy(device uint* to [[buffer(0)]], const device uint* from [[buffer(3)]],
                        uint i [[thread_position_in_grid]]) { to[i] = from[i]; }
 kernel void mibri_copy_bytes(device uchar* to [[buffer(0)]], const device uchar* from [[buffer(3)]],
                              uint i [[thread_position_in_grid]]) { to[i] = from[i]; }";
-
-    pub(super) fn message(error: &NSError) -> String {
-        error.localizedDescription().to_string()
-    }
-
-    fn failure(name: &str, error: &NSError) -> Error {
-        Error::Compile { backend: BackendKind::Metal, kernel: name.to_owned(), message: Self::message(error) }
-    }
 
     fn library(&self, name: &str, source: &str, version: MTLLanguageVersion) -> Result<Object<dyn MTLLibrary>> {
         let options = MTLCompileOptions::new();
@@ -110,19 +93,38 @@ kernel void mibri_copy_bytes(device uchar* to [[buffer(0)]], const device uchar*
         pipeline.map_err(|error| Self::failure(name, &error))
     }
 
-    pub(super) fn tools(&self) -> Result<&Tools> {
-        if let Some(tools) = self.tools.get() {
-            return Ok(tools);
+    pub(super) fn transfer_kernels(&self) -> Result<&TransferKernels> {
+        if let Some(kernels) = self.transfer_kernels.get() {
+            return Ok(kernels);
         }
         // A failure is not kept: there may be room for it the next time.
-        let library = self.library("tools", Self::TOOLS, Self::VERSION)?;
+        let library = self.library("tools", Self::TRANSFER_KERNELS, Self::VERSION)?;
         let make = |entry: &str| self.compute(entry, &library, entry);
         let [fill, copy, copy_bytes] = [make("mibri_fill")?, make("mibri_copy")?, make("mibri_copy_bytes")?];
-        let tools = Tools { fill, copy, copy_bytes };
-        Ok(self.tools.get_or_init(|| tools))
+        let kernels = TransferKernels { fill, copy, copy_bytes };
+        Ok(self.transfer_kernels.get_or_init(|| kernels))
     }
 
+    /// The error for what Metal could not do.
     pub(super) fn failed(message: impl Into<String>) -> Error {
         Error::Driver { backend: BackendKind::Metal, message: message.into() }
     }
+
+    pub(super) fn message(error: &NSError) -> String {
+        error.localizedDescription().to_string()
+    }
+
+    fn failure(name: &str, error: &NSError) -> Error {
+        Error::Compile { backend: BackendKind::Metal, kernel: name.to_owned(), message: Self::message(error) }
+    }
+}
+
+/// Kernels that fill and copy memory where Metal's own commands do not, or take longer.
+pub(super) struct TransferKernels {
+    /// Fills memory with words; Metal itself fills with bytes.
+    pub(super) fill: Object<dyn MTLComputePipelineState>,
+    /// Copies words.
+    pub(super) copy: Object<dyn MTLComputePipelineState>,
+    /// Copies bytes.
+    pub(super) copy_bytes: Object<dyn MTLComputePipelineState>,
 }

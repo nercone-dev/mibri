@@ -192,7 +192,7 @@ fn meshes_cover_each_sample_once() {
             let one = TextureDescriptor::new(format, size[0], size[1]).target();
             let target = device.texture(one).unwrap();
             let mut commands = device.commands();
-            let draw = |pass: &mut mibri::render::Pass<'_>| {
+            let draw = |pass: &mut Pass<'_>| {
                 let add = DrawState::default().blend(Blend::Add);
                 pass.draw(plain(&clip), fill(Float4::splat(1.0)), add, 0..places.len() as u32, 0..1)
             };
@@ -227,14 +227,10 @@ fn many_small_triangles() {
         }
         let clip = device.buffer_from(&corners(size, &places, 0.0, 1.0)).unwrap();
         let target = Picture::target(device, 256, 256);
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK), |pass| {
-                let add = DrawState::default().blend(Blend::Add);
-                pass.draw(numbered(&clip), show_number(), add, 0..places.len() as u32, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &Targets::new(&target, BLACK), |pass| {
+            let add = DrawState::default().blend(Blend::Add);
+            pass.draw(numbered(&clip), show_number(), add, 0..places.len() as u32, 0..1)
+        });
         Picture::read(&target).expect(
             |x, y| {
                 // The diagonal goes through two centres, which belong to the

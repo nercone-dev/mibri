@@ -13,8 +13,7 @@ fn nearer_pixels_hide_others() {
     Devices::each(|device| {
         let size = [24u32, 24];
         let target = Picture::target(device, 24, 24);
-        let descriptor = TextureDescriptor::new(TextureFormat::Depth32Float, 24, 24).target();
-        let depth = device.texture(descriptor).unwrap();
+        let depth = Picture::depth(device, 24, 24);
         // One rises from left to right, the other from right to left.
         let places = [[0.0f32, 0.0], [24.0, 0.0], [0.0, 24.0], [24.0, 24.0]];
         let slope = |left: f32, right: f32| -> Vec<Float4> {
@@ -25,14 +24,10 @@ fn nearer_pixels_hide_others() {
         let b = device.buffer_from(&slope(1.0, 0.0)).unwrap();
         let state = DrawState::default().topology(Topology::TriangleStrip).depth();
         let (red, green) = (Vector([1.0, 0.0, 0.0, 1.0]), Vector([0.0, 1.0, 0.0, 1.0]));
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK).depth(&depth, Load::Clear(1.0)), |pass| {
-                pass.draw(plain(&a), fill(red), state, 0..4, 0..1)?;
-                pass.draw(plain(&b), fill(green), state, 0..4, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &Targets::new(&target, BLACK).depth(&depth, Load::Clear(1.0)), |pass| {
+            pass.draw(plain(&a), fill(red), state, 0..4, 0..1)?;
+            pass.draw(plain(&b), fill(green), state, 0..4, 0..1)
+        });
         Picture::read(&target).expect(|x, _| if x < 12 { red.0 } else { green.0 }, 0.0);
         let depths: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
         for (i, found) in (0u32..).zip(depths) {
@@ -50,13 +45,9 @@ fn nearer_pixels_hide_others() {
         ] {
             for (new, passes) in [0.25f32, 0.5, 0.75].into_iter().zip(passes) {
                 let state = DrawState { depth: Some(DepthTest { compare, write: false }), ..state };
-                let mut commands = device.commands();
-                commands
-                    .render(&Targets::new(&target, BLACK).depth(&depth, Load::Clear(0.5)), |pass| {
-                        pass.draw(plain(&a), replace_depth(red, new), state, 0..4, 0..1)
-                    })
-                    .unwrap();
-                commands.submit().unwrap();
+                render(device, &Targets::new(&target, BLACK).depth(&depth, Load::Clear(0.5)), |pass| {
+                    pass.draw(plain(&a), replace_depth(red, new), state, 0..4, 0..1)
+                });
                 let expected = if passes { red.0 } else { [0.0; 4] };
                 Picture::read(&target).expect(|_, _| expected, 0.0);
                 let depths: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
@@ -78,21 +69,20 @@ fn sometimes_deep() -> Float4 {
 fn pixels_keep_the_depth_that_is_not_replaced() {
     Devices::each(|device| {
         let target = Picture::target(device, 8, 8);
-        let depth = device.texture(TextureDescriptor::new(TextureFormat::Depth32Float, 8, 8).target()).unwrap();
-        let whole = device.buffer_from(&corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0)).unwrap();
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK).depth(&depth, Load::Clear(1.0)), |pass| {
-                pass.draw(plain(&whole), sometimes_deep(), DrawState::default().depth(), 0..3, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        let depth = Picture::depth(device, 8, 8);
+        let whole = device.buffer_from(&whole([8, 8])).unwrap();
+        render(device, &Targets::new(&target, BLACK).depth(&depth, Load::Clear(1.0)), |pass| {
+            pass.draw(plain(&whole), sometimes_deep(), DrawState::default().depth(), 0..3, 0..1)
+        });
         let found: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
         for (i, found) in found.into_iter().enumerate() {
             assert_eq!(found, if i % 8 < 4 { 0.25 } else { 0.5 }, "pixel {i}");
         }
     });
 }
+
+#[fragment]
+fn nothing() {}
 
 #[fragment]
 fn half_nothing() {
@@ -106,17 +96,12 @@ fn half_nothing() {
 #[test]
 fn passes_can_have_only_a_depth() {
     Devices::each(|device| {
-        let whole = device.buffer_from(&corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0)).unwrap();
+        let whole = device.buffer_from(&whole([8, 8])).unwrap();
         for (shader, left, right) in [(nothing as fn() -> Invocation, 0.5, 0.5), (half_nothing, 1.0, 0.25)] {
-            let depth = TextureDescriptor::new(TextureFormat::Depth32Float, 8, 8).target();
-            let depth = device.texture(depth).unwrap();
-            let mut commands = device.commands();
-            commands
-                .render(&Targets::default().depth(&depth, Load::Clear(1.0)), |pass| {
-                    pass.draw(plain(&whole), shader(), DrawState::default().depth(), 0..3, 0..1)
-                })
-                .unwrap();
-            commands.submit().unwrap();
+            let depth = Picture::depth(device, 8, 8);
+            render(device, &Targets::default().depth(&depth, Load::Clear(1.0)), |pass| {
+                pass.draw(plain(&whole), shader(), DrawState::default().depth(), 0..3, 0..1)
+            });
             let found: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
             for (i, found) in found.into_iter().enumerate() {
                 assert_eq!(found, if i % 8 < 4 { left } else { right }, "pixel {i}");
@@ -133,8 +118,7 @@ fn flat_triangles_have_one_depth() {
         let size = [128u32, 128];
         let target = device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, size[0], size[1]).target());
         let target = target.unwrap();
-        let depth = TextureDescriptor::new(TextureFormat::Depth32Float, size[0], size[1]).target();
-        let depth = device.texture(depth).unwrap();
+        let depth = Picture::depth(device, size[0], size[1]);
         for (i, compare) in
             [DepthCompare::LessOrEqual, DepthCompare::Equal, DepthCompare::GreaterOrEqual].into_iter().enumerate()
         {
@@ -143,21 +127,15 @@ fn flat_triangles_have_one_depth() {
                 let first = corners(size, &[[-9.0, -5.0], [400.0, 3.0], [-20.0, 390.0]], z, 1.0);
                 let second = corners(size, &[[131.0, 140.0], [-300.0, 129.0], [129.0, -333.0]], z, 1.0);
                 let (first, second) = (device.buffer_from(&first).unwrap(), device.buffer_from(&second).unwrap());
-                let state = |compare| DrawState {
-                    depth: Some(mibri::render::DepthTest { compare, write: true }),
-                    ..DrawState::default()
-                };
-                let mut commands = device.commands();
+                let state =
+                    |compare| DrawState { depth: Some(DepthTest { compare, write: true }), ..DrawState::default() };
                 let targets = Targets::new(&target, BLACK).depth(&depth, Load::Clear(0.5));
-                commands
-                    .render(&targets, |pass| {
-                        let red = Vector([1.0, 0.0, 0.0, 1.0]);
-                        pass.draw(plain(&first), fill(red), state(DepthCompare::Always), 0..3, 0..1)?;
-                        let green = Vector([0.0, 1.0, 0.0, 1.0]);
-                        pass.draw(plain(&second), fill(green), state(compare), 0..3, 0..1)
-                    })
-                    .unwrap();
-                commands.submit().unwrap();
+                render(device, &targets, |pass| {
+                    let red = Vector([1.0, 0.0, 0.0, 1.0]);
+                    pass.draw(plain(&first), fill(red), state(DepthCompare::Always), 0..3, 0..1)?;
+                    let green = Vector([0.0, 1.0, 0.0, 1.0]);
+                    pass.draw(plain(&second), fill(green), state(compare), 0..3, 0..1)
+                });
                 let texels = target.read(0).unwrap();
                 let depths = depth.read(0).unwrap();
                 // Inside of both, away from their edges.
@@ -167,7 +145,7 @@ fn flat_triangles_have_one_depth() {
                         assert_eq!(texels[at..at + 2], [0, 255], "{i} {z} {x} {y}");
                     }
                 }
-                let depths: &[f32] = mibri::bytemuck::cast_slice(&depths);
+                let depths: &[f32] = bytemuck::cast_slice(&depths);
                 assert!((depths[127 * 128 + 127] - z).abs() < 1e-6);
             }
         }
@@ -179,19 +157,15 @@ fn flat_triangles_have_one_depth() {
 fn depths_of_shaders_have_limits() {
     Devices::each(|device| {
         let target = Picture::target(device, 4, 4);
-        let depth = device.texture(TextureDescriptor::new(TextureFormat::Depth32Float, 4, 4).target()).unwrap();
-        let whole = corners([4, 4], &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 0.5, 1.0);
+        let depth = Picture::depth(device, 4, 4);
+        let whole = whole([4, 4]);
         let buffer = device.buffer_from(&whole).unwrap();
         for (given, expected) in [(2.0f32, 1.0f32), (-1.0, 0.0), (0.25, 0.25), (f32::NAN, 0.75)] {
             let state = DrawState { depth: Some(DepthTest::new(DepthCompare::Always, true)), ..DrawState::default() };
-            let mut commands = device.commands();
             let targets = Targets::new(&target, BLACK).depth(&depth, Load::Clear(0.75));
-            commands
-                .render(&targets, |pass| {
-                    pass.draw(plain(&buffer), replace_depth(Vector([1.0; 4]), given), state, 0..3, 0..1)
-                })
-                .unwrap();
-            commands.submit().unwrap();
+            render(device, &targets, |pass| {
+                pass.draw(plain(&buffer), replace_depth(Vector([1.0; 4]), given), state, 0..3, 0..1)
+            });
             let found: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
             assert!(found.iter().all(|found| *found == expected), "{given}: {found:?}");
             let is_drawn = Picture::read(&target).at(1, 1)[0] == 1.0;

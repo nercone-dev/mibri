@@ -5,7 +5,7 @@ cfg_select! {
         pub(crate) use std::sync::atomic::AtomicU64;
     }
     _ => {
-        use crate::device::Lock;
+        use crate::system::Lock;
         use std::sync::Mutex;
         use std::sync::atomic::Ordering;
 

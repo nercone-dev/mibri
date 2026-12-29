@@ -1,6 +1,6 @@
-//! Steps that compute rows from others.
+//! Functions that compute rows from others.
 
-use super::{Compute, Interpreter, Registers, Slot};
+use super::{ComputeRow, Interpreter, Registers, Slot};
 use crate::compile::processor::scalar::{Convert, Float, Half, Integer, Number, Word};
 use crate::ir::{BinaryOp, CompareOp, Constant, Scalar, SubgroupOp, UnaryOp};
 
@@ -35,7 +35,7 @@ macro_rules! lanes {
                 *registers.row_mut::<$result>(to) = [$body; Interpreter::LANES];
             }
         }
-        if $same { once as Compute } else { each as Compute }
+        if $same { once as ComputeRow } else { each as ComputeRow }
     }};
 }
 
@@ -74,12 +74,17 @@ macro_rules! bits {
 pub(super) struct Operations;
 
 impl Operations {
-    /// Bytes of an element of a row. A half is held as an `f32`.
-    pub const fn held_size(scalar: Scalar) -> u32 {
+    /// The type that a row holds elements as.
+    pub const fn held(scalar: Scalar) -> Scalar {
         match scalar {
-            Scalar::F16 => 4,
-            other => other.size(),
+            Scalar::F16 => Scalar::F32,
+            other => other,
         }
+    }
+
+    /// Bytes of an element of a row.
+    pub const fn held_size(scalar: Scalar) -> u32 {
+        Self::held(scalar).size()
     }
 
     /// The bits that a row holds a constant as.
@@ -91,7 +96,7 @@ impl Operations {
         }
     }
 
-    pub fn copy(scalar: Scalar) -> Compute {
+    pub fn copy(scalar: Scalar) -> ComputeRow {
         macro_rules! copy {
             ($type:ty) => {
                 lanes!(false, |a: $type| -> $type { a })
@@ -101,7 +106,7 @@ impl Operations {
     }
 
     /// Writes to the lanes of a mask alone. Operands are the value and the mask.
-    pub fn merge(scalar: Scalar) -> Compute {
+    pub fn merge(scalar: Scalar) -> ComputeRow {
         macro_rules! merge {
             ($type:ty) => {{
                 /// # Safety
@@ -117,13 +122,13 @@ impl Operations {
                         }
                     }
                 }
-                run as Compute
+                run as ComputeRow
             }};
         }
         bits!(scalar, merge)
     }
 
-    pub fn select(scalar: Scalar, same: bool) -> Compute {
+    pub fn select(scalar: Scalar, same: bool) -> ComputeRow {
         macro_rules! select {
             ($type:ty) => {
                 lanes!(same, |condition: u8, a: $type, b: $type| -> $type { if condition != 0 { a } else { b } })
@@ -134,7 +139,7 @@ impl Operations {
 
     /// Takes lanes out of a mask, in place: those that are in the other one if
     /// `is_there`, or else those that are not.
-    pub fn take(is_there: bool) -> Compute {
+    pub fn take(is_there: bool) -> ComputeRow {
         /// # Safety
         ///
         /// The slots hold masks, and are not the same.
@@ -151,7 +156,7 @@ impl Operations {
     }
 
     /// Adds one to all lanes, in place.
-    pub fn increase(scalar: Scalar) -> Compute {
+    pub fn increase(scalar: Scalar) -> ComputeRow {
         macro_rules! increase {
             ($type:ty) => {{
                 /// # Safety
@@ -161,23 +166,23 @@ impl Operations {
                     // SAFETY: passed on to the caller.
                     unsafe { registers.row_mut::<$type>(to) }.iter_mut().for_each(|to| *to = to.wrapping_add(1));
                 }
-                run as Compute
+                run as ComputeRow
             }};
         }
         bits!(scalar, increase)
     }
 
     /// Lanes of the first mask that are in the second one, too.
-    pub fn both() -> Compute {
+    pub fn both() -> ComputeRow {
         lanes!(false, |a: u8, b: u8| -> u8 { a & b })
     }
 
     /// Lanes of the first mask that are not in the second one.
-    pub fn without() -> Compute {
+    pub fn without() -> ComputeRow {
         lanes!(false, |a: u8, b: u8| -> u8 { a & (b ^ 1) })
     }
 
-    pub fn unary(op: UnaryOp, scalar: Scalar, same: bool) -> Compute {
+    pub fn unary(op: UnaryOp, scalar: Scalar, same: bool) -> ComputeRow {
         if scalar == Scalar::Bool {
             return lanes!(same, |a: u8| -> u8 { a ^ 1 });
         }
@@ -225,7 +230,7 @@ impl Operations {
         held!(scalar, integer, float)
     }
 
-    pub fn binary(op: BinaryOp, scalar: Scalar, same: bool) -> Compute {
+    pub fn binary(op: BinaryOp, scalar: Scalar, same: bool) -> ComputeRow {
         macro_rules! compute {
             ($type:ty, $function:path) => {
                 lanes!(same, |a: $type, b: $type| -> $type { $function(a, b) })
@@ -274,7 +279,7 @@ impl Operations {
     }
 
     /// `scalar` is the type of the operands.
-    pub fn compare(op: CompareOp, scalar: Scalar, same: bool) -> Compute {
+    pub fn compare(op: CompareOp, scalar: Scalar, same: bool) -> ComputeRow {
         macro_rules! compare {
             ($type:ty) => {
                 match op {
@@ -290,7 +295,7 @@ impl Operations {
         held!(scalar, compare, compare)
     }
 
-    pub fn fma(scalar: Scalar, same: bool) -> Compute {
+    pub fn fma(scalar: Scalar, same: bool) -> ComputeRow {
         if scalar == Scalar::F64 {
             lanes!(same, |a: f64, b: f64, c: f64| -> f64 { Float::fma(a, b, c) })
         } else {
@@ -298,7 +303,7 @@ impl Operations {
         }
     }
 
-    pub fn dot4(signed: bool, same: bool) -> Compute {
+    pub fn dot4(signed: bool, same: bool) -> ComputeRow {
         if signed {
             lanes!(same, |a: u32, b: u32| -> i32 { Word::dot4_signed(a, b) })
         } else {
@@ -307,7 +312,7 @@ impl Operations {
     }
 
     /// Converts as Rust's `as` does.
-    pub fn cast(from: Scalar, to: Scalar, same: bool) -> Compute {
+    pub fn cast(from: Scalar, to: Scalar, same: bool) -> ComputeRow {
         macro_rules! from {
             ($from:ty, |$a:ident| $value:expr) => {
                 match to {
@@ -344,7 +349,7 @@ impl Operations {
     }
 
     /// The same bits as another type of the same size.
-    pub fn bitcast(from: Scalar, to: Scalar, same: bool) -> Compute {
+    pub fn bitcast(from: Scalar, to: Scalar, same: bool) -> ComputeRow {
         match (from, to) {
             (Scalar::F16, Scalar::F16) => lanes!(same, |a: f32| -> f32 { Half::round(a) }),
             (Scalar::F16, _) => lanes!(same, |a: f32| -> u16 { Half::to_word(a) }),
@@ -354,7 +359,7 @@ impl Operations {
     }
 
     /// The value of another lane. Operands are the value and the lane.
-    pub fn shuffle(scalar: Scalar) -> Compute {
+    pub fn shuffle(scalar: Scalar) -> ComputeRow {
         macro_rules! shuffle {
             ($type:ty) => {{
                 /// # Safety
@@ -368,14 +373,14 @@ impl Operations {
                         *registers.row_mut::<$type>(to) = lane.map(|lane| value[lane as usize % Interpreter::LANES]);
                     }
                 }
-                run as Compute
+                run as ComputeRow
             }};
         }
         bits!(scalar, shuffle)
     }
 
     /// Whether any lane of a mask is true. Operands are the value and the mask.
-    pub fn any() -> Compute {
+    pub fn any() -> ComputeRow {
         /// # Safety
         ///
         /// Both slots hold masks, and the result has one of its own.
@@ -391,7 +396,7 @@ impl Operations {
     }
 
     /// Whether all lanes of a mask are true.
-    pub fn all() -> Compute {
+    pub fn all() -> ComputeRow {
         /// # Safety
         ///
         /// As for `any`.
@@ -408,7 +413,7 @@ impl Operations {
 
     /// Puts the values of the lanes of a mask together. Operands are the value
     /// and the mask.
-    pub fn reduce(op: SubgroupOp, scalar: Scalar) -> Compute {
+    pub fn reduce(op: SubgroupOp, scalar: Scalar) -> ComputeRow {
         macro_rules! fold {
             ($type:ty, $nothing:expr, |$a:ident, $b:ident| $together:expr) => {{
                 /// # Safety
@@ -453,7 +458,7 @@ impl Operations {
                     }
                 }
                 match op {
-                    SubgroupOp::ExclusiveAdd => scan::<false> as Compute,
+                    SubgroupOp::ExclusiveAdd => scan::<false> as ComputeRow,
                     SubgroupOp::InclusiveAdd => scan::<true>,
                     _ => reduce,
                 }

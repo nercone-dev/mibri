@@ -1,21 +1,22 @@
-//! What the systems and processors that Mibri runs on do in different ways.
+//! What systems and processors do in different ways, and the memory and locks of the host.
 
 mod atomic;
 mod float;
-#[cfg(any(
-    all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
-    all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
-))]
+#[allow(dead_code)] // (Some helpers are only for some backends, and not every build has those.)
+mod host;
+#[allow(dead_code)]
+#[cfg(any(unix, windows))]
 mod library;
+mod lock;
 mod memory;
 
 pub(crate) use atomic::AtomicU64;
 pub(crate) use float::FloatMode;
-#[cfg(any(
-    all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
-    all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
-))]
+pub(crate) use host::{AlignedMemory, HostMemory};
+#[allow(unused_imports)]
+#[cfg(any(unix, windows))]
 pub(crate) use library::Library;
+pub(crate) use lock::Lock;
 pub use memory::MemoryStatus;
 #[cfg(target_vendor = "apple")]
 pub(crate) use memory::System;

@@ -1,67 +1,26 @@
-//! Textures, samplers and how they are stored.
+//! Textures and samplers.
 
 mod descriptor;
 mod format;
+mod region;
 mod sampler;
+mod storage;
 mod texels;
 
-pub use descriptor::{TextureDescriptor, TextureKind, TextureRegion, TextureUsage};
+pub use descriptor::{TextureDescriptor, TextureKind, TextureUsage};
 pub use format::TextureFormat;
-pub use sampler::{AddressMode, Filter, Sampler, SamplerDescriptor, SamplerStorage};
+pub use region::{TextureArea, TextureRegion};
+pub use sampler::{AddressMode, Filter, Sampler, SamplerDescriptor};
+pub use storage::{SamplerStorage, TextureMemory, TextureStorage};
 pub(crate) use texels::Texels;
 
-use crate::backend::host::HostMemory;
-use crate::backend::{Allocation, Resource, TextureObject};
 use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::ir::{HandleKind, TextureShape};
 use crate::kernel::{Handle, TextureParameter};
+use crate::system::HostMemory;
 use std::fmt;
-use std::sync::Arc;
-
-/// Where a texture lives.
-#[derive(Clone, Debug)]
-pub enum TextureStorage {
-    /// The driver made it.
-    Object(Arc<dyn TextureObject>),
-    /// Texels and descriptor, for backends whose kernels read them as memory.
-    Memory {
-        /// The texels, packed.
-        texels: Arc<dyn Allocation>,
-        /// Their format and sizes, as kernels read them.
-        descriptor: Arc<dyn Allocation>,
-    },
-}
-
-/// A texture as commands hold it: it keeps the memory alive, not the device.
-#[derive(Clone, Debug)]
-pub struct TextureMemory {
-    /// What it is like.
-    pub descriptor: TextureDescriptor,
-    /// Where it is.
-    pub storage: TextureStorage,
-}
-
-impl TextureMemory {
-    /// Whether a resource is this texture, or its texels.
-    pub(crate) fn is_in(&self, resource: &Resource) -> bool {
-        match (resource, &self.storage) {
-            (Resource::Texture(texture), _) => texture.is(self),
-            (Resource::Memory { memory, .. }, TextureStorage::Memory { texels, .. }) => Arc::ptr_eq(memory, texels),
-            _ => false,
-        }
-    }
-
-    /// Whether both are the same texture.
-    pub fn is(&self, other: &Self) -> bool {
-        match (&self.storage, &other.storage) {
-            (TextureStorage::Object(a), TextureStorage::Object(b)) => Arc::ptr_eq(a, b),
-            (TextureStorage::Memory { texels: a, .. }, TextureStorage::Memory { texels: b, .. }) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-}
 
 /// An image on a device. Clones are the same texture.
 #[derive(Clone)]
@@ -79,24 +38,7 @@ impl fmt::Debug for Texture {
 impl Texture {
     pub(crate) fn new(device: &Device, descriptor: TextureDescriptor) -> Result<Self> {
         descriptor.check()?;
-        let backend = device.backend();
-        let storage = if backend.target().textures == crate::ir::TextureModel::Hardware {
-            TextureStorage::Object(device.with_room(|| backend.texture(&descriptor))?)
-        } else {
-            let (size, _) = Texels::layout(&descriptor);
-            if size > u32::MAX as u64 {
-                return Err(Error::Invalid("texture: more than 4 GiB".to_owned()));
-            }
-            let texels = device.allocate(size, crate::MemoryLocation::Device)?;
-            let words = Texels::descriptor(&descriptor, texels.address());
-            let bytes: &[u8] = bytemuck::cast_slice(&words);
-            let memory = device.allocate(bytes.len() as u64, crate::MemoryLocation::Device)?;
-            let mut commands = device.commands();
-            commands.upload_bytes(memory.clone(), 0, bytes)?;
-            commands.fill_bytes(texels.clone(), 0, size, 0);
-            commands.submit_upload()?;
-            TextureStorage::Memory { texels, descriptor: memory }
-        };
+        let storage = TextureStorage::new(device, &descriptor)?;
         Ok(Self { device: device.clone(), memory: TextureMemory { descriptor, storage } })
     }
 
@@ -140,27 +82,18 @@ impl Texture {
         }
     }
 
-    /// Replaces a level, rows from the top, layer after layer, packed.
-    pub fn write(&self, level: u32, texels: &[u8]) -> Result<()> {
-        self.write_region(self.descriptor().level(level), texels)
-    }
-
-    /// Replaces a part of a level, packed in the same way.
-    pub fn write_region(&self, region: TextureRegion, texels: &[u8]) -> Result<()> {
+    /// Replaces texels: those of a mip level, given by its number, or of a [`TextureRegion`].
+    /// They are packed: rows from the top, layer after layer.
+    pub fn write(&self, area: impl Into<TextureArea>, texels: &[u8]) -> Result<()> {
         let mut commands = self.device.commands();
-        commands.write_texture_region(self, region, texels)?;
+        commands.write_texture(self, area, texels)?;
         commands.submit_upload()
     }
 
-    /// The texels of a level, as `write` takes them, after everything
-    /// submitted to the device's own queue so far.
-    pub fn read(&self, level: u32) -> Result<Vec<u8>> {
-        self.read_region(self.descriptor().level(level))
-    }
-
-    /// The texels of a part of a level, packed in the same way.
-    pub fn read_region(&self, region: TextureRegion) -> Result<Vec<u8>> {
-        self.read_with(region, |packed| {
+    /// The texels of a level or region, packed as [`write`](Self::write) takes them, after
+    /// everything submitted to the device's own queue so far.
+    pub fn read(&self, area: impl Into<TextureArea>) -> Result<Vec<u8>> {
+        self.read_with(area, |packed| {
             let mut texels: Vec<u8> = Vec::new();
             let bytes = packed.len() as u64;
             texels.try_reserve_exact(packed.len()).map_err(|_| Error::OutOfMemory { bytes })?;
@@ -174,10 +107,14 @@ impl Texture {
         })
     }
 
-    /// Calls `take` with the texels of a part of a level, where the device put them: whoever
-    /// only passes them on needs no copy.
-    pub(crate) fn read_with<R>(&self, region: TextureRegion, take: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
-        self.descriptor().check_region(&region)?;
+    /// Calls `take` with the texels, where the device put them: whoever only passes them on
+    /// needs no copy.
+    pub(crate) fn read_with<R>(
+        &self,
+        area: impl Into<TextureArea>,
+        take: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        let region = self.descriptor().region(area)?;
         let bytes = self.descriptor().region_size(&region);
         let size = usize::try_from(bytes).map_err(|_| Error::OutOfMemory { bytes })?;
         let memory = self.device.results(bytes)?;
@@ -185,7 +122,7 @@ impl Texture {
         self.device.activity().written(&memory, 0, bytes);
         let buffer = Buffer::<u8>::from_memory(&self.device, memory, size);
         let mut commands = self.device.commands();
-        commands.copy_region_to_buffer(self, region, &buffer)?;
+        commands.copy_texture_to_buffer(self, region, &buffer)?;
         let copied = commands.submit()?.wait();
         // Of what was lost in the texture, the copy is lost, too.
         if let Err(lost) = self.device.activity().check(&buffer.memory, 0, bytes) {

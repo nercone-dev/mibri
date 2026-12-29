@@ -63,15 +63,11 @@ fn elementary_functions() {
     ];
     let mut xs = vec![0.0f32, 1.0, -1.0, 0.5, 2.0, 10.0, -10.0, 80.0, -80.0, 1.0e-10, 1.0e5, 0.999_999_94, 1.000_000_1];
     let mut ys = vec![2.0f32, 0.0, 3.0, -2.0, 0.5, 5.0, 2.0, 1.5, 3.0, 0.1, 2.0, 1.0e6, 1.0e6];
-    let mut state = 1u32;
-    let mut random = || {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (state >> 8) as f32 / (1 << 24) as f32
-    };
+    let mut random = Random::new(1);
     for scale in [0.01f32, 1.0, 10.0, 80.0] {
         for _ in 0..5000 {
-            xs.push((random() * 2.0 - 1.0) * scale);
-            ys.push((random() * 2.0 - 1.0) * 8.0);
+            xs.push((random.fraction() * 2.0 - 1.0) * scale);
+            ys.push((random.fraction() * 2.0 - 1.0) * 8.0);
         }
     }
     Devices::each(|device| {
@@ -212,5 +208,22 @@ fn odd_functions_keep_the_sign_of_zero() {
         let expected = [0.0f32, 0.0, 0.0, -0.0, -0.0, -0.0].map(f32::to_bits);
         let found: Vec<_> = out.read().unwrap().into_iter().map(f32::to_bits).collect();
         assert!(found == expected || !Devices::is_exact(device), "{found:x?}");
+    });
+}
+
+#[kernel]
+fn sign_and_infinite_power(out: &mut [f32], x: f32) {
+    out[0] = x.signum();
+    out[1] = x.powf(f32::INFINITY);
+}
+
+#[test]
+fn signs_and_infinite_powers() {
+    Devices::each(|device| {
+        let out = device.buffer::<f32>(2).unwrap();
+        for x in [-0.0f32, 0.0, -1.0, 1.0, f32::NEG_INFINITY, 0.5, -3.0] {
+            device.run(sign_and_infinite_power(&out, x), 1).unwrap();
+            assert_eq!(out.read().unwrap(), [x.signum(), x.powf(f32::INFINITY)], "{x}");
+        }
     });
 }

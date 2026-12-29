@@ -1,17 +1,15 @@
 //! Machine code that is made while the program runs, with Cranelift.
 //!
-//! A subgroup is a vector: every value that differs between its lanes becomes
-//! a few vectors of 128 bits, and every value that does not stays a scalar.
-//! Conditions that differ between lanes turn into masks. A barrier ends the
-//! function, which the caller enters again at that point once every subgroup
-//! of the workgroup has come so far.
+//! [`JITCode::compile`] prepares a kernel ([`MachineKernel`]), lets [`CraneliftWriter`] write it
+//! as a function, and Cranelift makes machine code of that. Kernels that are too large for
+//! this are refused.
 
-mod emit;
 #[cfg(target_os = "macos")]
-mod memory;
+mod code_memory;
+mod write;
 
-use super::analysis::Analysis;
-use super::rows::Rows;
+use super::analysis::Divergence;
+use super::machine::MachineKernel;
 use super::{Frame, ProcessorProgram};
 use crate::ir::{Block, Kernel, Stage, Statement};
 use cranelift_codegen::Context;
@@ -21,8 +19,8 @@ use cranelift_codegen::settings::{self, Configurable, Flags};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
-use emit::Emitter;
 use std::sync::OnceLock;
+use write::CraneliftWriter;
 
 /// Memory with code, which is given back when it is dropped: Cranelift itself
 /// does not know whether the code still runs.
@@ -41,8 +39,9 @@ impl Drop for CodeModule {
 /// Compiled code of a kernel.
 pub(super) struct JITCode {
     _module: CodeModule,
-    /// Whether it goes through several workgroups at once ([`Rows::are_joined`]).
+    /// Whether it goes through several workgroups at once ([`MachineKernel::joins_groups`]).
     joins_groups: bool,
+    context_size: u32,
     entry: extern "C" fn(*const Frame, u32) -> u32,
 }
 
@@ -132,49 +131,41 @@ impl JITCode {
 
     fn isa(is_optimized: bool) -> Result<OwnedTargetIsa, String> {
         let mut flags = settings::builder();
-        flags.set("opt_level", if is_optimized { "speed" } else { "none" }).map_err(|e| e.to_string())?;
-        flags
-            .set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })
-            .map_err(|e| e.to_string())?;
-        flags.set("is_pic", "false").map_err(|e| e.to_string())?;
-        flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
-        // Large frames touch every page, so that none steps over the end of a stack.
-        // (Windows gives a program the pages of a stack in no other way.)
-        flags.set("enable_probestack", "true").map_err(|e| e.to_string())?;
-        flags.set("probestack_strategy", "inline").map_err(|e| e.to_string())?;
+        for (name, value) in [
+            ("opt_level", if is_optimized { "speed" } else { "none" }),
+            ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }),
+            ("is_pic", "false"),
+            ("use_colocated_libcalls", "false"),
+            // Large frames touch every page, so that none steps over the end of a stack.
+            // (Windows gives a program the pages of a stack in no other way.)
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "inline"),
+        ] {
+            flags.set(name, value).map_err(|e| e.to_string())?;
+        }
         cranelift_native::builder()?.finish(Flags::new(flags)).map_err(|e| e.to_string())
     }
 
-    /// Compiles a kernel for subgroups of `lanes`, a power of two from 4 on, and
-    /// tells how many bytes of context the code needs.
-    pub fn compile(kernel: &Kernel, lanes: u32) -> Result<(Self, u32), String> {
+    /// Compiles a kernel for subgroups of `lanes`, a power of two from 4 on.
+    pub fn compile(kernel: &Kernel, lanes: u32) -> Result<Self, String> {
         // (Cranelift makes no vectors by itself.)
-        let rows = Rows::of(kernel, lanes, false);
-        let analysis = Analysis::new(&rows.kernel, rows.lanes);
-        if let Ok(Some((mut code, size))) = Self::attempt(&rows.kernel, &analysis, rows.lanes, true) {
-            code.joins_groups = Rows::are_joined(kernel);
-            return Ok((code, size));
+        let machine = MachineKernel::of(kernel, lanes, false);
+        if let Ok(Some(code)) = Self::attempt(&machine.kernel, machine.lanes, true) {
+            return Ok(Self { joins_groups: MachineKernel::joins_groups(kernel), ..code });
         }
         // As it is, a kernel may be small enough.
-        let analysis = Analysis::new(kernel, lanes);
-        if let Some(optimized) = Self::attempt(kernel, &analysis, lanes, true)? {
-            return Ok(optimized);
+        if let Some(code) = Self::attempt(kernel, lanes, true)? {
+            return Ok(code);
         }
-        let code = Self::attempt(kernel, &analysis, lanes, false)?;
-        code.ok_or_else(|| "it needs too much of the stack".to_owned())
+        Self::attempt(kernel, lanes, false)?.ok_or_else(|| "it needs too much of the stack".to_owned())
     }
 
-    /// Compiles a kernel in one way. `None` if the other may do better.
-    fn attempt(
-        kernel: &Kernel,
-        analysis: &Analysis<'_>,
-        lanes: u32,
-        is_optimized: bool,
-    ) -> Result<Option<(Self, u32)>, String> {
+    /// Compiles a kernel in one way. `None` if another may do better.
+    fn attempt(kernel: &Kernel, lanes: u32, is_optimized: bool) -> Result<Option<Self>, String> {
         #[allow(unused_mut)]
         let mut builder = JITBuilder::with_isa(Self::isa(is_optimized)?, cranelift_module::default_libcall_names());
         #[cfg(target_os = "macos")]
-        builder.memory_provider(Box::new(memory::CodeMemory::default()));
+        builder.memory_provider(Box::new(code_memory::CodeMemory::default()));
         let mut code = CodeModule(Some(JITModule::new(builder)));
         let Some(module) = &mut code.0 else { unreachable!("the module was just made") };
         let pointer = module.target_config().pointer_type();
@@ -189,7 +180,8 @@ impl JITCode {
         let id = module.declare_function("kernel", Linkage::Export, &signature).map_err(|e| format!("{e:?}"))?;
         let mut builders = FunctionBuilderContext::new();
         let builder = FunctionBuilder::new(&mut context.func, &mut builders);
-        let context_size = Emitter::emit(kernel, analysis, lanes, builder, module.target_config());
+        let divergence = Divergence::of(kernel, lanes);
+        let context_size = CraneliftWriter::write(kernel, &divergence, lanes, builder, module.target_config());
         if context.func.dfg.num_insts() > Self::MOST_INSTRUCTIONS {
             return Err("it is too large to be compiled while the program runs".to_owned());
         }
@@ -206,7 +198,12 @@ impl JITCode {
         // SAFETY: the function was defined with this signature, and the module
         // that holds its code is kept as long as the pointer.
         let entry = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const Frame, u32) -> u32>(start) };
-        Ok(Some((Self { _module: code, joins_groups: false, entry }, context_size)))
+        Ok(Some(Self { _module: code, joins_groups: false, context_size, entry }))
+    }
+
+    /// Bytes of context that a subgroup needs.
+    pub fn context_size(&self) -> u32 {
+        self.context_size
     }
 
     /// Whether one run goes through as many workgroups as the [`Frame`] says.

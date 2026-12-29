@@ -1,6 +1,6 @@
 //! Matrices.
 
-use super::{Expr, Float3, Float4, Vector};
+use super::{Float3, Float4, Value, Vector};
 use std::ops::Mul;
 
 /// A matrix of four columns, for transforming positions.
@@ -103,7 +103,7 @@ impl Mul for Float4x4 {
 
 impl Float4x4Value {
     /// The product of the matrix and a column.
-    pub fn transform(self, v: Vector<Expr<f32>, 4>) -> Vector<Expr<f32>, 4> {
+    pub fn transform(self, v: Value<Float4>) -> Value<Float4> {
         Vector(std::array::from_fn(|row| {
             let term = |column: usize| self.columns.0[column * 4 + row] * v.0[column];
             term(0) + term(1) + term(2) + term(3)

@@ -1,7 +1,14 @@
 //! Leaves out what every target can do without.
+//!
+//! The [`Optimizer`] goes through a kernel once from start to end and writes it again. Then what
+//! nobody reads is taken out (`unused`), and what is left is counted anew (`numbers`).
+
+mod numbers;
+mod unused;
 
 use super::*;
 use std::collections::{HashMap, HashSet};
+use unused::Unused;
 
 /// Improvements that hold for every target: equal computations are done once,
 /// computations that do not change in a loop leave it, variables whose value is
@@ -43,9 +50,8 @@ impl Optimizer {
             optimizer.statement(statement);
         }
         kernel.body = optimizer.scopes.pop().map(|s| s.statements).unwrap_or_default();
-        Self::remove_overwritten(&mut kernel.body);
-        Self::remove_unused(kernel);
-        Self::renumber(kernel);
+        Unused::remove(kernel);
+        Self::close_gaps(kernel);
     }
 
     /// Notes what a variable holds from here on, if that is known.
@@ -61,20 +67,16 @@ impl Optimizer {
         }
     }
 
-    /// The variables that are written in a block or the blocks inside of it.
-    fn find_written(block: &Block, written: &mut HashSet<LocalID>) {
-        for statement in block {
-            if let Statement::StoreLocal { id, .. } = statement {
-                written.insert(*id);
-            }
-            statement.blocks().into_iter().flatten().for_each(|b| Self::find_written(b, written));
-        }
-    }
-
-    /// Forgets what the blocks of a statement may change.
-    fn forget(&mut self, blocks: [&Block; 2]) {
+    /// Forgets the variables that these blocks may write to.
+    fn forget(&mut self, blocks: &[&Block]) {
         let mut written = HashSet::new();
-        blocks.into_iter().for_each(|block| Self::find_written(block, &mut written));
+        for block in blocks {
+            Statement::walk(block, &mut |statement| {
+                if let Statement::StoreLocal { id, .. } = statement {
+                    written.insert(*id);
+                }
+            });
+        }
         written.into_iter().for_each(|id| self.hold(id, None));
     }
 
@@ -106,7 +108,6 @@ impl Optimizer {
     fn statement(&mut self, mut statement: Statement) {
         let names = &self.names;
         statement.operands(&mut |v| *v = names[v.0 as usize]);
-        let level = self.scopes.len() - 1;
         match statement {
             Statement::Let(id, op) if op.is_pure() => self.pure(id, op),
             Statement::Let(id, Op::LoadLocal { id: local, index: None }) => {
@@ -115,39 +116,29 @@ impl Optimizer {
                     return;
                 }
                 self.hold(local, Some(id));
-                self.levels[id.0 as usize] = level;
-                self.push(statement);
+                self.assign(statement);
             }
-            Statement::Let(id, _) => {
-                self.levels[id.0 as usize] = level;
-                self.push(statement);
-            }
+            Statement::Let(..) | Statement::Texture(..) => self.assign(statement),
             Statement::StoreLocal { id, index: None, value } => {
                 self.hold(id, Some(value));
-                self.push(statement);
-            }
-            Statement::Texture(ids, _) => {
-                for id in ids {
-                    self.levels[id.0 as usize] = level;
-                }
                 self.push(statement);
             }
             Statement::If { condition, then, otherwise } => {
                 let then = self.block(then, false);
                 let otherwise = self.block(otherwise, false);
-                self.forget([&then, &otherwise]);
+                self.forget(&[&then, &otherwise]);
                 if !then.is_empty() || !otherwise.is_empty() {
                     self.push(Statement::If { condition, then, otherwise });
                 }
             }
             Statement::For { index, start, end, body } => {
-                self.forget([&body, &Vec::new()]);
-                self.levels[index.0 as usize] = level + 1;
+                self.forget(&[&body]);
+                self.levels[index.0 as usize] = self.scopes.len();
                 let body = self.block(body, true);
                 self.push(Statement::For { index, start, end, body });
             }
             Statement::While { head, condition, body } => {
-                self.forget([&head, &body]);
+                self.forget(&[&head, &body]);
                 let head = self.block(head, true);
                 let condition = self.name(condition);
                 let body = self.block(body, true);
@@ -157,6 +148,16 @@ impl Optimizer {
         }
     }
 
+    /// Adds a statement that assigns values where it stands.
+    fn assign(&mut self, statement: Statement) {
+        for id in statement.results() {
+            self.levels[id.0 as usize] = self.scopes.len() - 1;
+        }
+        self.push(statement);
+    }
+
+    /// Adds a pure operation, unless it was computed before, to the outermost block that gains
+    /// from it.
     fn pure(&mut self, id: ValueID, mut op: Op) {
         let scalar = self.scalars[id.0 as usize];
         // Equal floats can have different bits, so constants compare by bits,
@@ -170,242 +171,14 @@ impl Optimizer {
         op.operands(&mut |v| lowest = lowest.max(self.levels[v.0 as usize]));
         let current = self.scopes.len() - 1;
         let free = matches!(op, Op::Constant(_) | Op::Builtin(_) | Op::Argument(_));
-        // The outermost block whose inner neighbour is a loop. Leaving only an
-        // `if` gains nothing and would compute what may not be needed; if there
-        // is a loop around it, too, once is better than in many rounds.
+        // The outermost block with a loop right inside of it. Leaving only an `if` gains
+        // nothing and would compute what may not be needed; if there is a loop around it,
+        // too, once is better than in many rounds.
         let level = if free { 0 } else { (lowest..current).find(|l| self.scopes[l + 1].is_loop).unwrap_or(current) };
         self.levels[id.0 as usize] = level;
         let scope = &mut self.scopes[level];
         scope.statements.push(Statement::Let(id, op));
         scope.known.insert(key, id);
-    }
-
-    /// Removes writes to variables that are written again before anyone reads
-    /// them.
-    fn remove_overwritten(block: &mut Block) {
-        let mut unread: HashMap<LocalID, usize> = HashMap::new();
-        let mut kept = vec![true; block.len()];
-        for (index, statement) in block.iter_mut().enumerate() {
-            match statement {
-                Statement::StoreLocal { id, index: None, .. } => {
-                    if let Some(before) = unread.insert(*id, index) {
-                        kept[before] = false;
-                    }
-                }
-                Statement::Let(_, Op::LoadLocal { id, .. }) => {
-                    unread.remove(id);
-                }
-                Statement::If { then, otherwise, .. } => {
-                    Self::remove_overwritten(then);
-                    Self::remove_overwritten(otherwise);
-                }
-                Statement::For { body, .. } => Self::remove_overwritten(body),
-                Statement::While { head, body, .. } => {
-                    Self::remove_overwritten(head);
-                    Self::remove_overwritten(body);
-                }
-                // What comes after the block may read.
-                Statement::Break | Statement::Continue | Statement::Return => unread.clear(),
-                _ => {}
-            }
-            statement.blocks().into_iter().flatten().for_each(|b| Self::forget_read(b, &mut unread));
-        }
-        Self::keep(block, kept);
-    }
-
-    /// Leaves the statements in the block that are marked, all at once: taking the others out
-    /// one by one would move the rest each time.
-    fn keep(block: &mut Block, kept: Vec<bool>) {
-        let mut kept = kept.into_iter();
-        block.retain(|_| kept.next().unwrap_or(true));
-    }
-
-    /// Takes out the variables that a block, or one inside of it, may read. If
-    /// it can be left early, what comes after may read any.
-    fn forget_read(block: &Block, unread: &mut HashMap<LocalID, usize>) {
-        for statement in block {
-            match statement {
-                Statement::Let(_, Op::LoadLocal { id, .. }) => {
-                    unread.remove(id);
-                }
-                Statement::Break | Statement::Continue | Statement::Return => unread.clear(),
-                _ => {}
-            }
-            statement.blocks().into_iter().flatten().for_each(|b| Self::forget_read(b, unread));
-        }
-    }
-
-    fn remove_unused(kernel: &mut Kernel) {
-        let read = Uses::find(kernel);
-        let mut used = vec![false; kernel.values.len()];
-        Self::sweep(&mut kernel.body, &read, &mut used);
-    }
-
-    /// Goes through a block backwards, so that every use is seen before the
-    /// assignment it uses.
-    fn sweep(block: &mut Block, read: &[bool], used: &mut [bool]) {
-        let mut kept = vec![true; block.len()];
-        for (statement, kept) in block.iter_mut().zip(&mut kept).rev() {
-            let keep = match statement {
-                Statement::Let(id, op) => used[id.0 as usize] || !op.is_removable(),
-                Statement::Texture(ids, _) => ids.iter().any(|id| used[id.0 as usize]),
-                Statement::StoreLocal { id, .. } => read[id.0 as usize],
-                Statement::If { then, otherwise, .. } => {
-                    Self::sweep(otherwise, read, used);
-                    Self::sweep(then, read, used);
-                    !then.is_empty() || !otherwise.is_empty()
-                }
-                Statement::For { body, .. } => {
-                    Self::sweep(body, read, used);
-                    !body.is_empty()
-                }
-                Statement::While { head, condition, body } => {
-                    Self::sweep(body, read, used);
-                    used[condition.0 as usize] = true;
-                    Self::sweep(head, read, used);
-                    true
-                }
-                _ => true,
-            };
-            if keep {
-                statement.operands(&mut |v| used[v.0 as usize] = true);
-            }
-            *kept = keep;
-        }
-        Self::keep(block, kept);
-    }
-
-    /// Gives the values and variables that are left the lowest numbers: tables of what comes
-    /// after have a place for each, and devices are asked for the types of all of them.
-    fn renumber(kernel: &mut Kernel) {
-        fn visit(block: &mut Block, value: &mut dyn FnMut(&mut ValueID), local: &mut dyn FnMut(&mut LocalID)) {
-            for statement in block {
-                statement.operands(value);
-                match statement {
-                    Statement::Let(id, op) => {
-                        if let Op::LoadLocal { id, .. } = op {
-                            local(id);
-                        }
-                        value(id);
-                    }
-                    Statement::Texture(ids, _) => ids.iter_mut().for_each(&mut *value),
-                    Statement::StoreLocal { id, .. } => local(id),
-                    Statement::If { then, otherwise, .. } => {
-                        visit(then, value, local);
-                        visit(otherwise, value, local);
-                    }
-                    Statement::For { index, body, .. } => {
-                        value(index);
-                        visit(body, value, local);
-                    }
-                    Statement::While { head, condition, body } => {
-                        visit(head, value, local);
-                        value(condition);
-                        visit(body, value, local);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        /// The new numbers, in the order in which the old ones are first seen.
-        struct Numbers<T> {
-            new: Vec<Option<u32>>,
-            left: Vec<T>,
-        }
-        impl<T: Copy> Numbers<T> {
-            fn of(&mut self, old: u32, all: &[T]) -> u32 {
-                *self.new[old as usize].get_or_insert_with(|| {
-                    self.left.push(all[old as usize]);
-                    self.left.len() as u32 - 1
-                })
-            }
-        }
-        let (values, locals) = (&kernel.values, &kernel.locals);
-        let mut kept_values = Numbers { new: vec![None; values.len()], left: Vec::new() };
-        let mut kept_locals = Numbers { new: vec![None; locals.len()], left: Vec::new() };
-        let mut local = |id: &mut LocalID| id.0 = kept_locals.of(id.0, locals);
-        kernel.interface.locals().for_each(&mut local);
-        visit(&mut kernel.body, &mut |id| id.0 = kept_values.of(id.0, values), &mut local);
-        (kernel.values, kernel.locals) = (kept_values.left, kept_locals.left);
-    }
-}
-
-/// What the results of a kernel depend on.
-struct Uses<'a> {
-    /// The statement that assigns each value, except for the numbers of loops.
-    assigned: Vec<Option<&'a Statement>>,
-    /// The writes to each variable.
-    written: Vec<Vec<&'a Statement>>,
-    /// The values that are known to be used, and those of them whose operands are not yet.
-    used: Vec<bool>,
-    waiting: Vec<ValueID>,
-}
-
-impl<'a> Uses<'a> {
-    /// Which variables something is made of that can be seen outside of the kernel. Not
-    /// among them are those that are only read to write them again, as a sum that a loop
-    /// adds up for nobody.
-    fn find(kernel: &'a Kernel) -> Vec<bool> {
-        let (values, locals) = (kernel.values.len(), kernel.locals.len());
-        let mut uses = Self {
-            assigned: vec![None; values],
-            written: vec![Vec::new(); locals],
-            used: vec![false; values],
-            waiting: Vec::new(),
-        };
-        uses.block(&kernel.body);
-        let mut read = vec![false; locals];
-        let mut found: Vec<LocalID> = kernel.interface.clone().locals().map(|id| *id).collect();
-        let mut operands = Vec::new();
-        loop {
-            while let Some(id) = found.pop() {
-                if !std::mem::replace(&mut read[id.0 as usize], true) {
-                    for statement in std::mem::take(&mut uses.written[id.0 as usize]) {
-                        statement.collect_operands(&mut operands);
-                    }
-                    uses.mark(&mut operands);
-                }
-            }
-            let Some(value) = uses.waiting.pop() else { return read };
-            if let Some(statement) = uses.assigned[value.0 as usize] {
-                if let Statement::Let(_, Op::LoadLocal { id, .. }) = statement {
-                    found.push(*id);
-                }
-                statement.collect_operands(&mut operands);
-                uses.mark(&mut operands);
-            }
-        }
-    }
-
-    fn mark(&mut self, values: &mut Vec<ValueID>) {
-        for value in values.drain(..) {
-            if !std::mem::replace(&mut self.used[value.0 as usize], true) {
-                self.waiting.push(value);
-            }
-        }
-    }
-
-    /// Notes what is assigned and written, and marks what has an effect of its own.
-    fn block(&mut self, block: &'a Block) {
-        for statement in block {
-            let mut operands = Vec::new();
-            match statement {
-                Statement::Let(id, op) => {
-                    self.assigned[id.0 as usize] = Some(statement);
-                    if !op.is_removable() {
-                        operands.push(*id);
-                    }
-                }
-                Statement::Texture(ids, _) => {
-                    ids.iter().for_each(|id| self.assigned[id.0 as usize] = Some(statement));
-                }
-                Statement::StoreLocal { id, .. } => self.written[id.0 as usize].push(statement),
-                Statement::While { condition, .. } => operands.push(*condition),
-                _ => statement.collect_operands(&mut operands),
-            }
-            self.mark(&mut operands);
-            statement.blocks().into_iter().flatten().for_each(|block| self.block(block));
-        }
     }
 }
 
@@ -435,6 +208,10 @@ mod tests {
         let kernel = kernel.unwrap();
         assert!(!kernel.uses(&|op| matches!(op, Op::Unary(UnaryOp::Sin, _))));
         assert_eq!(kernel.locals.iter().filter(|local| local.scalar == Scalar::F32).count(), 1);
-        assert!(kernel.assigned().into_iter().all(|is_assigned| is_assigned));
+        let mut assigned = vec![false; kernel.values.len()];
+        Statement::walk(&kernel.body, &mut |statement| {
+            statement.results().iter().for_each(|id| assigned[id.0 as usize] = true);
+        });
+        assert!(assigned.into_iter().all(|is_assigned| is_assigned));
     }
 }

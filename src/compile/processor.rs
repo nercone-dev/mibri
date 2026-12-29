@@ -11,17 +11,21 @@
 //!   this library.
 //!
 //! All of them run one subgroup at a time, and come back at each barrier until
-//! every subgroup of the workgroup has come so far ([`ProcessorProgram`]). Machine
-//! code goes through whole rows of workgroups at once if their invocations need
-//! nothing of each other (`rows`). They
-//! share what is known about the values of a kernel (`analysis`), what operations
-//! mean for one lane ([`scalar`]) and the products of matrices (`tile`).
+//! every subgroup of the workgroup has come so far. [`ProcessorProgram`] is a kernel for any
+//! of them, with the loop over the subgroups. What they share:
+//!
+//! - `analysis`: what is known about the values of a kernel.
+//! - `machine`: what happens to a kernel before it becomes machine code. If its invocations need
+//!   nothing of each other, one call goes through a whole row of workgroups.
+//! - [`scalar`]: what each operation means for one lane.
+//! - `tiles`: products of matrices.
+//!
+//! [`Processor`] says what the code is made for: this machine, or those that a program is
+//! built for.
 
 mod analysis;
 mod host;
 mod interpreter;
-mod nothing;
-mod rows;
 cfg_select! {
     all(
         feature = "jit",
@@ -46,11 +50,11 @@ cfg_select! {
         mod jit;
     }
 }
+mod machine;
 pub mod precompiled;
 mod program;
 pub mod scalar;
-mod tile;
-mod uses;
+mod tiles;
 
 pub use host::{Instructions, Processor};
 pub use precompiled::ProcessorCode;

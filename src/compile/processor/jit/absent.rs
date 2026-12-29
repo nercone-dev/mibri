@@ -11,8 +11,12 @@ impl JITCode {
         false
     }
 
-    pub fn compile(_kernel: &Kernel, _lanes: u32) -> Result<(Self, u32), String> {
+    pub fn compile(_kernel: &Kernel, _lanes: u32) -> Result<Self, String> {
         Err("no machine code can be made for this processor or system".to_owned())
+    }
+
+    pub fn context_size(&self) -> u32 {
+        match *self {}
     }
 
     pub fn joins_groups(&self) -> bool {

@@ -1,12 +1,13 @@
-//! Kernels and shaders.
+//! Kernels and shaders: the functions that a device starts at.
 
-use crate::attributes::{KernelAttributes, Marker};
-use crate::body::{Return, Translator};
+use crate::arguments::KernelArguments;
+use crate::body::{Name, Return, Translator};
+use crate::parameter::Parameter;
 use crate::types::Types;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::spanned::Spanned;
-use syn::{Error, FnArg, ItemFn, Pat, Result, ReturnType, Type};
+use syn::{Error, FnArg, ItemFn, Result, ReturnType, Safety, Signature, Type};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Stage {
@@ -15,153 +16,174 @@ pub enum Stage {
     Fragment,
 }
 
-/// A kernel or shader: becomes a function that takes the arguments on the host
+/// A kernel or shader. It becomes a function that takes the arguments on the host
 /// and gives an `Invocation`.
 pub struct Entry {
-    stage: Stage,
-    attributes: KernelAttributes,
-    function: ItemFn,
+    pub stage: Stage,
+    pub arguments: KernelArguments,
+    pub function: ItemFn,
 }
 
 impl Entry {
-    pub fn new(stage: Stage, attributes: KernelAttributes, function: ItemFn) -> Result<Self> {
-        let signature = &function.sig;
-        if signature.asyncness.is_some()
-            || signature.constness.is_some()
-            || !matches!(signature.safety, syn::Safety::Default)
-            || signature.abi.is_some()
-        {
-            return Err(Error::new(signature.span(), "a kernel is a plain function"));
-        }
-        if stage == Stage::Compute && !matches!(signature.output, ReturnType::Default) {
-            return Err(Error::new(
-                signature.output.span(),
-                "a kernel gives its results through `&mut [T]` parameters",
-            ));
-        }
-        if stage == Stage::Vertex && matches!(signature.output, ReturnType::Default) {
-            return Err(Error::new(signature.span(), "a vertex shader gives a position"));
-        }
-        Ok(Self { stage, attributes, function })
-    }
-
     pub fn expand(self) -> Result<TokenStream> {
         let ItemFn { attrs, vis, sig, block, .. } = &self.function;
-        let name = &sig.ident;
-        // Names of the user must not meet it.
-        let invocation = Ident::new("invocation", Span::mixed_site());
-        let (mut arguments, mut buffers) = (0usize, 0usize);
-        let mut parameters = TokenStream::new();
-        let mut keys = TokenStream::new();
-        let mut bindings = TokenStream::new();
-        let mut declarations = TokenStream::new();
-        let returns = if self.stage == Stage::Compute { Return::Kernel } else { Return::Shader };
-        let mut translator = Translator::new(returns);
-        // The type of the body's closure tells apart what types and constants
-        // the kernel is generic over, so they are no part of the key's text.
-        if let Some(lifetime) = sig.generics.lifetimes().next() {
-            return Err(Error::new(lifetime.span(), "a kernel has no lifetimes"));
-        }
+        self.check(sig)?;
+        let mut translator =
+            Translator::new(if self.stage == Stage::Compute { Return::Kernel } else { Return::Shader });
+        let mut host = Host::new();
         for input in &sig.inputs {
             let FnArg::Typed(input) = input else {
                 return Err(Error::new(input.span(), "a kernel is not a method"));
             };
-            let Pat::Ident(pattern) = &*input.pat else {
-                return Err(Error::new(input.pat.span(), "a parameter of a kernel needs a plain name"));
-            };
-            let (ident, ty) = (&pattern.ident, Types::plain(&input.ty));
-            let span = input.span();
-            Marker::check(&input.attrs)?;
-            if Marker::has(&input.attrs, "constant") {
-                parameters.extend(quote!(#ident: #ty,));
-                keys.extend(quote!(#invocation.constant(&#ident);));
-                // The body may run again, for another device.
-                declarations.extend(quote! {
-                    #[allow(unused_variables)]
-                    let #ident = ::core::clone::Clone::clone(&#ident);
-                });
-                continue;
-            }
-            if Marker::has(&input.attrs, "input") {
-                if self.stage != Stage::Fragment {
-                    return Err(Error::new(span, "only a fragment shader has an `#[input]`"));
-                }
-                declarations.extend(quote!(let #ident = ::mibri::kernel::Shader::input::<#ty>();));
-                continue;
-            }
-            arguments += 1;
-            if let Type::Reference(reference) = ty {
-                buffers += 1;
-                let Type::Slice(slice) = &*reference.elem else {
-                    return Err(Error::new(ty.span(), "a parameter is a `&[T]`, a `&mut [T]` or a plain value"));
-                };
-                let element = &slice.elem;
-                let access = if reference.mutability.is_some() { quote!(ReadWrite) } else { quote!(Read) };
-                parameters.extend(quote_spanned!(span=> #ident: &::mibri::Buffer<#element>,));
-                bindings.extend(quote!(#invocation.buffer(#ident, ::mibri::ir::Access::#access);));
-                if reference.mutability.is_none() {
-                    translator.declare_read_only(ident);
-                }
-                declarations.extend(
-                    quote!(let #ident = ::mibri::kernel::View::<#element>::parameter(::mibri::ir::Access::#access);),
-                );
-            } else {
-                parameters.extend(quote_spanned!(span=> #ident: <#ty as ::mibri::kernel::Argument>::Host<'_>,));
-                bindings.extend(quote!(<#ty as ::mibri::kernel::Argument>::bind(#ident, &mut #invocation);));
-                declarations.extend(quote!(let #ident = ::mibri::kernel::Shader::argument::<#ty>();));
-            }
-            if pattern.mutability.is_some() {
-                translator.declare_variable(ident);
-                declarations.extend(quote!(let #ident = ::mibri::kernel::Flow::variable(#ident);));
-            }
+            let parameter = Parameter::new(input, "a parameter of a kernel needs a plain name")?;
+            host.add(&parameter, self.stage, &mut translator)?;
         }
         let body = translator.block(block)?;
-        let finish = match (&self.stage, &sig.output) {
-            (Stage::Vertex, ReturnType::Type(_, ty)) => {
-                let ty = Types::value(ty);
-                quote!(let __output: #ty = { #body }; ::mibri::kernel::VertexOutput::finish(__output);)
-            }
-            (Stage::Fragment, ReturnType::Type(_, ty)) => {
-                let ty = Types::value(ty);
-                quote!(let __output: #ty = { #body }; ::mibri::kernel::Colors::finish(__output);)
-            }
-            _ => quote!(let () = { #body };),
+        let body = self.finish(body);
+        let Host { invocation, arguments, buffers, parameters, keys, bindings, declarations } = &host;
+        // Without constants the body captures nothing, and no copy of it has to be kept.
+        let describe = if keys.is_empty() {
+            quote!(#invocation.static_body(&move || { #declarations #body });)
+        } else {
+            quote!(#invocation.body(move || { #declarations #body });)
         };
         let stage = match self.stage {
             Stage::Compute => quote!(Compute),
             Stage::Vertex => quote!(Vertex),
             Stage::Fragment => quote!(Fragment),
         };
-        let workgroup = match &self.attributes.workgroup {
-            Some(size) => quote!(#invocation.workgroup(#size);),
-            None => TokenStream::new(),
-        };
-        let generics = &sig.generics;
-        let (_, _, conditions) = generics.split_for_impl();
-        let text = name.to_string();
-        let describe = if keys.is_empty() {
-            quote!(#invocation.static_body(&move || { #declarations #finish });)
-        } else {
-            quote!(#invocation.body(move || { #declarations #finish });)
-        };
+        let workgroup = self.arguments.workgroup.iter();
+        let (name, generics) = (&sig.ident, &sig.generics);
+        let (text, conditions) = (name.to_string(), &generics.where_clause);
         let lints = quote!(clippy::let_unit_value, clippy::redundant_locals, clippy::clone_on_copy, unused_braces);
         Ok(quote! {
             #(#attrs)*
             #[allow(#lints, unused_parens, clippy::too_many_arguments)]
-            #vis fn #name #generics(#parameters) -> ::mibri::Invocation #conditions {
-                let mut #invocation = ::mibri::Invocation::with_arguments(
-                    ::mibri::ir::Stage::#stage,
+            #vis fn #name #generics(#parameters) -> ::mibri::support::Invocation #conditions {
+                let mut #invocation = ::mibri::support::Invocation::with_arguments(
+                    ::mibri::support::Stage::#stage,
                     #text,
                     concat!(module_path!(), " ", file!(), ":", line!(), ":", column!()),
                     #arguments,
                     #buffers,
                 );
                 #keys
-                #workgroup
+                #(#invocation.workgroup(#workgroup);)*
                 #bindings
                 #describe
                 #invocation
             }
         })
+    }
+
+    fn check(&self, signature: &Signature) -> Result<()> {
+        let Signature { constness, asyncness, safety, abi, output, .. } = signature;
+        if asyncness.is_some() || constness.is_some() || !matches!(safety, Safety::Default) || abi.is_some() {
+            return Err(Error::new(signature.span(), "a kernel is a plain function"));
+        }
+        let has_result = !matches!(output, ReturnType::Default);
+        if self.stage == Stage::Compute && has_result {
+            return Err(Error::new(output.span(), "a kernel gives its results through `&mut [T]` parameters"));
+        }
+        if self.stage == Stage::Vertex && !has_result {
+            return Err(Error::new(signature.span(), "a vertex shader gives a position"));
+        }
+        // The type of the body's closure tells apart what types and constants
+        // the kernel is generic over, so they are no part of the key's text.
+        match signature.generics.lifetimes().next() {
+            Some(lifetime) => Err(Error::new(lifetime.span(), "a kernel has no lifetimes")),
+            None => Ok(()),
+        }
+    }
+
+    /// The body, whose result goes to the next step of rendering.
+    fn finish(&self, body: TokenStream) -> TokenStream {
+        let ReturnType::Type(_, ty) = &self.function.sig.output else { return quote!(let () = { #body };) };
+        let output = if self.stage == Stage::Vertex { quote!(VertexOutput) } else { quote!(FragmentOutput) };
+        let ty = Types::value(ty);
+        quote!(let __output: #ty = { #body }; ::mibri::support::#output::finish(__output);)
+    }
+}
+
+/// What the parameters become: the function on the host, and the first lines of the body.
+struct Host {
+    /// The variable of the `Invocation`, which names of the user cannot meet.
+    invocation: Ident,
+    /// How many arguments there are, and how many of them are buffers.
+    arguments: usize,
+    buffers: usize,
+    parameters: TokenStream,
+    /// Constants, by which kernels are told apart.
+    keys: TokenStream,
+    /// The arguments given to the invocation.
+    bindings: TokenStream,
+    /// The arguments taken again, in the body.
+    declarations: TokenStream,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            invocation: Ident::new("invocation", Span::mixed_site()),
+            arguments: 0,
+            buffers: 0,
+            parameters: TokenStream::new(),
+            keys: TokenStream::new(),
+            bindings: TokenStream::new(),
+            declarations: TokenStream::new(),
+        }
+    }
+
+    fn add(&mut self, parameter: &Parameter, stage: Stage, translator: &mut Translator) -> Result<()> {
+        if parameter.is_constant {
+            self.constant(parameter);
+        } else if !parameter.is_input {
+            self.argument(parameter, translator)?;
+        } else if stage == Stage::Fragment {
+            let Parameter { name, ty, .. } = parameter;
+            self.declarations.extend(quote!(let #name = ::mibri::support::Shader::input::<#ty>();));
+        } else {
+            return Err(Error::new(parameter.span, "only a fragment shader has an `#[input]`"));
+        }
+        Ok(())
+    }
+
+    fn constant(&mut self, parameter: &Parameter) {
+        let (invocation, Parameter { name, ty, .. }) = (&self.invocation, parameter);
+        self.parameters.extend(quote!(#name: #ty,));
+        self.keys.extend(quote!(#invocation.constant(&#name);));
+        // The body may run again, for another device.
+        self.declarations.extend(quote! {
+            #[allow(unused_variables)]
+            let #name = ::core::clone::Clone::clone(&#name);
+        });
+    }
+
+    fn argument(&mut self, parameter: &Parameter, translator: &mut Translator) -> Result<()> {
+        let (invocation, Parameter { span, name, ty, .. }) = (&self.invocation, parameter);
+        self.arguments += 1;
+        if let Type::Reference(reference) = ty {
+            let Type::Slice(slice) = &*reference.elem else {
+                return Err(Error::new(ty.span(), "a parameter is a `&[T]`, a `&mut [T]` or a plain value"));
+            };
+            let element = &slice.elem;
+            let access = if reference.mutability.is_some() {
+                quote!(::mibri::support::Access::ReadWrite)
+            } else {
+                translator.declare(name, Name::ReadOnly);
+                quote!(::mibri::support::Access::Read)
+            };
+            self.buffers += 1;
+            self.parameters.extend(quote_spanned!(*span=> #name: &::mibri::support::Buffer<#element>,));
+            self.bindings.extend(quote!(#invocation.buffer(#name, #access);));
+            self.declarations.extend(quote!(let #name = ::mibri::support::View::<#element>::parameter(#access);));
+        } else {
+            let argument = quote!(<#ty as ::mibri::support::Argument>);
+            self.parameters.extend(quote_spanned!(*span=> #name: <#ty as ::mibri::support::Argument>::Host<'_>,));
+            self.bindings.extend(quote!(#argument::bind(#name, &mut #invocation);));
+            self.declarations.extend(quote!(let #name = #argument::parameter();));
+        }
+        self.declarations.extend(parameter.variable(translator));
+        Ok(())
     }
 }

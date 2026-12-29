@@ -46,7 +46,7 @@ impl Benchmark {
             setup.as_secs_f64() * 1e3
         );
         for (name, samples) in ["record and run", "replay"].into_iter().zip(times) {
-            Self::report(name, (2 * CHAINS) as f64 * 1e-6, "M/s   ", samples[RUNS / 2] * 1e-3);
+            Self::report(name, (2 * CHAINS) as f64 * 1e-6, "M/s", samples[RUNS / 2] * 1e-3);
         }
         Ok(())
     }

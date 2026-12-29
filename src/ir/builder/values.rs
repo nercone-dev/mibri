@@ -35,111 +35,62 @@ impl Builder {
     /// that targets have to offer.
     fn bit_operation(&mut self, op: UnaryOp, a: ValueID) -> ValueID {
         let scalar = self.scalar(a);
-        let result = if scalar.size() == 8 {
-            let (low, high) = self.halves(a);
-            let (l, h) = (self.emit(Scalar::U32, Op::Unary(op, low)), self.emit(Scalar::U32, Op::Unary(op, high)));
-            let (zero, width) = (self.u32(0), self.u32(32));
-            match op {
-                UnaryOp::CountOnes => self.binary(BinaryOp::Add, l, h),
-                UnaryOp::ReverseBits => {
-                    let whole = self.join(h, l);
-                    return self.bitcast(whole, scalar);
-                }
-                _ => {
-                    let (first, second, tested) = if op == UnaryOp::LeadingZeros { (h, l, high) } else { (l, h, low) };
-                    let empty = self.compare(CompareOp::Eq, tested, zero);
-                    let beyond = self.binary(BinaryOp::Add, second, width);
-                    self.select(empty, beyond, first)
-                }
-            }
-        } else {
-            let unsigned = match scalar.size() {
-                1 => Scalar::U8,
-                2 => Scalar::U16,
-                _ => Scalar::U32,
-            };
-            let raw = self.bitcast(a, unsigned);
-            let raw = self.cast(raw, Scalar::U32);
-            let result = self.emit(Scalar::U32, Op::Unary(op, raw));
-            let missing = self.u32(32 - scalar.bits());
-            let width = self.u32(scalar.bits());
-            match op {
-                UnaryOp::LeadingZeros => self.binary(BinaryOp::Sub, result, missing),
-                UnaryOp::TrailingZeros => self.binary(BinaryOp::Min, result, width),
-                UnaryOp::ReverseBits if scalar.size() < 4 => self.binary(BinaryOp::Shr, result, missing),
-                _ => result,
-            }
+        let unsigned = match scalar.size() {
+            1 => Scalar::U8,
+            2 => Scalar::U16,
+            4 => Scalar::U32,
+            _ => return self.wide_bit_operation(op, a),
+        };
+        let raw = self.bitcast(a, unsigned);
+        let raw = self.cast(raw, Scalar::U32);
+        let result = self.emit(Scalar::U32, Op::Unary(op, raw));
+        let missing = self.u32(32 - scalar.bits());
+        let width = self.u32(scalar.bits());
+        let result = match op {
+            UnaryOp::LeadingZeros => self.binary(BinaryOp::Sub, result, missing),
+            UnaryOp::TrailingZeros => self.binary(BinaryOp::Min, result, width),
+            UnaryOp::ReverseBits if scalar.size() < 4 => self.binary(BinaryOp::Shr, result, missing),
+            _ => result,
         };
         if scalar == Scalar::I32 { self.bitcast(result, scalar) } else { self.cast(result, scalar) }
     }
 
+    /// The same for 64 bits, of which each half is looked at by itself.
+    fn wide_bit_operation(&mut self, op: UnaryOp, a: ValueID) -> ValueID {
+        let scalar = self.scalar(a);
+        let (low, high) = self.halves(a);
+        let (l, h) = (self.emit(Scalar::U32, Op::Unary(op, low)), self.emit(Scalar::U32, Op::Unary(op, high)));
+        let (zero, width) = (self.u32(0), self.u32(32));
+        let result = match op {
+            UnaryOp::CountOnes => self.binary(BinaryOp::Add, l, h),
+            UnaryOp::ReverseBits => {
+                let whole = self.join(h, l);
+                return self.bitcast(whole, scalar);
+            }
+            _ => {
+                let (first, second, tested) = if op == UnaryOp::LeadingZeros { (h, l, high) } else { (l, h, low) };
+                let empty = self.compare(CompareOp::Eq, tested, zero);
+                let beyond = self.binary(BinaryOp::Add, second, width);
+                self.select(empty, beyond, first)
+            }
+        };
+        self.cast(result, scalar)
+    }
+
     /// The low and high halves of a 64-bit value, as `U32`.
-    fn halves(&mut self, a: ValueID) -> (ValueID, ValueID) {
+    pub(super) fn halves(&mut self, a: ValueID) -> (ValueID, ValueID) {
         let whole = self.bitcast(a, Scalar::U64);
         let shift = self.constant(Constant::integer(Scalar::U64, 32));
         let high = self.binary(BinaryOp::Shr, whole, shift);
         (self.cast(whole, Scalar::U32), self.cast(high, Scalar::U32))
     }
 
-    fn join(&mut self, low: ValueID, high: ValueID) -> ValueID {
+    /// The 64 bits, as `U64`, that have these halves.
+    pub(super) fn join(&mut self, low: ValueID, high: ValueID) -> ValueID {
         let shift = self.constant(Constant::integer(Scalar::U64, 32));
         let (low, high) = (self.cast(low, Scalar::U64), self.cast(high, Scalar::U64));
         let high = self.binary(BinaryOp::Shl, high, shift);
         self.binary(BinaryOp::Or, low, high)
-    }
-
-    /// The value of another lane. Targets move 32 bits at a time; other sizes
-    /// are made of that.
-    pub fn shuffle(&mut self, a: ValueID, lane: ValueID) -> ValueID {
-        let scalar = self.scalar(a);
-        match scalar {
-            Scalar::Bool => {
-                let (one, zero) = (self.u32(1), self.u32(0));
-                let word = self.select(a, one, zero);
-                let moved = self.emit(Scalar::U32, Op::Shuffle(word, lane));
-                self.compare(CompareOp::Ne, moved, zero)
-            }
-            _ if scalar.size() == 4 => self.emit(scalar, Op::Shuffle(a, lane)),
-            _ if scalar.size() == 8 => {
-                let (low, high) = self.halves(a);
-                let low = self.emit(Scalar::U32, Op::Shuffle(low, lane));
-                let high = self.emit(Scalar::U32, Op::Shuffle(high, lane));
-                let whole = self.join(low, high);
-                self.bitcast(whole, scalar)
-            }
-            _ => {
-                let raw = if scalar == Scalar::F16 { self.bitcast(a, Scalar::U16) } else { a };
-                let narrow = self.scalar(raw);
-                let word = self.cast(raw, Scalar::U32);
-                let moved = self.emit(Scalar::U32, Op::Shuffle(word, lane));
-                let raw = self.cast(moved, narrow);
-                self.bitcast(raw, scalar)
-            }
-        }
-    }
-
-    /// The derivative in a fragment shader that runs inside a compute kernel,
-    /// where four lanes hold a square of pixels: bit 0 of the lane is x, bit 1
-    /// is y.
-    fn lane_derivative(&mut self, a: ValueID, bit: u32) -> ValueID {
-        let scalar = self.scalar(a);
-        if scalar == Scalar::F16 {
-            // (Some targets keep more digits of a half than its neighbour sees.)
-            let single = self.cast(a, Scalar::F32);
-            let derivative = self.lane_derivative(single, bit);
-            return self.cast(derivative, scalar);
-        }
-        let lane = self.emit(Scalar::U32, Op::Builtin(Builtin::Lane));
-        let bit = self.u32(bit);
-        let zero = self.u32(0);
-        let neighbour = self.binary(BinaryOp::Xor, lane, bit);
-        let other = self.shuffle(a, neighbour);
-        let side = self.binary(BinaryOp::And, lane, bit);
-        let first = self.compare(CompareOp::Eq, side, zero);
-        // Not fused with a product: where both lanes have the same, the derivative is zero.
-        let forward = self.emit(scalar, Op::Binary(BinaryOp::Sub, other, a));
-        let backward = self.emit(scalar, Op::Binary(BinaryOp::Sub, a, other));
-        self.select(first, forward, backward)
     }
 
     pub fn binary(&mut self, op: BinaryOp, a: ValueID, b: ValueID) -> ValueID {
@@ -148,40 +99,21 @@ impl Builder {
             self.error(format!("{op:?} means nothing for {scalar:?}"));
             return a;
         }
-        let (x, y) = (self.constant_of(a), self.constant_of(b));
-        let integer = scalar.is_integer();
-        if let (Some(x), Some(y)) = (x, y)
+        if let (Some(x), Some(y)) = (self.constant_of(a), self.constant_of(b))
             && let Some(result) = x.binary(op, y)
         {
             return self.constant(result);
         }
-        let is = |c: Option<Constant>, v: i32| c.is_some_and(|c| c.is(v));
+        if let Some(operand) = self.operand_as_result(op, a, b) {
+            return operand;
+        }
         match op {
-            BinaryOp::Add if integer && is(y, 0) => return a,
-            BinaryOp::Add if integer && is(x, 0) => return b,
-            BinaryOp::Sub if is(y, 0) => return a,
-            BinaryOp::Mul if is(y, 1) => return a,
-            BinaryOp::Mul if is(x, 1) => return b,
-            BinaryOp::Mul | BinaryOp::And if integer && is(y, 0) => return b,
-            BinaryOp::Mul | BinaryOp::And if integer && is(x, 0) => return a,
-            BinaryOp::Div if is(y, 1) => return a,
-            // (Division by zero gives zero, too.)
-            BinaryOp::Div | BinaryOp::Rem if integer && is(x, 0) => return a,
-            BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr if integer && is(y, 0) => return a,
-            BinaryOp::Shl | BinaryOp::Shr if integer => {
+            BinaryOp::Shl | BinaryOp::Shr => {
                 let mask = self.constant(Constant::integer(scalar, scalar.bits() as i128 - 1));
                 let amount = self.binary(BinaryOp::And, b, mask);
                 return self.emit(scalar, Op::Binary(op, a, amount));
             }
-            BinaryOp::Div | BinaryOp::Rem if integer => return self.divide(op, a, b),
-            BinaryOp::And | BinaryOp::Or if scalar == Scalar::Bool => {
-                for (constant, constant_value, other) in [(x, a, b), (y, b, a)] {
-                    if let Some(constant) = constant {
-                        let keeps_other = (constant.bits == 1) == (op == BinaryOp::And);
-                        return if keeps_other { other } else { constant_value };
-                    }
-                }
-            }
+            BinaryOp::Div | BinaryOp::Rem if scalar.is_integer() => return self.divide(op, a, b),
             BinaryOp::Add | BinaryOp::Sub if scalar.is_float() && self.target.fma && !self.precise => {
                 if let Some(result) = self.contract(op, a, b) {
                     return result;
@@ -195,6 +127,37 @@ impl Builder {
             self.definitions[result.0 as usize] = None;
         }
         result
+    }
+
+    /// The operand that is the result whatever the other one is, as `x` in `x * 1`.
+    fn operand_as_result(&self, op: BinaryOp, a: ValueID, b: ValueID) -> Option<ValueID> {
+        let scalar = self.scalar(a);
+        let (x, y) = (self.constant_of(a), self.constant_of(b));
+        if scalar == Scalar::Bool && matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let (constant, constant_value, other) = match (x, y) {
+                (Some(x), _) => (x, a, b),
+                (_, Some(y)) => (y, b, a),
+                _ => return None,
+            };
+            let keeps_other = (constant.bits == 1) == (op == BinaryOp::And);
+            return Some(if keeps_other { other } else { constant_value });
+        }
+        let integer = scalar.is_integer();
+        let is = |c: Option<Constant>, v: i32| c.is_some_and(|c| c.is(v));
+        match op {
+            BinaryOp::Add if integer && is(y, 0) => Some(a),
+            BinaryOp::Add if integer && is(x, 0) => Some(b),
+            BinaryOp::Sub if is(y, 0) => Some(a),
+            BinaryOp::Mul if is(y, 1) => Some(a),
+            BinaryOp::Mul if is(x, 1) => Some(b),
+            BinaryOp::Mul | BinaryOp::And if integer && is(y, 0) => Some(b),
+            BinaryOp::Mul | BinaryOp::And if integer && is(x, 0) => Some(a),
+            BinaryOp::Div if is(y, 1) => Some(a),
+            // (Division by zero gives zero, too.)
+            BinaryOp::Div | BinaryOp::Rem if integer && is(x, 0) => Some(a),
+            BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr if integer && is(y, 0) => Some(a),
+            _ => None,
+        }
     }
 
     /// Turns a sum with a product into a fused multiply-add.
@@ -217,24 +180,7 @@ impl Builder {
         let scalar = self.scalar(a);
         let number = |value: i128| Constant::integer(scalar, value);
         if let Some(divisor) = self.constant_of(b).and_then(|c| c.as_integer()) {
-            if divisor == 0 {
-                return b;
-            }
-            if divisor == -1 {
-                return match op {
-                    BinaryOp::Div => self.unary(UnaryOp::Neg, a),
-                    _ => self.constant(number(0)),
-                };
-            }
-            if !scalar.is_signed() && divisor.count_ones() == 1 {
-                let (op, operand) = match op {
-                    BinaryOp::Div => (BinaryOp::Shr, divisor.trailing_zeros() as i128),
-                    _ => (BinaryOp::And, divisor - 1),
-                };
-                let operand = self.constant(number(operand));
-                return self.binary(op, a, operand);
-            }
-            return self.emit(scalar, Op::Binary(op, a, b));
+            return self.divide_by_constant(op, a, b, divisor);
         }
         let zero = self.constant(number(0));
         let one = self.constant(number(1));
@@ -255,6 +201,27 @@ impl Builder {
             result = self.select(condition, value, result);
         }
         self.select(by_zero, zero, result)
+    }
+
+    /// The same where `b` is the constant `divisor`.
+    fn divide_by_constant(&mut self, op: BinaryOp, a: ValueID, b: ValueID, divisor: i128) -> ValueID {
+        let scalar = self.scalar(a);
+        let is_division = op == BinaryOp::Div;
+        match divisor {
+            0 => b,
+            -1 if is_division => self.unary(UnaryOp::Neg, a),
+            -1 => self.constant(Constant::integer(scalar, 0)),
+            _ if !scalar.is_signed() && divisor.count_ones() == 1 => {
+                let (op, operand) = if is_division {
+                    (BinaryOp::Shr, divisor.trailing_zeros() as i128)
+                } else {
+                    (BinaryOp::And, divisor - 1)
+                };
+                let operand = self.constant(Constant::integer(scalar, operand));
+                self.binary(op, a, operand)
+            }
+            _ => self.emit(scalar, Op::Binary(op, a, b)),
+        }
     }
 
     pub fn compare(&mut self, op: CompareOp, a: ValueID, b: ValueID) -> ValueID {
@@ -347,120 +314,5 @@ impl Builder {
             return self.constant(constant.bitcast(to));
         }
         self.emit(to, Op::Bitcast(a))
-    }
-
-    /// The largest value a `U32` value can have, as far as it follows from how
-    /// it is computed.
-    pub fn maximum(&self, value: ValueID) -> u32 {
-        self.maximum_within(value, 8)
-    }
-
-    fn maximum_within(&self, value: ValueID, depth: u32) -> u32 {
-        if let Some(maximum) = self.limits.get(&value) {
-            return *maximum;
-        }
-        if depth == 0 || self.scalar(value) != Scalar::U32 {
-            return u32::MAX;
-        }
-        let of = |v: ValueID| self.maximum_within(v, depth - 1);
-        match self.definition(value) {
-            Some(Op::Constant(constant)) => constant.bits as u32,
-            Some(Op::Builtin(Builtin::LocalID(axis))) => self.kernel.workgroup[axis as usize] - 1,
-            Some(Op::Builtin(Builtin::Lane)) => self.target.subgroup_size.max(1) - 1,
-            Some(Op::Binary(op, a, b)) => match op {
-                BinaryOp::Add => of(a).saturating_add(of(b)),
-                BinaryOp::Mul => of(a).saturating_mul(of(b)),
-                BinaryOp::Min | BinaryOp::And => of(a).min(of(b)),
-                BinaryOp::Max => of(a).max(of(b)),
-                // Every bit up to the highest one of both.
-                BinaryOp::Or | BinaryOp::Xor => u32::MAX.checked_shr(of(a).max(of(b)).leading_zeros()).unwrap_or(0),
-                BinaryOp::Shr | BinaryOp::Div => match self.constant_of(b) {
-                    Some(c) if op == BinaryOp::Shr => of(a).wrapping_shr(c.bits as u32),
-                    Some(c) => of(a).checked_div(c.bits as u32).unwrap_or(0),
-                    None => of(a),
-                },
-                BinaryOp::Rem => of(a).min(of(b).max(1) - 1),
-                BinaryOp::Shl => match self.constant_of(b) {
-                    Some(c) => of(a).saturating_mul(1 << (c.bits as u32 & 31)),
-                    None => u32::MAX,
-                },
-                _ => u32::MAX,
-            },
-            Some(Op::Select(_, a, b)) => of(a).max(of(b)),
-            Some(Op::Cast(a)) => match self.scalar(a) {
-                Scalar::Bool => 1,
-                Scalar::U8 => u8::MAX.into(),
-                Scalar::U16 => u16::MAX.into(),
-                _ => u32::MAX,
-            },
-            _ => u32::MAX,
-        }
-    }
-
-    /// Notes that `value` never exceeds `maximum`.
-    pub fn limit(&mut self, value: ValueID, maximum: u32) {
-        self.limits.insert(value, maximum);
-    }
-
-    /// The position of the workgroup in the whole dispatch.
-    pub fn group_id(&mut self, axis: u8) -> ValueID {
-        let id = self.emit(Scalar::U32, Op::Builtin(Builtin::GroupID(axis)));
-        if self.target.max_groups[axis as usize] == u32::MAX {
-            return id;
-        }
-        let first = self.emit(Scalar::U32, Op::Argument(16 + axis as u32 * 4));
-        self.binary(BinaryOp::Add, first, id)
-    }
-
-    /// The number of workgroups in the whole dispatch.
-    pub fn group_count(&mut self, axis: u8) -> ValueID {
-        let count = self.emit(Scalar::U32, Op::Builtin(Builtin::GroupCount(axis)));
-        if self.target.max_groups[axis as usize] == u32::MAX {
-            return count;
-        }
-        // The device knows of a part only. Dispatches whose size it reads
-        // itself are never split.
-        let size = self.emit(Scalar::U32, Op::Argument(axis as u32 * 4));
-        let indirect = self.emit(Scalar::U32, Op::Argument(12));
-        let (zero, one, width) = (self.u32(0), self.u32(1), self.u32(self.kernel.workgroup[axis as usize]));
-        let indirect = self.compare(CompareOp::Ne, indirect, zero);
-        let before = self.binary(BinaryOp::Sub, size, one);
-        let last = self.binary(BinaryOp::Div, before, width);
-        let whole = self.binary(BinaryOp::Add, last, one);
-        self.select(indirect, count, whole)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::kernel::{Expr, Flow, Global, Variable, View};
-    use crate::precompile::Profile;
-
-    /// What is known of indices, so that they need not be compared: `limits` are those of values.
-    fn check(describe: impl Fn(&dyn Fn(ValueID, u32))) {
-        let target = Profile::metal(false).target;
-        let expect = |value: ValueID, limit: u32| {
-            assert_eq!(Builder::with(|b| b.maximum(value)), limit);
-        };
-        Builder::build("limits", Stage::Compute, [1; 3], &target, || describe(&expect)).unwrap();
-    }
-
-    #[test]
-    fn small_integers_and_loops_have_limits() {
-        check(|expect| {
-            let bytes = View::<u8>::parameter(Access::Read);
-            expect(bytes.at(Global::id().x()).get().cast::<u32>().id(), 255);
-            let ranges = [
-                Flow::range::<u32>(0, 16),
-                Flow::range::<u32>(3, 16).rev(),
-                Flow::range::<u32>(0, 16).step_by(3),
-                Flow::range::<u32>(0, 16).step_by(3).rev(),
-            ];
-            for range in ranges {
-                Flow::for_each(range, |i: Expr<u32>| expect(i.id(), 15));
-            }
-            Flow::for_each(Flow::range::<u32>(0, Global::id().x()).rev(), |i| expect(i.id(), u32::MAX));
-        });
     }
 }

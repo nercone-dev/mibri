@@ -1,31 +1,38 @@
 //! Queues, and the way of work through them.
+//!
+//! `VulkanQueue::run` is the only way: it finds out what a submission has to wait for, records it and gives it to the driver.
+
+mod frames;
 
 use super::context::Context;
-use super::encoder::{Encoder, ImageUse, Recorder};
+use super::encoder::{Encoder, ImageUse, Recorder, Transition};
 use super::texture::{TextureRemains, VulkanTexture};
-use super::timeline::{FrameUse, Timeline};
+use super::timeline::Timeline;
 use crate::backend::{Allocation, Command, QueueObject, Resource};
 use crate::commands::Fence;
-use crate::device::Lock;
+use crate::device::QueueKind;
 use crate::error::Result;
-use crate::system::AtomicU64;
+use crate::system::{AtomicU64, Lock};
 use crate::texture::{TextureMemory, TextureStorage};
 use ash::vk;
+use frames::{Frames, LockedFrames};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The images of windows that a submission uses, each of them once.
-#[derive(Clone, Copy)]
-pub(super) enum Frames<'a> {
-    /// Those that a program draws to or reads. If one was shown or replaced, the submission is
-    /// refused.
-    Open(&'a [&'a VulkanTexture]),
-    /// One that nobody else gets any more, but whose image is still there: it is about to be shown.
-    #[cfg_attr(not(feature = "surface"), allow(dead_code))]
-    Closed(&'a VulkanTexture),
+pub(super) struct VulkanQueue {
+    context: Arc<Context>,
+    queue: Arc<Mutex<vk::Queue>>,
+    family: u32,
+    timeline: Arc<Timeline>,
+    /// The number of the last submission.
+    last: AtomicU64,
+    /// The queue that gives textures their first layout, which every other one
+    /// waits for.
+    initializer: Option<Arc<VulkanQueue>>,
+    state: Mutex<QueueState>,
 }
 
 #[derive(Default)]
@@ -36,29 +43,30 @@ struct QueueState {
     leaving: Vec<(u64, TextureRemains)>,
 }
 
-pub(super) struct VulkanQueue {
-    context: Arc<Context>,
-    queue: Arc<Mutex<vk::Queue>>,
-    family: u32,
-    timeline: Arc<Timeline>,
-    last: AtomicU64,
-    /// The queue that gives textures their first layout, which every other one
-    /// waits for.
-    beginner: Option<Arc<VulkanQueue>>,
-    state: Mutex<QueueState>,
+/// What a submission waits for.
+#[derive(Default)]
+struct Waits {
+    infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
+    /// The same timelines, which have to live as long as the work.
+    timelines: Vec<Arc<Timeline>>,
+}
+
+impl Waits {
+    fn add(&mut self, timeline: &Arc<Timeline>, submission: u64) {
+        self.infos.push(timeline.reaches(submission));
+        self.timelines.push(timeline.clone());
+    }
 }
 
 impl VulkanQueue {
     /// Recorders kept for later submissions.
     const KEPT: usize = 8;
-    /// Pages of arguments that each of them keeps.
-    const PAGES: usize = 16;
 
-    pub(super) fn new(context: Arc<Context>, kind: crate::QueueKind, beginner: Option<Arc<Self>>) -> Result<Self> {
-        let (queue, family) = context.queue(kind);
+    pub(super) fn new(context: Arc<Context>, kind: QueueKind, initializer: Option<Arc<Self>>) -> Result<Self> {
+        let (queue, family) = (context.families.queue(kind), context.families.index(kind));
         let timeline = Arc::new(Timeline::new(&context)?);
         let last = AtomicU64::new(0);
-        Ok(Self { context, queue, family, timeline, last, beginner, state: Mutex::default() })
+        Ok(Self { context, queue, family, timeline, last, initializer, state: Mutex::default() })
     }
 
     #[cfg(feature = "surface")]
@@ -78,12 +86,13 @@ impl VulkanQueue {
     /// Gives an image that nobody used yet the layout it has between uses, and
     /// the submission that does it. It is one of its own, so that queues can
     /// use different parts of a texture in any order.
-    pub(super) fn begin(&self, texture: &VulkanTexture) -> Result<u64> {
+    pub(super) fn initialize(&self, texture: &VulkanTexture) -> Result<u64> {
+        let from = ImageUse::any(vk::ImageLayout::UNDEFINED);
+        let fill = Transition { texture, range: texture.range(), from, to: ImageUse::COPY_TO };
         self.run(&[], 0, Frames::Open(&[]), |encoder| {
-            let (from, home) = (ImageUse::any(vk::ImageLayout::UNDEFINED), Encoder::home(texture));
-            encoder.transition(&[(texture, texture.range(), from, ImageUse::COPY_TO)]);
+            encoder.transition([fill]);
             encoder.clear(texture);
-            encoder.transition(&[(texture, texture.range(), ImageUse::COPY_TO, home)]);
+            encoder.transition([Transition { from: fill.to, to: ImageUse::between(texture), ..fill }]);
             Ok(())
         })
     }
@@ -95,8 +104,7 @@ impl VulkanQueue {
     pub(super) fn finish_frame(&self, frame: &VulkanTexture) -> Result<()> {
         let is_ready = {
             let uses = Lock::get(&frame.uses);
-            let is_before = |usage: &FrameUse| Arc::ptr_eq(&usage.timeline, &self.timeline) || usage.is_over();
-            !uses.is_empty() && uses.iter().all(is_before)
+            !uses.is_empty() && uses.iter().all(|usage| usage.is_of(&self.timeline) || usage.is_over())
         };
         if is_ready { Ok(()) } else { self.run(&[], 0, Frames::Closed(frame), |_| Ok(())).map(|_| ()) }
     }
@@ -108,13 +116,9 @@ impl VulkanQueue {
         let signals =
             [vk::SemaphoreSubmitInfo::default().semaphore(semaphore).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let info = vk::SubmitInfo2::default().signal_semaphore_infos(&signals);
-        let queue = Lock::get(&self.queue);
-        // SAFETY: the queue is locked, the structures live until after the call, and the
-        // caller keeps the semaphore until the image was shown.
-        unsafe { self.context.device.queue_submit2(*queue, &[info], vk::Fence::null()) }.map_err(|error| match error {
-            vk::Result::ERROR_DEVICE_LOST => self.context.lose(),
-            error => Context::error(error),
-        })
+        // SAFETY: the structures live until after the call, and the caller keeps the semaphore
+        // until the image was shown.
+        unsafe { self.give(&info) }
     }
 
     /// Calls `note` with each texture of a command.
@@ -163,9 +167,7 @@ impl VulkanQueue {
             && self.is_over(*submission)?
         {
             let Some((_, mut recorder)) = state.running.pop_front() else { break };
-            recorder.waits.clear();
-            // One large submission must not keep its memory for good.
-            recorder.pages.truncate(Self::PAGES);
+            recorder.release();
             if state.idle.len() < Self::KEPT {
                 state.idle.push(recorder);
             }
@@ -173,6 +175,7 @@ impl VulkanQueue {
         Ok(())
     }
 
+    /// A recorder without commands.
     fn recorder(&self, state: &mut QueueState) -> Result<Recorder> {
         self.reclaim(state)?;
         match state.idle.pop() {
@@ -181,34 +184,50 @@ impl VulkanQueue {
         }
     }
 
-    /// Records with `record` and submits. `begun` is the last submission that
+    /// Records with `encode` and submits. `initialized` is the last submission that
     /// gave a texture in use its first layout, and `frames` are the images of windows
-    /// that it uses, each of them once.
-    ///
-    /// These come from the window in no layout, and go back to it after any submission, as
-    /// nobody knows which one is the last. So the first one takes them over, and each leaves
-    /// them ready to be shown: with submissions of their own for that, a picture took three.
+    /// that it uses.
     fn run(
         &self,
-        waits: &[Fence],
-        begun: u64,
+        fences: &[Fence],
+        initialized: u64,
         frames: Frames<'_>,
-        record: impl FnOnce(&mut Encoder<'_>) -> Result<()>,
+        encode: impl FnOnce(&mut Encoder<'_>) -> Result<()>,
     ) -> Result<u64> {
         if self.context.is_lost() {
             return Err(self.context.lose());
         }
         self.release_left();
-        let mut wait_infos = Vec::new();
-        let mut timelines = Vec::new();
-        let mut follow = |timeline: &Arc<Timeline>, submission: u64| {
-            wait_infos.push(timeline.reaches(submission));
-            timelines.push(timeline.clone());
-        };
-        for fence in waits {
+        let mut waits = self.waits(fences, initialized)?;
+        let mut frames = LockedFrames::new(&self.context, frames)?;
+        for usage in frames.uses() {
+            if !usage.is_of(&self.timeline) && !usage.is_over() {
+                waits.add(&usage.timeline, usage.submission);
+            }
+        }
+        let mut state = Lock::get(&self.state);
+        let mut recorder = self.recorder(&mut state)?;
+        recorder.waits = waits.timelines;
+        let submission = self.last.load(Ordering::Acquire) + 1;
+        let recorded = self.record(&mut recorder, submission, &frames, encode);
+        if let Err(error) = recorded.and_then(|()| self.submit_recorded(&recorder, submission, &waits.infos)) {
+            recorder.waits.clear();
+            state.idle.push(recorder);
+            return Err(error);
+        }
+        self.last.store(submission, Ordering::Release);
+        frames.note(&self.timeline, submission);
+        state.running.push_back((submission, recorder));
+        Ok(submission)
+    }
+
+    /// What has to be done before the work after these fences, with textures that were initialized by then.
+    fn waits(&self, fences: &[Fence], initialized: u64) -> Result<Waits> {
+        let mut waits = Waits::default();
+        for fence in fences {
             match fence.queue.as_any().downcast_ref::<Self>() {
                 Some(queue) if Arc::ptr_eq(&queue.context, &self.context) => {
-                    follow(&queue.timeline, fence.submission);
+                    waits.add(&queue.timeline, fence.submission);
                 }
                 // (If it failed, those who read what it wrote get to know.)
                 _ => drop(fence.wait()),
@@ -216,112 +235,93 @@ impl VulkanQueue {
         }
         // Not for the last texture that was made: that may have to wait for
         // work this has nothing to do with.
-        if let Some(beginner) = &self.beginner
-            && !beginner.is_over(begun)?
+        if let Some(initializer) = &self.initializer
+            && !initializer.is_over(initialized)?
         {
-            follow(&beginner.timeline, begun);
+            waits.add(&initializer.timeline, initialized);
         }
-        // The images of windows stay while commands with them are submitted. One submission
-        // at a time changes their layout, after all others that did. (In one order for all,
-        // so that nobody waits for a lock of somebody who waits for theirs.)
-        let _images = self.context.images.read().unwrap_or_else(PoisonError::into_inner);
-        let mut frames = match frames {
-            Frames::Open(frames) => {
-                // Their images may be destroyed already.
-                frames.iter().try_for_each(|frame| frame.check())?;
-                frames.to_vec()
-            }
-            Frames::Closed(frame) => vec![frame],
-        };
-        frames.sort_by_key(|frame| std::ptr::from_ref::<VulkanTexture>(frame).addr());
-        let mut uses: Vec<_> = frames.iter().map(|frame| Lock::get(&frame.uses)).collect();
-        for usage in uses.iter().flat_map(|uses| uses.iter()) {
-            if !Arc::ptr_eq(&usage.timeline, &self.timeline) && !usage.is_over() {
-                follow(&usage.timeline, usage.submission);
-            }
+        Ok(waits)
+    }
+
+    /// Records a submission: what `encode` does, between what every one starts and ends with.
+    fn record(
+        &self,
+        recorder: &mut Recorder,
+        submission: u64,
+        frames: &LockedFrames<'_>,
+        encode: impl FnOnce(&mut Encoder<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let (device, buffer) = (&self.context.device, recorder.buffer);
+        let info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the command buffer was reset and belongs to this thread.
+        unsafe { device.begin_command_buffer(buffer, &info) }.map_err(Context::error)?;
+        let mut encoder = Encoder::new(&self.context, self.family, recorder);
+        encoder.barrier();
+        if !frames.is_empty() {
+            encoder.transition(frames.arrivals());
         }
-        let taken: Vec<_> = frames
-            .iter()
-            .zip(&uses)
-            .map(|(frame, uses)| {
-                let from = if uses.is_empty() { ImageUse::any(vk::ImageLayout::UNDEFINED) } else { ImageUse::SHOWN };
-                (*frame, frame.range(), from, Encoder::home(frame))
-            })
-            .collect();
-        let given: Vec<_> =
-            frames.iter().map(|frame| (*frame, frame.range(), Encoder::home(frame), ImageUse::SHOWN)).collect();
-        let mut state = Lock::get(&self.state);
-        let mut recorder = self.recorder(&mut state)?;
-        recorder.waits = timelines;
-        let device = &self.context.device;
-        let submission = self.last.load(Ordering::Acquire) + 1;
-        let result = (|| {
-            // SAFETY: the command buffer was reset and belongs to this thread;
-            // the structures live until after each call.
-            unsafe {
-                let info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-                device.begin_command_buffer(recorder.buffer, &info).map_err(Context::error)?;
-                let mut encoder = Encoder::new(&self.context, self.family, &mut recorder);
-                encoder.barrier(vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_READ);
-                if !taken.is_empty() {
-                    encoder.transition(&taken);
-                }
-                record(&mut encoder)?;
-                if !given.is_empty() {
-                    encoder.transition(&given);
-                }
-                // The proof comes after all of the work.
-                encoder.barrier(vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_READ);
-                let proof = &self.timeline.proof;
-                device.cmd_fill_buffer(encoder.recorder.buffer, proof.buffer, 0, proof.size(), submission as u32);
-                encoder.barrier(vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
-                device.end_command_buffer(recorder.buffer).map_err(Context::error)?;
-                let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(recorder.buffer)];
-                let signal_infos = [self.timeline.reaches(submission)];
-                let info = vk::SubmitInfo2::default()
-                    .command_buffer_infos(&buffers)
-                    .wait_semaphore_infos(&wait_infos)
-                    .signal_semaphore_infos(&signal_infos);
-                // Before the driver has it: it may be done before that returns.
-                self.timeline.given.store(submission, Ordering::Release);
-                let queue = Lock::get(&self.queue);
-                device.queue_submit2(*queue, &[info], vk::Fence::null()).map_err(|error| match error {
-                    vk::Result::ERROR_DEVICE_LOST => self.context.lose(),
-                    error => Context::error(error),
-                })
-            }
-        })();
-        if let Err(error) = result {
-            recorder.waits.clear();
-            state.idle.push(recorder);
-            return Err(error);
+        encode(&mut encoder)?;
+        if !frames.is_empty() {
+            encoder.transition(frames.departures());
         }
-        self.last.store(submission, Ordering::Release);
-        for uses in &mut uses {
-            // (The last one of a queue is over after all others.)
-            match uses.iter_mut().find(|usage| Arc::ptr_eq(&usage.timeline, &self.timeline)) {
-                Some(usage) => usage.submission = submission,
-                None => uses.push(FrameUse { timeline: self.timeline.clone(), submission }),
-            }
-        }
-        state.running.push_back((submission, recorder));
-        Ok(submission)
+        // The proof comes after all of the work.
+        encoder.barrier();
+        let proof = &self.timeline.proof;
+        // SAFETY: the command buffer is being recorded, and the memory has room for the number.
+        unsafe { device.cmd_fill_buffer(buffer, proof.buffer, 0, proof.size(), submission as u32) };
+        encoder.barrier_for_host();
+        // SAFETY: as above.
+        unsafe { device.end_command_buffer(buffer) }.map_err(Context::error)
+    }
+
+    /// Submits what was recorded.
+    fn submit_recorded(
+        &self,
+        recorder: &Recorder,
+        submission: u64,
+        waits: &[vk::SemaphoreSubmitInfo<'_>],
+    ) -> Result<()> {
+        let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(recorder.buffer)];
+        let signals = [self.timeline.reaches(submission)];
+        let info = vk::SubmitInfo2::default()
+            .command_buffer_infos(&buffers)
+            .wait_semaphore_infos(waits)
+            .signal_semaphore_infos(&signals);
+        // Before the driver has it: it may be done before that returns.
+        self.timeline.submitted.store(submission, Ordering::Release);
+        // SAFETY: the structures live until after the call. The recorder keeps what the work uses.
+        unsafe { self.give(&info) }
+    }
+
+    /// Gives work to the driver.
+    ///
+    /// # Safety
+    ///
+    /// What the structure points to is valid, and what it names stays until the work is done.
+    unsafe fn give(&self, info: &vk::SubmitInfo2<'_>) -> Result<()> {
+        let queue = Lock::get(&self.queue);
+        // SAFETY: the queue is locked, and the caller vouches for the rest.
+        let result = unsafe { self.context.device.queue_submit2(*queue, &[*info], vk::Fence::null()) };
+        result.map_err(|error| match error {
+            vk::Result::ERROR_DEVICE_LOST => self.context.lose(),
+            error => Context::error(error),
+        })
     }
 }
 
 impl QueueObject for VulkanQueue {
     unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Result<u64> {
-        let (mut begun, mut frames) = (0, Vec::<&VulkanTexture>::new());
+        let (mut initialized, mut frames) = (0, Vec::<&VulkanTexture>::new());
         for command in commands.iter() {
             Self::textures(command, |texture| {
-                begun = begun.max(texture.begun());
+                initialized = initialized.max(texture.initialized());
                 if !texture.owned && !frames.iter().any(|frame| std::ptr::eq::<VulkanTexture>(*frame, texture)) {
                     frames.push(texture);
                 }
             });
         }
-        self.run(waits, begun, Frames::Open(&frames), |encoder| {
-            Command::encode(&commands, |command| encoder.encode(command))
+        self.run(waits, initialized, Frames::Open(&frames), |encoder| {
+            Command::for_each_merged(&commands, |command| encoder.encode(command))
         })
     }
 

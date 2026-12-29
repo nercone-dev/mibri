@@ -1,10 +1,15 @@
 //! Vectors.
 
-use super::{Argument, Expr, Integer, IntoValue, KernelType, Leaf, Number, Place, PlaceBase, Real, Staged};
-use crate::ir::{BinaryOp, ValueID};
-use crate::program::Invocation;
+mod functions;
+mod operators;
+
+use super::place::PlaceBase;
+use super::types::{Leaf, Staged};
+use super::{Argument, Expr, IntoValue, KernelType, Number, Place, Primitive};
+use crate::invocation::Invocation;
+use crate::ir::ValueID;
 use bytemuck::{Pod, Zeroable};
-use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Rem, Shl, Shr, Sub};
+pub use functions::PerComponent;
 
 /// `N` components. The same type holds numbers on the host and, as
 /// `Vector<Expr<T>, N>`, values inside a kernel. In memory the components
@@ -32,47 +37,6 @@ pub type UInt3 = Vector<u32, 3>;
 /// Four `u32`.
 pub type UInt4 = Vector<u32, 4>;
 
-macro_rules! constructors {
-    ($($name:ident $type:ident ($($part:ident),*);)*) => {
-        $(
-            /// Makes a vector inside a kernel.
-            pub fn $name($($part: impl IntoValue<$type>),*) -> Vector<Expr<$type>, { [$(stringify!($part)),*].len() }> {
-                Vector([$($part.into_value()),*])
-            }
-        )*
-    };
-}
-
-constructors! {
-    float2 f32 (x, y);
-    float3 f32 (x, y, z);
-    float4 f32 (x, y, z, w);
-    int2 i32 (x, y);
-    int3 i32 (x, y, z);
-    int4 i32 (x, y, z, w);
-    uint2 u32 (x, y);
-    uint3 u32 (x, y, z);
-    uint4 u32 (x, y, z, w);
-}
-
-impl<T: Copy> Vector<T, 4> {
-    /// A vector of these components.
-    pub const fn new(x: T, y: T, z: T, w: T) -> Self {
-        Self([x, y, z, w])
-    }
-}
-
-// SAFETY: transparent over an array of plain data.
-unsafe impl<T: Zeroable, const N: usize> Zeroable for Vector<T, N> {}
-// SAFETY: as above.
-unsafe impl<T: Pod, const N: usize> Pod for Vector<T, N> {}
-
-impl<T: Default + Copy, const N: usize> Default for Vector<T, N> {
-    fn default() -> Self {
-        Self([T::default(); N])
-    }
-}
-
 impl<T: Copy, const N: usize> Vector<T, N> {
     /// A vector whose components are all `value`.
     pub const fn splat(value: T) -> Self {
@@ -90,6 +54,38 @@ impl<T: Copy, const N: usize> Vector<T, N> {
     }
 }
 
+impl<T: Copy> Vector<T, 2> {
+    /// A vector of these components.
+    pub const fn new(x: T, y: T) -> Self {
+        Self([x, y])
+    }
+
+    /// The same with a third component.
+    pub fn extend(self, z: impl Into<T>) -> Vector<T, 3> {
+        Vector([self.0[0], self.0[1], z.into()])
+    }
+}
+
+impl<T: Copy> Vector<T, 3> {
+    /// A vector of these components.
+    pub const fn new(x: T, y: T, z: T) -> Self {
+        Self([x, y, z])
+    }
+
+    /// The same with a fourth component.
+    pub fn extend(self, w: impl Into<T>) -> Vector<T, 4> {
+        Vector([self.0[0], self.0[1], self.0[2], w.into()])
+    }
+}
+
+impl<T: Copy> Vector<T, 4> {
+    /// A vector of these components.
+    pub const fn new(x: T, y: T, z: T, w: T) -> Self {
+        Self([x, y, z, w])
+    }
+}
+
+/// `components: name indices, ...`: the methods that choose components.
 macro_rules! swizzles {
     ($($n:literal: $($name:ident $($index:literal)*),*;)*) => {
         $(
@@ -122,44 +118,39 @@ swizzles! {
        rg 0 1, gb 1 2, ba 2 3, rgb 0 1 2, bgr 2 1 0, gba 1 2 3, rgba 0 1 2 3, bgra 2 1 0 3;
 }
 
-impl<T: Copy> Vector<T, 2> {
-    /// A vector of these components.
-    pub const fn new(x: T, y: T) -> Self {
-        Self([x, y])
-    }
-
-    /// The same with a third component.
-    pub fn extend(self, z: impl Into<T>) -> Vector<T, 3> {
-        Vector([self.0[0], self.0[1], z.into()])
-    }
-}
-
-impl<T: Copy> Vector<T, 3> {
-    /// A vector of these components.
-    pub const fn new(x: T, y: T, z: T) -> Self {
-        Self([x, y, z])
-    }
-
-    /// The same with a fourth component.
-    pub fn extend(self, w: impl Into<T>) -> Vector<T, 4> {
-        Vector([self.0[0], self.0[1], self.0[2], w.into()])
-    }
-}
-
-/// Constants where a value of the kernel is asked for by `Into`.
-macro_rules! constants_into {
-    ($($type:ty),*) => {
+macro_rules! constructors {
+    ($($name:ident $type:ident ($($part:ident),*);)*) => {
         $(
-            impl From<$type> for Expr<$type> {
-                fn from(value: $type) -> Self {
-                    value.constant()
-                }
+            /// Makes a vector inside a kernel.
+            pub fn $name($($part: impl IntoValue<$type>),*) -> Vector<Expr<$type>, { [$(stringify!($part)),*].len() }> {
+                Vector([$($part.into_value()),*])
             }
         )*
     };
 }
 
-constants_into!(f32, f64, u32, i32, u64, i64, u16, i16, u8, i8, half::f16);
+constructors! {
+    float2 f32 (x, y);
+    float3 f32 (x, y, z);
+    float4 f32 (x, y, z, w);
+    int2 i32 (x, y);
+    int3 i32 (x, y, z);
+    int4 i32 (x, y, z, w);
+    uint2 u32 (x, y);
+    uint3 u32 (x, y, z);
+    uint4 u32 (x, y, z, w);
+}
+
+// SAFETY: transparent over an array of plain data.
+unsafe impl<T: Zeroable, const N: usize> Zeroable for Vector<T, N> {}
+// SAFETY: as above.
+unsafe impl<T: Pod, const N: usize> Pod for Vector<T, N> {}
+
+impl<T: Default + Copy, const N: usize> Default for Vector<T, N> {
+    fn default() -> Self {
+        Self([T::default(); N])
+    }
+}
 
 // SAFETY: transparent over an array of scalars.
 unsafe impl<T: Number, const N: usize> KernelType for Vector<T, N> {
@@ -204,7 +195,7 @@ impl<T: Number, const N: usize> IntoValue<Vector<T, N>> for Vector<Expr<T>, N> {
     }
 }
 
-impl<T: super::Primitive, const N: usize> Staged for Vector<Expr<T>, N>
+impl<T: Primitive, const N: usize> Staged for Vector<Expr<T>, N>
 where
     Vector<T, N>: KernelType<Value = Self>,
 {
@@ -212,262 +203,5 @@ where
 
     fn stage(self) -> Self {
         self
-    }
-}
-
-/// Operators of vectors, per component. The other side is a vector of anything
-/// that the components take, or one number.
-macro_rules! vector_operators {
-    ($bound:ident: $($trait:ident $method:ident),*) => {
-        $(
-            impl<A: $trait<B>, B, const N: usize> $trait<Vector<B, N>> for Vector<A, N> {
-                type Output = Vector<A::Output, N>;
-
-                fn $method(self, other: Vector<B, N>) -> Self::Output {
-                    let mut others = other.0.into_iter();
-                    Vector(self.0.map(|a| match others.next() {
-                        Some(b) => a.$method(b),
-                        None => unreachable!("both vectors have the same length"),
-                    }))
-                }
-            }
-
-            impl<T: $bound, const N: usize> $trait<Expr<T>> for Vector<Expr<T>, N> {
-                type Output = Self;
-
-                fn $method(self, other: Expr<T>) -> Self {
-                    self.map(|a| a.$method(other))
-                }
-            }
-
-            impl<T: $bound, const N: usize> $trait<T> for Vector<Expr<T>, N> {
-                type Output = Self;
-
-                fn $method(self, other: T) -> Self {
-                    self.map(|a| a.$method(other))
-                }
-            }
-
-            impl<T: $bound, const N: usize> $trait<Vector<Expr<T>, N>> for Expr<T> {
-                type Output = Vector<Expr<T>, N>;
-
-                fn $method(self, other: Vector<Expr<T>, N>) -> Self::Output {
-                    other.map(|b| self.$method(b))
-                }
-            }
-        )*
-    };
-}
-
-/// Operators with a constant on the left, or without anything of a kernel.
-/// Rust allows them for one type at a time only.
-macro_rules! constant_operators {
-    ($operators:tt: $($type:ty),*) => {
-        $(constant_operators!(@ $type; $operators);)*
-    };
-    (@ $type:ty; [$($trait:ident $method:ident),*]) => {
-        $(
-            impl<const N: usize> $trait<$type> for Vector<$type, N> {
-                type Output = Self;
-
-                fn $method(self, other: $type) -> Self {
-                    self.map(|a| a.$method(other))
-                }
-            }
-
-            impl<const N: usize> $trait<Vector<Expr<$type>, N>> for $type {
-                type Output = Vector<Expr<$type>, N>;
-
-                fn $method(self, other: Vector<Expr<$type>, N>) -> Self::Output {
-                    other.map(|b| self.$method(b))
-                }
-            }
-        )*
-    };
-}
-
-vector_operators!(Number: Add add, Sub sub, Mul mul, Div div);
-vector_operators!(Integer: Rem rem, Shl shl, Shr shr, BitAnd bitand, BitOr bitor, BitXor bitxor);
-constant_operators!([Add add, Sub sub, Mul mul, Div div]: f32, f64, half::f16, u32, i32, u64, i64, u16, i16, u8, i8);
-
-impl<T: Neg<Output = T>, const N: usize> Neg for Vector<T, N> {
-    type Output = Self;
-
-    fn neg(self) -> Self {
-        Self(self.0.map(|v| -v))
-    }
-}
-
-/// One number or one per component.
-pub trait PerComponent<T: Number, const N: usize> {
-    /// A value for each component.
-    fn components(self) -> [Expr<T>; N];
-}
-
-impl<T: Number, const N: usize> PerComponent<T, N> for Vector<Expr<T>, N> {
-    fn components(self) -> [Expr<T>; N] {
-        self.0
-    }
-}
-
-impl<T: Number, const N: usize> PerComponent<T, N> for Vector<T, N> {
-    fn components(self) -> [Expr<T>; N] {
-        self.0.map(KernelType::constant)
-    }
-}
-
-impl<T: Number, const N: usize> PerComponent<T, N> for Expr<T> {
-    fn components(self) -> [Expr<T>; N] {
-        [self; N]
-    }
-}
-
-impl<T: Number, const N: usize> PerComponent<T, N> for T {
-    fn components(self) -> [Expr<T>; N] {
-        [self.constant(); N]
-    }
-}
-
-/// Per component, like the operators.
-impl<T: Number, const N: usize> Vector<Expr<T>, N> {
-    fn with(self, op: BinaryOp, other: impl PerComponent<T, N>) -> Self {
-        self.zip(Vector(other.components()), |a, b| a.binary(op, b))
-    }
-
-    /// The smaller of each two components.
-    pub fn min(self, other: impl PerComponent<T, N>) -> Self {
-        self.with(BinaryOp::Min, other)
-    }
-
-    /// The larger of each two components.
-    pub fn max(self, other: impl PerComponent<T, N>) -> Self {
-        self.with(BinaryOp::Max, other)
-    }
-
-    /// Each component held to the range from `low` to `high`.
-    pub fn clamp(self, low: impl PerComponent<T, N>, high: impl PerComponent<T, N>) -> Self {
-        self.max(low).min(high)
-    }
-
-    /// The components without their signs.
-    pub fn abs(self) -> Self {
-        self.map(Expr::abs)
-    }
-
-    /// Converts each component as `as` does.
-    pub fn cast<U: Number>(self) -> Vector<Expr<U>, N> {
-        self.map(Expr::cast)
-    }
-
-    /// The sum of the components.
-    pub fn sum(self) -> Expr<T> {
-        let [first, rest @ ..] = &self.0[..] else { return T::from_f64(0.0).constant() };
-        rest.iter().fold(*first, |sum, v| sum + *v)
-    }
-
-    /// The scalar product.
-    pub fn dot(self, other: Self) -> Expr<T> {
-        (self * other).sum()
-    }
-
-    /// The component `index`, or the last one beyond the end.
-    pub fn component(self, index: impl IntoValue<u32>) -> Expr<T> {
-        let index = index.into_value();
-        let last = self.0[N - 1];
-        (0..N - 1)
-            .rev()
-            .fold(last, |other, i| index.compare(crate::ir::CompareOp::Eq, i as u32).select::<T>(self.0[i], other))
-    }
-}
-
-impl<T: Integer, const N: usize> Vector<Expr<T>, N> {
-    /// Whether all components are equal.
-    pub fn equals(self, other: impl PerComponent<T, N>) -> Expr<bool> {
-        let other = other.components();
-        let mut result = true.constant();
-        for (a, b) in self.0.into_iter().zip(other) {
-            result = result & a.compare(crate::ir::CompareOp::Eq, b);
-        }
-        result
-    }
-}
-
-impl<T: Real, const N: usize> Vector<Expr<T>, N> {
-    /// The length of the vector.
-    pub fn length(self) -> Expr<T> {
-        self.dot(self).sqrt()
-    }
-
-    /// The distance between two points.
-    pub fn distance(self, other: Self) -> Expr<T> {
-        (self - other).length()
-    }
-
-    /// The vector of length one in the same direction. A zero vector gives NaN.
-    pub fn normalize(self) -> Self {
-        self * self.dot(self).recip_sqrt()
-    }
-
-    /// Each component rounded down.
-    pub fn floor(self) -> Self {
-        self.map(Expr::floor)
-    }
-
-    /// What each component has beyond the whole number below it.
-    pub fn fract(self) -> Self {
-        self.map(Expr::fract)
-    }
-
-    /// The square root of each component.
-    pub fn sqrt(self) -> Self {
-        self.map(Expr::sqrt)
-    }
-
-    /// Each component to the power of the one of `exponent`.
-    pub fn powf(self, exponent: impl PerComponent<T, N>) -> Self {
-        self.zip(Vector(exponent.components()), |a, b| a.powf(b))
-    }
-
-    /// `self * (1 - t) + other * t`
-    pub fn mix(self, other: Self, t: impl IntoValue<T>) -> Self {
-        let t = t.into_value();
-        self.zip(other, |a, b| a.mix(b, t))
-    }
-
-    /// The direction of light coming along `self` off a surface with this
-    /// normal.
-    pub fn reflect(self, normal: Self) -> Self {
-        self - normal * (self.dot(normal) * T::from_f64(2.0))
-    }
-}
-
-impl<T: Number> Vector<Expr<T>, 3> {
-    /// The vector product.
-    pub fn cross(self, other: Self) -> Self {
-        self.yzx() * other.zxy() - self.zxy() * other.yzx()
-    }
-}
-
-impl<const N: usize> Vector<f32, N> {
-    /// The scalar product.
-    pub fn dot(self, other: Self) -> f32 {
-        self.0.iter().zip(other.0).map(|(a, b)| a * b).sum()
-    }
-
-    /// The length of the vector.
-    pub fn length(self) -> f32 {
-        self.dot(self).sqrt()
-    }
-
-    /// The vector of length one in the same direction. A zero vector gives NaN.
-    pub fn normalize(self) -> Self {
-        self / self.length()
-    }
-}
-
-impl Vector<f32, 3> {
-    /// The vector product.
-    pub fn cross(self, other: Self) -> Self {
-        self.yzx() * other.zxy() - self.zxy() * other.yzx()
     }
 }

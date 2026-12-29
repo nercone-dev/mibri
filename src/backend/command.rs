@@ -1,9 +1,9 @@
-//! The steps of the work that a queue does.
+//! The steps of the work that a queue does. (Those of a render pass are in `render`.)
 
-use super::{Allocation, Program};
+use super::{Allocation, Program, RenderPass};
+use crate::error::Result;
+use crate::invocation::Arguments;
 use crate::ir::Access;
-use crate::program::Arguments;
-use crate::render::RenderPass;
 use crate::texture::{SamplerStorage, TextureMemory, TextureRegion};
 use std::sync::Arc;
 
@@ -99,74 +99,13 @@ pub enum Command {
 }
 
 impl Command {
-    /// A run of adjoining copies or fills may go to the driver together.
-    /// Keep the original ranges in the schedule, including for reporting a
-    /// failed write to just one of them. Never look past a barrier.
-    #[cfg(any(
-        test,
-        feature = "cpu",
-        all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
-        all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")),
-        all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
-    ))]
-    pub(crate) fn merged(&self, rest: &[Self]) -> Option<(Self, usize)> {
-        match self {
-            Self::Copy { from, to, size } => {
-                let mut total = *size;
-                let mut count = 0;
-                for command in rest {
-                    let Self::Copy { from: next, to: dest, size } = command else { break };
-                    if !Arc::ptr_eq(&from.0, &next.0)
-                        || !Arc::ptr_eq(&to.0, &dest.0)
-                        || from.1 + total != next.1
-                        || to.1 + total != dest.1
-                    {
-                        break;
-                    }
-                    // Two legal copies within a buffer may overlap when joined.
-                    if Arc::ptr_eq(&from.0, &to.0) && from.1.abs_diff(to.1) < total + size {
-                        break;
-                    }
-                    total += size;
-                    count += 1;
-                }
-                (count > 0).then(|| (Self::Copy { from: from.clone(), to: to.clone(), size: total }, count))
-            }
-            Self::Fill { memory, offset, size, value } => {
-                let mut total = *size;
-                let mut count = 0;
-                for command in rest {
-                    let Self::Fill { memory: next, offset: at, size, value: word } = command else { break };
-                    if !Arc::ptr_eq(memory, next) || *offset + total != *at || value != word {
-                        break;
-                    }
-                    total += size;
-                    count += 1;
-                }
-                (count > 0).then(|| {
-                    (Self::Fill { memory: memory.clone(), offset: *offset, size: total, value: *value }, count)
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// What the GPU encoders have to visit, without allocating a second list.
-    #[cfg(any(
-        all(any(feature = "cuda", feature = "hip"), any(target_os = "linux", windows), target_pointer_width = "64"),
-        all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")),
-        all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple"))))
-    ))]
-    pub(crate) fn encode(
-        mut commands: &[Self],
-        mut visit: impl FnMut(&Self) -> crate::error::Result<()>,
-    ) -> crate::error::Result<()> {
+    /// Calls `visit` for each command, with adjoining copies and fills as one.
+    #[allow(dead_code)] // (Not in a build without backends.)
+    pub(crate) fn for_each_merged(mut commands: &[Self], mut visit: impl FnMut(&Self) -> Result<()>) -> Result<()> {
         while let Some((first, rest)) = commands.split_first() {
-            if matches!(first, Self::Copy { .. } | Self::Fill { .. })
-                && let Some((merged, extra)) = first.merged(rest)
-            {
+            if let Some((merged, count)) = first.merged(rest) {
                 visit(&merged)?;
-                commands = &rest[extra..];
+                commands = &rest[count..];
             } else {
                 visit(first)?;
                 commands = rest;
@@ -174,12 +113,59 @@ impl Command {
         }
         Ok(())
     }
+
+    /// This copy or fill together with those at the beginning of `rest` that go on where it
+    /// ends, and how many these are. `None` if there are none.
+    ///
+    /// This is only for giving them to the driver. The schedule keeps the original ranges, also
+    /// to report a failed write to just one of them.
+    #[allow(dead_code)] // (Not in a build without backends.)
+    pub(crate) fn merged(&self, rest: &[Self]) -> Option<(Self, usize)> {
+        let (Self::Copy { size, .. } | Self::Fill { size, .. }) = self else { return None };
+        let (mut total, mut count) = (*size, 0);
+        for command in rest {
+            let Some(size) = self.continued_by(total, command) else { break };
+            total += size;
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let mut merged = self.clone();
+        if let Self::Copy { size, .. } | Self::Fill { size, .. } = &mut merged {
+            *size = total;
+        }
+        Some((merged, count))
+    }
+
+    /// The size of `next`, if it goes on where this copy or fill would end if it had `size` bytes.
+    fn continued_by(&self, size: u64, next: &Self) -> Option<u64> {
+        match (self, next) {
+            (Self::Copy { from, to, .. }, Self::Copy { from: next_from, to: next_to, size: more }) => {
+                let adjoins = Arc::ptr_eq(&from.0, &next_from.0)
+                    && Arc::ptr_eq(&to.0, &next_to.0)
+                    && from.1 + size == next_from.1
+                    && to.1 + size == next_to.1;
+                // Two legal copies within a buffer may overlap when joined.
+                let overlaps = Arc::ptr_eq(&from.0, &to.0) && from.1.abs_diff(to.1) < size + more;
+                (adjoins && !overlaps).then_some(*more)
+            }
+            (
+                Self::Fill { memory, offset, value, .. },
+                Self::Fill { memory: next_memory, offset: next_offset, size: more, value: next_value },
+            ) => {
+                let adjoins = Arc::ptr_eq(memory, next_memory) && offset + size == *next_offset;
+                (adjoins && value == next_value).then_some(*more)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::host::HostAllocation;
+    use crate::backend::HostAllocation;
     use crate::buffer::MemoryLocation;
 
     #[test]

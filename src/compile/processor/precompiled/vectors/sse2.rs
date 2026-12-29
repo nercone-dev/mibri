@@ -69,11 +69,6 @@ integers!(i32, u32);
 
 impl Vectors for Usual {
     #[inline(always)]
-    unsafe fn i32_to_f32<const N: usize>(a: Lanes<i32, N>) -> Lanes<f32, N> {
-        registers!(4: |a: __m128i| -> __m128 { _mm_cvtepi32_ps(a) }, a.map(Convert::convert))
-    }
-
-    #[inline(always)]
     unsafe fn select<T: Copy, const N: usize>(mask: Mask<N>, yes: Lanes<T, N>, no: Lanes<T, N>) -> Lanes<T, N> {
         if size_of::<T>() != 4 {
             return mask.select(yes, no);
@@ -81,5 +76,10 @@ impl Vectors for Usual {
         registers!(4: |mask: __m128i, yes: __m128i, no: __m128i| -> __m128i {
             _mm_or_si128(_mm_and_si128(mask, yes), _mm_andnot_si128(mask, no))
         }, mask.select(yes, no))
+    }
+
+    #[inline(always)]
+    unsafe fn i32_to_f32<const N: usize>(a: Lanes<i32, N>) -> Lanes<f32, N> {
+        registers!(4: |a: __m128i| -> __m128 { _mm_cvtepi32_ps(a) }, a.map(Convert::convert))
     }
 }

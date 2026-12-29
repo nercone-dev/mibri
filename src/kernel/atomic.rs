@@ -1,7 +1,7 @@
 //! Atomic operations.
 
 use super::{Expr, Flow, Integer, IntoValue, Number, Place, PlaceRoot, Variable};
-use crate::ir::{AtomicOp, Builder, MemoryPlace, Op, Scalar, SharedID};
+use crate::ir::{AtomicOp, Builder, CompareOp, MemoryPlace, Op, Scalar};
 
 /// Scalars with atomic operations. Those of an [`Integer`] have more than `f32`.
 pub trait AtomicNumber: Number {}
@@ -30,7 +30,7 @@ impl<T: AtomicNumber> Place<T> {
                 return Self::from_bits(self.bits().atomic(op, Self::to_bits(value)));
             }
         }
-        let place = self.atomic_place();
+        let place = self.memory();
         Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::Atomic { op, place, value: value.id() })))
     }
 
@@ -47,16 +47,8 @@ impl<T: AtomicNumber> Place<T> {
         Expr::new(Builder::with(|b| b.bitcast(bits.id(), T::SCALAR)))
     }
 
-    fn atomic_place(self) -> MemoryPlace {
-        Builder::with(|b| b.expect_own(self.base.kernel));
-        match self.base.root {
-            PlaceRoot::Buffer(address) => MemoryPlace::Buffer(address),
-            PlaceRoot::Shared { first, index } => MemoryPlace::Shared { id: SharedID(first.0 + self.base.leaf), index },
-            PlaceRoot::Local { .. } => Builder::with(|b| {
-                b.error("atomic operations work on buffers and shared arrays, not on local variables");
-                MemoryPlace::Shared { id: SharedID(0), index: b.u32(0) }
-            }),
-        }
+    fn memory(self) -> MemoryPlace {
+        self.base.memory("atomic operations work on buffers and shared arrays, not on local variables")
     }
 
     /// Exchanges the sum until nobody was faster. What is compared stays an integer: on its
@@ -70,7 +62,7 @@ impl<T: AtomicNumber> Place<T> {
                 let sum = Self::to_bits(Self::from_bits(expected) + value);
                 let found = self.bits().atomic_compare_exchange(expected, sum);
                 old.set(found);
-                Flow::if_then(found.compare(crate::ir::CompareOp::Eq, expected), Flow::break_loop);
+                Flow::if_then(found.compare(CompareOp::Eq, expected), Flow::break_loop);
             },
         );
         Self::from_bits(old.get())
@@ -133,7 +125,7 @@ impl<T: AtomicNumber + Integer> Place<T> {
     /// `expected` exactly if it did.
     pub fn atomic_compare_exchange(self, expected: impl IntoValue<T>, value: impl IntoValue<T>) -> Expr<T> {
         let (expected, value) = (expected.into_value().id(), value.into_value().id());
-        let place = self.atomic_place();
+        let place = self.memory();
         Expr::new(Builder::with(|b| b.emit(T::SCALAR, Op::CompareExchange { place, expected, value })))
     }
 }

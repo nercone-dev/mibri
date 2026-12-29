@@ -1,55 +1,90 @@
 # Performance
 
-Mibri compiles each kernel for the device, so the same source is a good start on all
-of them. What decides is mostly how a kernel uses memory.
+Mibri compiles each kernel for the device, so the same source is a good start on all of them. What
+decides the speed is mostly how a kernel uses memory, and how often the host and the device wait for
+each other.
 
-## Rules that hold everywhere
+The most important rules:
 
-- **Submit work together.** Record several dispatches into one `Commands`. Starting
-  work and waiting for it costs from some microseconds to a fraction of a millisecond.
-- **Reuse recurring work.** A [plan](devices.md#reusable-plans) pays for argument
-  packing, validation and scheduling once. It holds on to its temporary allocations.
-  Use `Commands::submit` directly for work that runs just once.
-- **Record adjacent transfers in order.** Backends join copies whose sources and
-  destinations are both contiguous in their respective buffers. Adjacent fills of
-  the same word can also share one operation. A dependency barrier ends the run.
-- **Leave data on the device.** Reading results after every step makes both sides
-  wait. `fence.is_done()` asks without waiting.
-- **Make things known early.** `#[constant]` parameters, generic types and `#[unroll]`
-  let the compiler remove work. But each new value compiles another kernel, so use them
-  for what has few values.
+1. [Compile your kernels with the program](precompiling.md), above all for CPUs.
+2. Submit work together, and leave data on the device.
+3. Use the [algorithms](algorithms.md) where they fit. `MatMul`, for example, uses the matrix units
+   of the device.
+4. Measure with `--release`, and after the device has been busy for a second.
+
+## Submitting work
+
+- **Submit work together.** Record several dispatches into one `Commands`. Starting work and waiting
+  for it costs from some microseconds to a fraction of a millisecond.
+- **Leave data on the device.** If you read results after every step, both sides wait.
+  `fence.is_done()` asks without waiting.
+- **Reuse recurring work.** A [plan](commands.md#reusable-plans) packs arguments, checks them and
+  schedules the work only once. It keeps its temporary memory, so use `Commands::submit` for work
+  that runs just once.
+- **Record adjacent copies in order.** Copies whose sources and destinations both follow each other
+  in their buffers are joined into one. Adjacent fills with the same value can also be joined. A
+  dependency between commands ends such a run.
+- **Read into memory that you have.** `Buffer::read` makes a new vector each time, and the system
+  can take longer to give its pages than the copy takes. `Buffer::read_into` can be several times as
+  fast.
+
+## Kernels
+
+- **Make things known early.** `#[constant]` parameters, generic types and `#[unroll]` let the
+  compiler remove work. Each new value compiles another kernel, so use them for what has few values.
+- **Let the size of the dispatch say how much there is to do**, and do not write loops of your own
+  over invocations. If the invocations of a kernel need nothing of each other, Mibri divides them
+  for you: a CPU goes through whole rows of them in one loop, and a GPU fills its lanes, even with
+  `workgroup = 1`.
 - **Prefer subgroups to shared memory, and both to atomic operations** on buffers.
-- **Pick the narrowest type that suffices.** `f16`, `u8` and `u16` in buffers save
-  memory traffic even where the arithmetic uses 32 bits.
-- **Give indices a chance.** Checks are left out where Mibri sees that an index fits. Of an index that is
-  a sum of positions, numbers of loops and values from outside of the loop, times constants, it is asked once before the loop
-  whether it stays inside. So `row * width + x` is better than an index that is counted up in a variable, and
-  `for` better than `while`. `Language::unchecked` hardly helps any more; measure first.
-- **Keep checked stores out of inner loops** where you can: a checked load costs a
-  comparison, a checked store or atomic operation also a branch.
-- **Do not let lanes read shared memory a power of two apart.** The memory is made of
-  banks that serve one lane at a time, and with rows of 64, 128 or 256 bytes all lanes
-  ask the same one. A few unused elements between the rows can make a kernel half as fast
-  again.
-- **Use the algorithms.** `MatMul` uses the matrix units of the device. `Tile` gives
-  kernels of your own the same units.
-- **Let the size of a dispatch say how much there is to do,** and not loops of your own over
-  invocations. Kernels whose invocations need nothing of each other are divided for you: a processor goes
-  through whole rows of them in one loop, and a GPU fills its lanes, also with `workgroup = 1`.
+- **Use the narrowest type that suffices.** `f16`, `u8` and `u16` in buffers save memory traffic,
+  even where the arithmetic uses 32 bits.
+- **Spread out rows in shared memory.** Shared memory consists of banks that serve one lane at a
+  time. If lanes read rows of 64, 128 or 256 bytes, all of them ask the same bank. A few unused
+  elements between the rows can make a kernel 1.5 times as fast.
+
+### Indices and loops
+
+Mibri [checks indices](kernels.md#indices), and leaves the check out where it sees that an index
+fits.
+
+Inside a loop, Mibri can ask once before the loop instead of in each round. This works for an index
+that is a sum of positions, loop counters and values from outside of the loop, each times a
+constant. So:
+
+- Write `row * width + x`, and do not count an index up in a variable.
+- Prefer `for` to `while`.
+- Keep stores that need a check out of inner loops where you can. A checked load costs a comparison.
+  A checked store or atomic operation also costs a branch.
+
+`Language::unchecked` hardly helps any more. Measure before you use it.
+
+## Rendering
+
 - **Discard what a pass leaves over.** Depths, and samples that were averaged, need not go to memory
   ([rendering.md](rendering.md#targets)).
-- **Do not draw for a window that nobody sees** ([rendering.md](rendering.md#windows)).
-- **Read into memory that you have.** `Buffer::read` makes a new vector each time, and the system can take
-  longer to give its pages than the copy takes. `Buffer::read_into` can be several times as fast.
-- **Keep textures in one atlas or array, and draws in one call,** where nothing changes between
-  them: instances cost next to nothing, a draw of its own about a microsecond.
-- **Measure after a second of work.** Graphics cards raise their clocks under load, and
-  how soon depends on the driver: the same card and kernel ran at 1.8 GHz through Vulkan
-  and at 3 GHz through HIP for the first half second.
+- **Do not draw for a window that nobody sees**
+  ([rendering.md](rendering.md#windows-that-nobody-sees)).
+- **Use one atlas or array of textures, and one draw,** where nothing else changes between objects.
+  Instances cost next to nothing. A draw of its own costs about a microsecond.
+
+Metal and Vulkan draw with the rendering hardware. On CPU, CUDA and HIP, a rasterizer written as
+kernels does the work. It gives correct pictures on every device, and suits offline pictures, pages
+and tests. For a game, choose Metal or Vulkan.
+
+With this rasterizer:
+
+- Consecutive draws with the same shaders and state are done together, whatever their arguments are.
+  Sort draws by shaders where their order does not matter.
+- On the CPU, a draw costs what it covers. On CUDA and HIP, each draw also looks at every tile
+  inside of its scissor, so narrow scissors help there.
+- A draw with many triangles needs memory for them. It takes several steps when
+  `DeviceOptions::raster_memory` is not enough.
 
 ## Adapting to the device
 
-A kernel can ask about its target while it is recorded, and choose without cost:
+A kernel can ask about its device while it is [recorded](kernels.md#constants-and-generic-kernels).
+The choice costs nothing when the kernel runs:
 
 ```rust
 use mibri::prelude::*;
@@ -84,73 +119,78 @@ assert_eq!(out.read()?, [64.0, 64.0]);
 # }
 ```
 
-Subgroups have 32 lanes on NVIDIA, Apple and most AMD GPUs, 8 to 32 on Intel, and by
-default 8 on the CPU, or 32 where it interprets (`DeviceOptions::cpu_subgroup_size`).
-
-## Matrix units
-
-`Tile::shapes()` lists the products that a device has instructions for:
-
-| | Shapes (rows x inner x columns) |
+| Device | Lanes of a subgroup |
 |---|---|
-| Metal | 8 x 8 x 8 of `f32` or `f16`. From the M5 on also 32 x 32 x 32 of `f16`, and of `i8` and `u8` with sums of 32 bits, and 16 x 32 x 32 of `f32`, which are much faster (macOS 26.2 or newer) |
+| NVIDIA, Apple, most AMD GPUs | 32 |
+| Intel GPUs | 8 to 32 |
+| CPU | 8 by default, or 32 where it interprets (`DeviceOptions::cpu_subgroup_size`) |
+
+### Matrix units
+
+`Tile` gives your own kernels the matrix units that `MatMul` uses. `Tile::shapes()` lists the
+products that a device has instructions for. There may be none, and shapes need not be cubes.
+
+| Device | Shapes (rows x inner x columns) |
+|---|---|
+| Metal | 8 x 8 x 8 of `f32`, and of `f16` with sums of `f16` or `f32` |
+| Metal, from the M5 on, with macOS 26.2 or newer | Also 32 x 32 x 32 of `f16` with sums of `f16` or `f32`, and of `i8` and `u8` with sums of 32 bits, and 16 x 32 x 32 of `f32`. These are much faster |
 | Vulkan | What the driver reports (`VK_KHR_cooperative_matrix`), of floats and 8-bit integers |
 | HIP on AMD's gfx1200 and gfx1201 | 16 x 16 x 16 of `f16` with sums of `f32`, and of `i8` with sums of `i32` |
-| CPU with AVX2 and FMA, or AArch64, or any that interprets | 12 x 64 x 32 and 8 x 64 x 16 of `f32`, and of `f16` with sums of `f32`. On Apple's systems first 32 x 64 x 64 of `f32`, which Accelerate computes |
 | CUDA from `sm_80` on | 16 x 16 x 8 of `f16` with sums of `f32`, and 16 x 32 x 8 of `i8` with sums of `i32` |
+| CPU with AVX2 and FMA, or AArch64, or any that interprets | 12 x 64 x 32 and 8 x 64 x 16 of `f32`, and of `f16` with sums of `f32`. On Apple's systems first 32 x 64 x 64 of the same, which Accelerate computes |
 
-There may be none, and shapes need not be cubes. Tiles are loaded fastest if the numbers that
-are multiplied with each other are neighbours in memory: the rows of the left factor
-(`Tile::load`) and the columns of the right one (`Tile::load_transposed`).
+Tiles are loaded fastest if the numbers that are multiplied with each other are neighbours in
+memory. These are the rows of the left factor (`Tile::load`) and the columns of the right one
+(`Tile::load_transposed`).
 
 ## The CPU backend
 
-Kernels without barriers, shared memory, subgroup operations, `Subgroup::lane()` and a `return` inside of a loop become plain loops over all
-invocations of a row, as you would write them by hand, and are about as fast as that. The first and last rounds, where an index leaves its
-buffer or a `min`, `max` or `if` for the edge of a picture matters, are divided from the rest, which does without. For all
-other kernels, lanes of a subgroup become lanes of the processor's vectors. Workgroups are spread
-over threads, one for each core (`DeviceOptions::threads`). A dispatch starts on one thread, and
-others are asked for only if its work, as far as the last run of the kernel or the first workgroups
-tell, lasts long enough for them (some ten microseconds each), so small dispatches cost little.
-Threads look for more work before they sleep, for a tenth of a millisecond at most. How long depends on how soon work
-followed before: a program that does a little sixty times a second does not keep processors awake in between.
+**Simple kernels are the fastest.** A kernel becomes a plain loop over all invocations of a row,
+about as fast as one written by hand, if it has none of these:
 
-When a row of independent dispatches each has only one workgroup, the CPU can
-share those dispatches across threads. It times a few first to decide how many
-helpers to wake. A barrier ends the row.
+- barriers, shared memory or subgroup operations,
+- `Subgroup::lane()`,
+- a `return` inside of a loop.
 
-`Fence::wait`, and whatever else waits for results, runs work that nobody started yet on the
-thread that calls it: that is sooner than to wake another. (Except with a time limit.) It
-computes with the usual float mode there, and leaves the thread's own as it was.
+The first and last rounds may need extra work, because an index leaves its buffer or a `min`, `max`
+or `if` handles the edge of a picture. They are separated from the rest, which does without. For all
+other kernels, the lanes of a subgroup become lanes of the processor's vectors.
 
-Compile your kernels with the program ([precompiling.md](precompiling.md)): that code is up to twice as fast as what
-is made while the program runs, and nothing is left to compile then. Where they are interpreted, each operation of a kernel is a step for 32 lanes at once. There, what matters is how many steps a kernel takes, and that all
-lanes have something to do: use workgroups of whole subgroups, and `MatMul` or `Tile` for products,
-which are as fast as ever.
+**Memory access:**
 
-Products of bytes (`dot4_signed`) are the fastest arithmetic of processors.
-Memory that is read in order of `Global::id().x` is much faster than
-memory that each lane reads from another place. Even distances are fine, too: fields of structures, channels of
-pixels (`i * 4 + 2`), and pixels that share a colour with the next one (`x / 2 * 2`). Sums of integers in a loop
-inside of a kernel become vectors. Sums of floats do not, as their order matters: let each invocation
-have a sum of its own there.
+- Memory that is read in the order of `Global::id().x` is much faster than memory that each lane
+  reads from another place.
+- Even distances are fine too: fields of structures, channels of pixels (`i * 4 + 2`), and pixels
+  that share a colour with the next one (`x / 2 * 2`).
+- A loop that fills a range with one byte, `for i in start..end { out[i] = byte; }`, can become a
+  single fill for each lane. It needs a checked `u8` buffer, a `u32` index, a byte computed before
+  the loop, and a precompiled or JIT kernel.
 
-A loop of the form `for i in start..end { out[i] = byte; }` with a checked
-`u8` buffer, a `u32` index and a byte computed before the loop can use a single
-range fill per active lane in precompiled and JIT kernels. Empty ranges and
-out-of-bounds stores still do nothing.
+**Arithmetic:**
 
-## Rendering
+- Products of bytes (`dot4_signed`) are the fastest arithmetic of processors.
+- Sums of integers in a loop inside of a kernel become vectors. Sums of floats do not, because their
+  order matters. Let each invocation have a sum of its own there.
 
-Metal and Vulkan draw with the rendering hardware. On CPU, CUDA and HIP a rasterizer
-written as kernels does the work. It is made for correct pictures on every device and
-is well suited to offline pictures, pages and tests; for a game choose Metal or Vulkan. On the CPU a
-draw costs what it covers. On CUDA and HIP each draw also looks at every tile inside of its scissor,
-so narrow scissors help there. Small draws with the same shaders and
-state that follow each other are done together, whatever their arguments are: sort them by shaders where
-the order allows it. A draw
-with many triangles needs memory for them, and takes several steps when
-`DeviceOptions::raster_memory` is not enough.
+**Interpreted kernels:** each operation is a step for 32 lanes at once. So the number of steps
+matters, and that all lanes have something to do. Use workgroups of whole subgroups. For products
+use `MatMul` or `Tile`, which are as fast as in compiled kernels.
+
+### Threads
+
+Workgroups are spread over threads, one for each core by default (`DeviceOptions::threads`).
+
+- A dispatch starts on one thread. Others help only if the work lasts long enough for them, some ten
+  microseconds each. Mibri estimates that from the last run of the kernel or from the first
+  workgroups. So small dispatches cost little.
+- Consecutive independent dispatches with one workgroup each can be shared among threads too. Mibri
+  times a few first to decide how many threads to wake. A barrier ends such a row.
+- Threads look for more work before they sleep, for a tenth of a millisecond at most, and shorter if
+  work rarely followed that soon. A program that does a little sixty times a second does not keep
+  processors awake in between.
+- A thread that waits for results, as in `Fence::wait`, runs work that nobody has started yet,
+  because that is faster than waking another thread. (A wait with a time limit does not.) It
+  computes in the usual float mode there, and restores the thread's own mode afterwards.
 
 ## Measuring
 
@@ -158,30 +198,42 @@ with many triangles needs memory for them, and takes several steps when
 cargo run --release -p benchmark
 ```
 
-measures all devices of a machine. Always measure with `--release`: the
-kernels of the CPU backend and the recording of kernels are part of your program.
+This measures all devices of the machine. Always use `--release`, because the kernels of the CPU
+backend and the code that records kernels are part of your program.
 
-`cargo run --release -p benchmark -- plans` measures 512 independent slices, with
-two dependent dispatches of 64 invocations per slice. After warming up both paths
-it alternates their order and reports the median of 11 runs per path, including
-submission and waiting. The first path records afresh each time. The second
-replays a plan, with the one-time recording and scheduling cost shown separately.
-The benchmark checks the final values of all slices.
+**Measure after a second of work.** Graphics cards raise their clocks under load, and how soon
+depends on the driver. In the first half second, the same card and kernel ran at 1.8 GHz through
+Vulkan and at 3 GHz through HIP.
 
-Use `-- workloads` to compare packed alpha compositing and byte run-length
-coding with per-channel and per-byte kernels. The input to the latter is a
-4 MiB mask with runs of 1 to 64 bytes. It also measures a list of 1,024
-adjoining 4 KiB copies. Use `-- video` for two 1920 by 1080 workloads.
+Arguments after `--` choose what is measured, as in `cargo run --release -p benchmark -- plans`:
 
-- Compare straight BGRA over white converted to luma with a handwritten
-  kernel and time a separate round trip including upload and readback.
-- Encode a screen update by taking the bitwise difference from the previous
-  frame and storing its runs. Decode by expanding and applying the same
-  difference again. A 256 by 96 rectangle changes. Reading the run count
-  between the two plans is outside the timings.
+| Argument | Measures |
+|---|---|
+| `basics` | Single kernels and algorithms on many numbers |
+| `matrices` | Products of matrices |
+| `triangles` | Drawing 200,000 triangles |
+| `overhead` | Many small pieces of work: what Mibri itself costs |
+| `plans` | Recording work each time, compared with replaying a plan |
+| `workloads` | Alpha compositing and run-length coding, compared with simpler kernels, and 1,024 adjoining copies |
+| `video` | Luma of a camera frame, and encoding of a screen update, at 1920 by 1080 |
+| `precompiled`, `jit`, `interpreter` | Only this engine |
 
-These measurements include submission of a recorded plan and waiting for it.
-They report the median and 95th percentile of 101 samples after ten warmups,
-alternating between implementations. The benchmark verifies complete outputs
-outside the timed sections. Use `MIBRI_BACKEND=cpu` and an additional
-`precompiled` or `jit` argument to compare CPU engines.
+The environment variable `MIBRI_BACKEND` limits the benchmark to one backend. To compare the engines
+of the CPU, use `MIBRI_BACKEND=cpu` with one of the last three arguments.
+
+How the comparisons are made:
+
+- `plans` runs 512 independent slices, each with two dependent dispatches of 64 invocations. It
+  reports the median of 11 runs for each way, including submission and waiting. The cost of
+  recording and scheduling the plan once is shown separately.
+- `workloads` uses a mask of 4 MiB with runs of 1 to 64 bytes for run-length coding. Compositing is
+  compared with a kernel for each channel, and run-length coding with a kernel for each byte. The
+  copies have 4 KiB each.
+- `video` compares the conversion of straight BGRA over white to luma with a handwritten kernel, and
+  times a round trip with upload and readback separately. For the screen update, a rectangle of 256
+  by 96 changes. The encoder stores the runs of the bitwise difference from the previous frame, and
+  the decoder applies the difference again. Reading the number of runs between the two plans is not
+  timed.
+- `workloads` and `video` submit recorded plans and wait for them. They report the median and the
+  95th percentile of 101 samples after ten warmups.
+- All comparisons alternate between the ways, and check the results outside of the timed sections.

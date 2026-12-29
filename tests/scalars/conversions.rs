@@ -207,11 +207,60 @@ fn long_integers_to_halves() {
     });
 }
 
+#[kernel]
+fn halves(out: &mut [f16]) {
+    let i = Global::id().x;
+    out[i] = out[i] * (1.5 as f16) + (0.25f32 as f16);
+}
+
 #[test]
 fn constants_of_halves() {
     Devices::each(|device| {
         let out = device.buffer_from(&[f16::from_f32(2.0)]).unwrap();
         device.run(halves(&out), 1).unwrap();
         assert_eq!(out.read().unwrap(), [f16::from_f32(3.25)]);
+    });
+}
+
+#[kernel]
+fn doubles_to_halves(values: &[f64], out: &mut [u16]) {
+    let i = Global::id().x;
+    out[i] = (values[i] as f16).bitcast::<u16>();
+}
+
+/// Conversions round once: to the nearest, not to the nearest of the nearest
+/// `f32`.
+#[test]
+fn halves_of_doubles_are_rounded_once() {
+    let small = 2f64.powi(-40);
+    let cases = [
+        (1.0 + 2f64.powi(-11) + small, 0x3c01),
+        (1.0 + 2f64.powi(-11) - small, 0x3c00),
+        (1.0 + 2f64.powi(-11), 0x3c00),
+        (1.0 + 3.0 * 2f64.powi(-11) - small, 0x3c01),
+        (-1.0 - 2f64.powi(-11) - small, 0xbc01),
+        (65519.99999999, 0x7bff),
+        (65520.0, 0x7c00),
+        (f64::MAX, 0x7c00),
+        (2f64.powi(-25), 0x0000),
+        (2f64.powi(-25) + 2f64.powi(-60), 0x0001),
+        (1.0e-300, 0x0000),
+        (0.0, 0x0000),
+        (f64::NEG_INFINITY, 0xfc00),
+    ];
+    for (value, bits) in cases {
+        assert_eq!(f16::from_bits(bits), <f16 as Number>::from_f64(value), "{value:e} on the host");
+    }
+    Devices::each(|device| {
+        // Without `f16` of its own a Vulkan device goes by way of `f32`.
+        if !device.info().float64 || !device.info().float16 || !Devices::is_exact(device) {
+            return;
+        }
+        let values = device.buffer_from(&cases.map(|(value, _)| value)).unwrap();
+        let out = device.buffer::<u16>(cases.len()).unwrap();
+        device.run(doubles_to_halves(&values, &out), cases.len() as u32).unwrap();
+        for ((value, bits), found) in cases.iter().zip(out.read().unwrap()) {
+            assert_eq!(found, *bits, "{value:e}");
+        }
     });
 }

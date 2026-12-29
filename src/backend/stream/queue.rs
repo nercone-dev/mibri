@@ -1,124 +1,35 @@
-//! Streams, and events in them.
+//! Queues, each of which is a stream of the driver. It runs in order, so barriers need nothing.
 
-use super::StreamProgram;
-use super::driver::{StreamDevice, StreamDriver, StreamFunctions};
-use super::memory::{Reclaimer, StreamAllocation};
+use super::device::StreamDevice;
+use super::driver::StreamFunctions;
+use super::event::Event;
+use super::memory::StreamAllocation;
+use super::program::StreamProgram;
+use super::reclaimer::Reclaimer;
 use crate::backend::{Allocation, Command, GroupCount, QueueObject};
 use crate::buffer::MemoryLocation;
 use crate::commands::Fence;
-use crate::device::Lock;
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::system::Lock;
 use std::any::Any;
 use std::collections::VecDeque;
-use std::ffi::{c_uint, c_void};
+use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A point in a stream.
-pub(super) struct Event {
-    pub(super) device: StreamDevice,
-    event: *mut c_void,
-    /// Since when the driver cannot say whether it is done.
-    silent: Mutex<Option<Instant>>,
-}
-
-// SAFETY: events can be used from any thread.
-unsafe impl Send for Event {}
-// SAFETY: as above.
-unsafe impl Sync for Event {}
-
-impl Event {
-    /// How long a driver may fail to answer before the device counts as lost.
-    const PATIENCE: Duration = Duration::from_secs(10);
-
-    fn new(device: StreamDevice) -> Result<Self> {
-        const DISABLE_TIMING: c_uint = 2;
-        let mut event = null_mut();
-        // SAFETY: writes one pointer.
-        device.check(unsafe { (device.functions()?.create_event)(&mut event, DISABLE_TIMING) })?;
-        Ok(Self { device, event, silent: Mutex::default() })
-    }
-
-    /// Only a lost device ends the work with an error. After any other the driver
-    /// could not say whether it is over, and what it uses must stay. (Not for
-    /// ever: nobody could end the program then.)
-    pub(super) fn is_done(&self) -> Result<bool> {
-        // SAFETY: the event was recorded.
-        let asked = self.device.functions().map(|functions| unsafe { (functions.query_event)(self.event) });
-        let asked = match asked {
-            Ok(0) => return Ok(true),
-            Ok(StreamDriver::NOT_READY) => {
-                Lock::get(&self.silent).take();
-                return Ok(false);
-            }
-            Ok(code) => self.device.check(code),
-            Err(error) => Err(error),
-        };
-        let since = *Lock::get(&self.silent).get_or_insert_with(Instant::now);
-        match asked {
-            Err(error @ Error::DeviceLost { .. }) => Err(error),
-            Err(error) if since.elapsed() >= Self::PATIENCE => Err(self.device.lose(error)),
-            _ => Ok(false),
-        }
-    }
-
-    /// Waits until it is done, or gives [`Error::Timeout`] at the deadline.
-    ///
-    /// The drivers' own functions keep a processor busy all the time, HIP's
-    /// even for events that are made to block. This one does so only as long
-    /// as falling asleep would take much of the time that short work takes.
-    /// Then it sleeps for a part of the time that has passed, so that long work
-    /// is noticed late by that part at most.
-    fn wait(&self, deadline: Option<Instant>) -> Result<()> {
-        const AWAKE: Duration = Duration::from_micros(500);
-        const LONGEST: Duration = Duration::from_millis(1);
-        let start = Instant::now();
-        while !self.is_done()? {
-            let now = Instant::now();
-            if deadline.is_some_and(|deadline| now >= deadline) {
-                return Err(Error::Timeout);
-            }
-            let passed = now - start;
-            if passed < AWAKE {
-                std::hint::spin_loop();
-            } else {
-                std::thread::sleep((passed / 16).min(LONGEST));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        if let Ok(functions) = self.device.functions() {
-            // SAFETY: nothing else has the event; the driver keeps what is
-            // still in a stream.
-            unsafe { (functions.destroy_event)(self.event) };
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct StreamState {
-    last: u64,
-    /// Those that are not known to be done.
-    running: VecDeque<(u64, Arc<Event>)>,
-}
-
 pub(super) struct StreamQueue {
-    pub(super) device: StreamDevice,
-    pub(super) reclaimer: Arc<Reclaimer>,
-    pub(super) stream: *mut c_void,
+    device: StreamDevice,
+    reclaimer: Arc<Reclaimer>,
+    stream: *mut c_void,
     /// Held while commands are given to the driver, so that those of two
     /// submissions do not mix. With an indirect dispatch among them that
     /// lasts, and nobody who only asks for progress may wait for it.
     ///
     /// Has the place where the sizes of such dispatches are read, once there
     /// is one.
-    pub(super) turn: Mutex<Option<StreamAllocation>>,
-    pub(super) state: Mutex<StreamState>,
+    turn: Mutex<Option<StreamAllocation>>,
+    state: Mutex<StreamState>,
 }
 
 // SAFETY: streams can be used from any thread.
@@ -127,6 +38,14 @@ unsafe impl Send for StreamQueue {}
 unsafe impl Sync for StreamQueue {}
 
 impl StreamQueue {
+    pub(super) fn new(device: StreamDevice, reclaimer: &Arc<Reclaimer>) -> Result<Self> {
+        let functions = device.functions()?;
+        let mut stream = null_mut();
+        // SAFETY: writes one pointer.
+        device.check(unsafe { (functions.create_stream)(&mut stream, 0) })?;
+        Ok(Self { device, reclaimer: reclaimer.clone(), stream, turn: Mutex::default(), state: Mutex::default() })
+    }
+
     /// The event at the end of a submission, unless it is known to be done.
     fn event(&self, submission: u64) -> Option<Arc<Event>> {
         let state = Lock::get(&self.state);
@@ -139,25 +58,42 @@ impl StreamQueue {
     }
 
     fn mark(&self) -> Result<Event> {
-        let event = Event::new(self.device)?;
-        // SAFETY: the event and the stream exist.
-        self.device.check(unsafe { (self.device.functions()?.record_event)(event.event, self.stream) })?;
-        Ok(event)
+        Event::at_end(self.device, self.stream)
+    }
+
+    /// Whether events of the other queue mean something here: not to the driver of another vendor.
+    fn has_same_driver(&self, other: &Self) -> bool {
+        std::ptr::eq(other.device.driver, self.device.driver)
+    }
+
+    /// Lets what comes now wait for a fence.
+    fn follow(&self, fence: &Fence) -> Result<()> {
+        match fence.queue.as_any().downcast_ref::<Self>() {
+            Some(other) if self.has_same_driver(other) => match other.event(fence.submission) {
+                Some(event) => event.hold_back(self.device, self.stream),
+                None => Ok(()),
+            },
+            // (If it failed, those who read what it wrote get to know.)
+            _ => {
+                drop(fence.wait());
+                Ok(())
+            }
+        }
     }
 
     /// The numbers of an indirect dispatch, once everything before is done:
     /// these drivers take them from the host only.
     fn read_groups(
         &self,
-        room: &mut Option<StreamAllocation>,
+        counts: &mut Option<StreamAllocation>,
         memory: &Arc<dyn Allocation>,
         offset: u64,
     ) -> Result<[u32; 3]> {
-        let host = match room {
+        let host = match counts {
             Some(host) => host,
             none => none.insert(StreamAllocation::new(&self.reclaimer, 12, MemoryLocation::HostRead)?),
         };
-        let host = host.mapped.ok_or_else(|| self.device.driver.failed("host memory is not mapped"))?;
+        let host = host.mapped().ok_or_else(|| self.device.driver.failed("host memory is not mapped"))?;
         // SAFETY: the memory has room for the three numbers, and the frontend
         // checked that they exist. One thread submits at a time, and when this
         // returns the copy is done, or the driver has given up.
@@ -168,7 +104,7 @@ impl StreamQueue {
         }
     }
 
-    fn run(&self, functions: &StreamFunctions, command: &Command, room: &mut Option<StreamAllocation>) -> Result<()> {
+    fn run(&self, functions: &StreamFunctions, command: &Command, counts: &mut Option<StreamAllocation>) -> Result<()> {
         let failed = |message: &str| self.device.driver.failed(message);
         match command {
             // A stream does one thing after the other.
@@ -179,7 +115,7 @@ impl StreamQueue {
                 };
                 let [x, y, z] = match groups {
                     GroupCount::Direct(groups) => *groups,
-                    GroupCount::Indirect(memory, offset) => self.read_groups(room, memory, *offset)?,
+                    GroupCount::Indirect(memory, offset) => self.read_groups(counts, memory, *offset)?,
                 };
                 if [x, y, z].contains(&0) {
                     return Ok(());
@@ -223,24 +159,11 @@ impl StreamQueue {
 
 impl QueueObject for StreamQueue {
     unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Result<u64> {
-        for fence in waits {
-            match fence.queue.as_any().downcast_ref::<Self>() {
-                // Events mean nothing to the driver of another vendor.
-                Some(other) if std::ptr::eq(other.device.driver, self.device.driver) => {
-                    if let Some(event) = other.event(fence.submission) {
-                        let functions = self.device.functions()?;
-                        // SAFETY: the event was recorded.
-                        self.device.check(unsafe { (functions.wait_in_stream)(self.stream, event.event, 0) })?;
-                    }
-                }
-                // (If it failed, those who read what it wrote get to know.)
-                _ => drop(fence.wait()),
-            }
-        }
-        let mut room = Lock::get(&self.turn);
-        let _open = self.reclaimer.yard.gate.read().unwrap_or_else(PoisonError::into_inner);
+        waits.iter().try_for_each(|fence| self.follow(fence))?;
+        let mut counts = Lock::get(&self.turn);
+        let _submitting = self.reclaimer.submitting();
         let result = self.device.functions().and_then(|functions| {
-            Command::encode(&commands, |command| self.run(functions, command, &mut room))?;
+            Command::for_each_merged(&commands, |command| self.run(functions, command, &mut counts))?;
             self.mark()
         });
         let event = match result {
@@ -255,7 +178,7 @@ impl QueueObject for StreamQueue {
                 return Err(error);
             }
         };
-        Lock::get(&self.reclaimer.yard.ends).insert(self.stream as usize, event.clone());
+        self.reclaimer.note_work(self.stream, event.clone());
         // Before the turn ends, so that the numbers have the order of the work.
         let mut state = Lock::get(&self.state);
         state.last += 1;
@@ -281,8 +204,7 @@ impl QueueObject for StreamQueue {
     }
 
     fn can_follow(&self, other: &dyn QueueObject) -> bool {
-        // Events mean nothing to the driver of another vendor.
-        other.as_any().downcast_ref::<Self>().is_some_and(|other| std::ptr::eq(other.device.driver, self.device.driver))
+        other.as_any().downcast_ref::<Self>().is_some_and(|other| self.has_same_driver(other))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -294,10 +216,18 @@ impl Drop for StreamQueue {
     fn drop(&mut self) {
         // HIP looks at the stream of an event that it is asked about, so none may outlive it.
         Lock::get(&self.state).running.clear();
-        Lock::get(&self.reclaimer.yard.ends).remove(&(self.stream as usize));
+        self.reclaimer.forget_stream(self.stream);
         if let Ok(functions) = self.device.functions() {
             // SAFETY: the frontend waited for the work of the queue.
             unsafe { (functions.destroy_stream)(self.stream) };
         }
     }
+}
+
+/// The submissions of a queue.
+#[derive(Default)]
+struct StreamState {
+    last: u64,
+    /// Those that are not known to be done.
+    running: VecDeque<(u64, Arc<Event>)>,
 }

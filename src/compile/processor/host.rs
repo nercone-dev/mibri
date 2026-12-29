@@ -1,8 +1,8 @@
-//! Which processor kernels are for.
+//! Which processor kernels are for: this machine's, or those that a program is built for.
 
 use super::interpreter::Interpreter;
 use super::jit::JITCode;
-use super::tile::ProcessorTile;
+use super::tiles::ProcessorTile;
 use crate::device::BackendKind;
 use crate::ir::{HalfCast, Target, TextureModel};
 
@@ -45,10 +45,11 @@ impl Processor {
     /// fill one or two registers.
     pub const LANES: u32 = 8;
 
-    /// Architectures that always multiply and add in one instruction.
+    /// Architectures that always multiply and add in one instruction, by Rust's names.
     const FUSING: [&'static str; 6] = ["aarch64", "arm64ec", "loongarch64", "powerpc", "powerpc64", "s390x"];
 
-    /// Whether the program itself was built for processors that do.
+    /// Whether the program itself was built for processors that multiply and add in one
+    /// instruction.
     pub const FUSES_USUALLY: bool = Interpreter::HAS_FMA;
 
     /// The processor of this machine.

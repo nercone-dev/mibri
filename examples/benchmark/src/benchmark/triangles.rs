@@ -6,20 +6,15 @@ use mibri::prelude::*;
 
 impl Benchmark {
     pub(super) fn triangles(&self) -> Result<()> {
-        let descriptor = TextureDescriptor::new(TextureFormat::RGBA8Unorm, 1920, 1080).target();
-        let target = self.device.texture(descriptor)?;
-        let depth = TextureDescriptor::new(TextureFormat::Depth32Float, 1920, 1080).target();
-        let depth = self.device.texture(depth)?;
-        let triangles = 200_000u32;
-        let seconds = self.time(|commands| {
-            let targets = Targets::new(&target, Load::Clear([0.0; 4])).depth(&depth, Load::Clear(1.0));
-            commands.render(&targets, |pass| {
-                pass.draw(scattered(), shaded(), DrawState::default().depth(), 0..triangles * 3, 0..1)
-            })?;
+        const TRIANGLES: u32 = 200_000;
+        let target = |format| self.device.texture(TextureDescriptor::new(format, 1920, 1080).target());
+        let (color, depth) = (target(TextureFormat::RGBA8Unorm)?, target(TextureFormat::Depth32Float)?);
+        self.measure("200 k triangles, 1080p", TRIANGLES as f64 * 1e-6, "M/s", |commands| {
+            let targets = Targets::new(&color, Load::Clear([0.0; 4])).depth(&depth, Load::Clear(1.0));
+            let state = DrawState::default().depth();
+            commands.render(&targets, |pass| pass.draw(scattered(), shaded(), state, 0..TRIANGLES * 3, 0..1))?;
             Ok(())
-        })?;
-        Self::report("200 k triangles, 1080p", triangles as f64 * 1e-6, "M/s   ", seconds);
-        Ok(())
+        })
     }
 }
 

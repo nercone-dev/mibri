@@ -3,10 +3,13 @@
 mod common;
 
 use common::Devices;
-use mibri::Device;
+use mibri::compile::spirv::SPIRVOptions;
 use mibri::ir::{Scalar, TileShape};
 use mibri::kernel::{Number, Tile};
+use mibri::precompile::{Format, Profile};
 use mibri::prelude::*;
+use mibri::{BackendKind, Device, Error};
+use std::collections::HashMap;
 
 /// How a product moves its tiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -194,4 +197,124 @@ fn tiles_of_different_products_are_refused() {
             assert!(device.run(mixed::<f32, f32, f16>(&out, floats, halves, lanes), lanes).is_err());
         }
     });
+}
+
+#[kernel(workgroup = lanes)]
+fn moved(from: &[f32], to: &mut [f32], #[constant] shape: TileShape, #[constant] lanes: u32) {
+    let tile = Tile::<f32>::a(shape);
+    // SAFETY: both buffers hold the tile, line after line.
+    unsafe {
+        tile.load(from, 0u32, shape.inner);
+        tile.store(to, 0u32, shape.inner);
+    }
+}
+
+/// All lanes move a tile together, also where nothing is multiplied.
+#[test]
+fn tiles_move_in_whole_workgroups_only() {
+    Devices::each(|device| {
+        let lanes = device.info().subgroup_size;
+        let tiles = &device.backend().target().tiles;
+        for shape in tiles.iter().filter(|shape| shape.a == Scalar::F32).copied() {
+            let numbers: Vec<f32> = (0..shape.rows * shape.inner).map(|i| i as f32).collect();
+            let (from, to) = (device.buffer_from(&numbers).unwrap(), device.buffer(numbers.len()).unwrap());
+            for size in [1, lanes - 1, lanes + 1] {
+                let error = device.run(moved(&from, &to, shape, lanes), size).unwrap_err();
+                assert!(matches!(error, Error::Invalid(_)), "{size} of {lanes}: {error}");
+            }
+            device.run(moved(&from, &to, shape, lanes), lanes).unwrap();
+            assert_eq!(to.read().unwrap(), numbers, "{shape:?}");
+        }
+    });
+}
+
+#[kernel(workgroup = lanes)]
+fn raised(sums: &[f32], out: &mut [f32], #[constant] shape: TileShape, #[constant] lanes: u32) {
+    let size = shape.rows * shape.columns;
+    let shared = Group::shared::<f32>(size);
+    let (before, after) = (Tile::<f32>::accumulator(shape), Tile::<f32>::accumulator(shape));
+    // SAFETY: the buffers and the shared array hold the tile, line after line.
+    unsafe {
+        before.load(sums, 0u32, shape.columns);
+        before.store(shared, 0u32, shape.columns);
+        Group::barrier();
+        for turn in 0..size.div_ceil(lanes) {
+            let i = Local::index() + turn * lanes;
+            if i < size {
+                shared[i].atomic_add(0.5);
+            }
+        }
+        Group::barrier();
+        after.load(shared, 0u32, shape.columns);
+        after.store(out, 0u32, shape.columns);
+    }
+}
+
+/// Lanes can change single elements of a tile in shared memory.
+#[test]
+fn tiles_and_atomic_operations_share_memory() {
+    Devices::each(|device| {
+        let lanes = device.info().subgroup_size;
+        for shape in device.backend().target().tiles.iter().filter(|shape| shape.accumulator == Scalar::F32) {
+            let sums: Vec<f32> = (0..shape.rows * shape.columns).map(|i| i as f32).collect();
+            let (from, out) = (device.buffer_from(&sums).unwrap(), device.buffer(sums.len()).unwrap());
+            device.run(raised(&from, &out, *shape, lanes), lanes).unwrap();
+            let expected: Vec<f32> = sums.iter().map(|sum| sum + 0.5).collect();
+            assert_eq!(out.read().unwrap(), expected, "{shape:?}");
+        }
+    });
+}
+
+/// SPIR-V: what `OpAccessChain` gives points to the type that the variable has there. Shared arrays
+/// of floats hold bits where the device cannot add to floats atomically.
+#[test]
+fn pointers_to_shared_tiles_have_the_type_of_the_array() {
+    const TYPE_ARRAY: u32 = 28;
+    const TYPE_POINTER: u32 = 32;
+    const VARIABLE: u32 = 59;
+    const ACCESS_CHAIN: u32 = 65;
+    const WORKGROUP: u32 = 4;
+
+    let device = &Devices::all()[0];
+    let buffer = device.buffer::<f32>(64).unwrap();
+    for shared_float_atomics in [false, true] {
+        let mut target = Profile::metal(false).target;
+        (target.backend, target.shared_float_atomics) = (BackendKind::Vulkan, shared_float_atomics);
+        let shape = *target.tiles.iter().find(|shape| shape.accumulator == Scalar::F32).unwrap();
+        let options = SPIRVOptions {
+            push_constants: 128,
+            lanes: target.subgroup_size,
+            float16: true,
+            fma: [false; 3],
+            special_values: [false; 3],
+            rounding: [false; 3],
+            subnormals: [false; 3],
+            independent_floats: false,
+            maximal_reconvergence: false,
+            minor_version: 6,
+            dot_products: false,
+            shared_float_atomics,
+        };
+        let kernel = raised(&buffer, &buffer, shape, target.subgroup_size).build(&target).unwrap();
+        let module = Format::SPIRV(options).write(&kernel).unwrap();
+        let words: Vec<u32> = module.as_chunks::<4>().0.iter().map(|word| u32::from_ne_bytes(*word)).collect();
+
+        // The elements of arrays, what pointers point to, and the types of variables.
+        let (mut elements, mut pointees, mut variables) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let (mut rest, mut chains) = (&words[5..], 0);
+        while let [first, ..] = rest {
+            let instruction = rest.split_off(..(first >> 16) as usize).unwrap();
+            match (first & 0xffff, &instruction[1..]) {
+                (TYPE_ARRAY, [id, element, ..]) => _ = elements.insert(*id, *element),
+                (TYPE_POINTER, [id, WORKGROUP, pointee]) => _ = pointees.insert(*id, *pointee),
+                (VARIABLE, [ty, id, WORKGROUP, ..]) => _ = variables.insert(*id, *ty),
+                (ACCESS_CHAIN, [ty, _, base, _]) if variables.contains_key(base) => {
+                    assert_eq!(pointees[ty], elements[&pointees[&variables[base]]]);
+                    chains += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(chains >= 3, "one to store the tile, one to add, one to load it");
+    }
 }

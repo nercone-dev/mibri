@@ -1,12 +1,14 @@
-//! The ways of lanes to memory.
+//! How kernels reach memory.
 
 use super::{Element, Lanes, Mask};
-use crate::compile::processor::nothing::Nothing;
+use crate::compile::processor::machine::Zeros;
 use std::array::from_fn;
-use std::sync::atomic::*;
 
-/// How kernels reach memory. Addresses were made from Mibri's allocations or
-/// of imports, all of which are exposed.
+/// How kernels reach memory. Most functions come in five forms: for the same place in all lanes,
+/// or only if it is inside of the buffer (`_if`), for neighbouring elements (`_row`), for places at
+/// even distances (`_strided`), and for any place in each lane (`_each`).
+///
+/// Addresses were made from Mibri's allocations or of imports, all of which are exposed.
 ///
 /// Other threads may write to what a kernel reads. The value is of no use then,
 /// but an index has to be the same when it is compared and when it is used:
@@ -16,64 +18,10 @@ use std::sync::atomic::*;
 pub struct Memory;
 
 impl Memory {
-    /// The start of memory with this address.
+    /// The memory with this address.
     #[inline(always)]
     pub fn start(address: u64) -> *mut u8 {
         std::ptr::with_exposed_provenance_mut(address as usize)
-    }
-
-    /// # Safety
-    ///
-    /// The address is that of the start of a writable byte buffer
-    /// with at least `bound` elements.
-    #[inline(always)]
-    pub(crate) unsafe fn fill_range(base: *mut u8, start: u32, end: u32, bound: u32, byte: u8) {
-        let end = end.min(bound);
-        if start < end {
-            // SAFETY: the nonempty range is wholly inside the buffer.
-            unsafe { base.add(start as usize).write_bytes(byte, (end - start) as usize) };
-        }
-    }
-
-    /// Fill one contiguous range per active lane, clipping checked stores.
-    ///
-    /// # Safety
-    ///
-    /// For each active lane, `base` is the start of a writable byte buffer
-    /// of at least the indicated length.
-    #[inline(always)]
-    pub unsafe fn fill_bytes<const N: usize>(
-        base: *mut u8,
-        mask: Mask<N>,
-        start: Lanes<u32, N>,
-        end: Lanes<u32, N>,
-        bound: Lanes<u32, N>,
-        byte: Lanes<u8, N>,
-    ) {
-        for i in 0..N {
-            if mask.0[i] != 0 {
-                // SAFETY: the caller vouches for active lanes.
-                unsafe { Self::fill_range(base, start.0[i], end.0[i], bound.0[i], byte.0[i]) };
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn or_nothing(is_inside: bool, place: *mut u8) -> *mut u8 {
-        if is_inside { place } else { Nothing::place().cast_mut() }
-    }
-
-    /// The address of each lane's element.
-    #[inline(always)]
-    pub fn places<const N: usize>(start: Lanes<*mut u8, N>, index: Lanes<u32, N>, stride: u32) -> Lanes<*mut u8, N> {
-        start.zip(index, |start, index| Self::place(start, index, stride))
-    }
-
-    /// (Compilers follow a pointer and what is added to it, but not a number that becomes a
-    /// pointer in the end.)
-    #[inline(always)]
-    pub fn place(start: *mut u8, index: u32, stride: u32) -> *mut u8 {
-        start.wrapping_add((index as u64 * stride as u64) as usize)
     }
 
     /// Where the elements of a buffer start that has some before them.
@@ -82,10 +30,31 @@ impl Memory {
         start.wrapping_add(base.wrapping_mul(stride as u64) as usize)
     }
 
+    /// The element with this index.
+    ///
+    /// (Compilers follow a pointer and what is added to it, but not a number that becomes a
+    /// pointer in the end.)
+    #[inline(always)]
+    pub fn place(start: *mut u8, index: u32, stride: u32) -> *mut u8 {
+        start.wrapping_add((index as u64 * stride as u64) as usize)
+    }
+
+    /// The same for each lane.
+    #[inline(always)]
+    pub fn places<const N: usize>(start: Lanes<*mut u8, N>, index: Lanes<u32, N>, stride: u32) -> Lanes<*mut u8, N> {
+        start.zip(index, |start, index| Self::place(start, index, stride))
+    }
+
     /// Whether all lanes have an index below `bound`, if they count from `first`.
     #[inline(always)]
     pub fn has_row<const N: usize>(first: u32, bound: u32) -> bool {
         first as u64 + (N as u64 - 1) < bound as u64
+    }
+
+    /// The place, or one that holds zeros if it is not inside.
+    #[inline(always)]
+    fn or_nothing(is_inside: bool, place: *mut u8) -> *mut u8 {
+        if is_inside { place } else { Zeros::address().cast_mut() }
     }
 
     /// # Safety
@@ -140,6 +109,8 @@ impl Memory {
         mask.zip(places, |mask, place| unsafe { Self::read_if::<E>(mask != 0, place) })
     }
 
+    /// Reads once, whatever the compiler does.
+    ///
     /// # Safety
     ///
     /// As for [`read`](Self::read).
@@ -187,6 +158,15 @@ impl Memory {
         }
         // SAFETY: the caller vouches for the place.
         Lanes(from_fn(|lane| unsafe { Self::fetch::<E>(place.wrapping_add(lane * size_of::<E>())) }))
+    }
+
+    /// # Safety
+    ///
+    /// As for [`read_strided`](Self::read_strided).
+    #[inline(always)]
+    pub unsafe fn fetch_strided<E: Element, const N: usize>(place: *mut u8, bytes: usize) -> Lanes<E::Held, N> {
+        // SAFETY: as there.
+        Lanes(from_fn(|lane| unsafe { Self::fetch::<E>(place.wrapping_add(lane * bytes)) }))
     }
 
     /// # Safety
@@ -241,19 +221,7 @@ impl Memory {
         }
     }
 
-    /// The same, but the compiler can neither repeat nor split it.
-    ///
-    /// # Safety
-    ///
-    /// As for [`read_strided`](Self::read_strided).
-    #[inline(always)]
-    pub unsafe fn fetch_strided<E: Element, const N: usize>(place: *mut u8, bytes: usize) -> Lanes<E::Held, N> {
-        // SAFETY: as there.
-        Lanes(from_fn(|lane| unsafe { Self::fetch::<E>(place.wrapping_add(lane * bytes)) }))
-    }
-
-    /// One lane after the other; those that are not in the mask write to the
-    /// `sink`.
+    /// One lane after the other. Those that are not in the mask write to the `sink`.
     ///
     /// # Safety
     ///
@@ -273,52 +241,40 @@ impl Memory {
         }
     }
 
-    /// Changes one element at once, and gives what it was.
+    /// Fills the bytes from `start` to `end`, as far as they are below `bound`.
     ///
     /// # Safety
     ///
-    /// As for [`write_if`](Self::write_if).
+    /// At `base` starts a buffer of at least `bound` bytes that the kernel may write to.
     #[inline(always)]
-    pub unsafe fn atomic_if<T: Default>(is_inside: bool, place: *mut u8, value: T, f: unsafe fn(*mut T, T) -> T) -> T {
-        // SAFETY: the caller vouches for the place.
-        if is_inside { unsafe { f(place.cast(), value) } } else { T::default() }
+    pub(crate) unsafe fn fill_range(base: *mut u8, start: u32, end: u32, bound: u32, byte: u8) {
+        let end = end.min(bound);
+        if start < end {
+            // SAFETY: the range is not empty, and inside of the buffer.
+            unsafe { base.add(start as usize).write_bytes(byte, (end - start) as usize) };
+        }
     }
 
-    /// The same for the lanes of a mask, one after the other. Others get zero.
+    /// The same for the lanes of a mask, each with a range of its own.
     ///
     /// # Safety
     ///
-    /// As for [`write_if`](Self::write_if), in the lanes of the mask.
+    /// As for `fill_range`, in the lanes of the mask.
     #[inline(always)]
-    pub unsafe fn atomic_each<T: Copy + Default, const N: usize>(
+    pub unsafe fn fill_bytes<const N: usize>(
+        base: *mut u8,
         mask: Mask<N>,
-        places: Lanes<*mut u8, N>,
-        value: Lanes<T, N>,
-        f: unsafe fn(*mut T, T) -> T,
-    ) -> Lanes<T, N> {
-        // SAFETY: the caller vouches for the places.
-        mask.zip3(places, value, |mask, place, value| unsafe { Self::atomic_if(mask != 0, place, value, f) })
-    }
-
-    /// Exchanges what equals `expected` in the lanes of a mask.
-    ///
-    /// # Safety
-    ///
-    /// As for [`atomic_each`](Self::atomic_each).
-    #[inline(always)]
-    pub unsafe fn exchange_each<T: Atomic, const N: usize>(
-        mask: Mask<N>,
-        places: Lanes<*mut u8, N>,
-        expected: Lanes<T, N>,
-        value: Lanes<T, N>,
-    ) -> Lanes<T, N> {
-        Lanes(from_fn(|lane| {
-            if mask.0[lane] == 0 {
-                return T::default();
+        start: Lanes<u32, N>,
+        end: Lanes<u32, N>,
+        bound: Lanes<u32, N>,
+        byte: Lanes<u8, N>,
+    ) {
+        for i in 0..N {
+            if mask.0[i] != 0 {
+                // SAFETY: the caller vouches for the lanes of the mask.
+                unsafe { Self::fill_range(base, start.0[i], end.0[i], bound.0[i], byte.0[i]) };
             }
-            // SAFETY: the caller vouches for the places.
-            unsafe { T::compare_exchange(places.0[lane].cast(), expected.0[lane], value.0[lane]) }
-        }))
+        }
     }
 
     /// Keeps a value until the kernel goes on after a barrier.
@@ -332,6 +288,8 @@ impl Memory {
         unsafe { place.cast::<T>().write_unaligned(value) };
     }
 
+    /// Gives it back.
+    ///
     /// # Safety
     ///
     /// Such a value was [kept](Self::keep) there.
@@ -340,76 +298,4 @@ impl Memory {
         // SAFETY: the caller vouches for the place.
         unsafe { place.cast::<T>().read_unaligned() }
     }
-}
-
-/// A number that all threads can change at once. The functions give what it
-/// was before.
-///
-/// # Safety
-///
-/// Every function changes nothing but the number.
-#[allow(clippy::missing_safety_doc)]
-pub unsafe trait Atomic: Copy + Default {
-    // All of them need a place where such a number is, at a multiple of its size.
-    unsafe fn load(place: *mut Self, value: Self) -> Self;
-    unsafe fn store(place: *mut Self, value: Self) -> Self;
-    unsafe fn add(place: *mut Self, value: Self) -> Self;
-    unsafe fn sub(place: *mut Self, value: Self) -> Self;
-    unsafe fn min(place: *mut Self, value: Self) -> Self;
-    unsafe fn max(place: *mut Self, value: Self) -> Self;
-    unsafe fn and(place: *mut Self, value: Self) -> Self;
-    unsafe fn or(place: *mut Self, value: Self) -> Self;
-    unsafe fn xor(place: *mut Self, value: Self) -> Self;
-    unsafe fn exchange(place: *mut Self, value: Self) -> Self;
-    unsafe fn compare_exchange(place: *mut Self, expected: Self, value: Self) -> Self;
-}
-
-macro_rules! atomics {
-    ($($(#[$condition:meta])* $type:ty, $atomic:ident;)*) => {
-        $(
-            // SAFETY: these are the operations of the standard library.
-            $(#[$condition])*
-            unsafe impl Atomic for $type {
-                #[inline(always)]
-                unsafe fn load(place: *mut Self, _value: Self) -> Self {
-                    // SAFETY: the caller vouches for the place, as below.
-                    unsafe { $atomic::from_ptr(place) }.load(Ordering::SeqCst)
-                }
-
-                #[inline(always)]
-                unsafe fn store(place: *mut Self, value: Self) -> Self {
-                    // SAFETY: as above.
-                    unsafe { $atomic::from_ptr(place) }.store(value, Ordering::SeqCst);
-                    value
-                }
-
-                atomics!(@change $atomic, add fetch_add, sub fetch_sub, min fetch_min, max fetch_max,
-                    and fetch_and, or fetch_or, xor fetch_xor, exchange swap);
-
-                #[inline(always)]
-                unsafe fn compare_exchange(place: *mut Self, expected: Self, value: Self) -> Self {
-                    // SAFETY: as above.
-                    let place = unsafe { $atomic::from_ptr(place) };
-                    let order = Ordering::SeqCst;
-                    place.compare_exchange(expected, value, order, order).unwrap_or_else(|old| old)
-                }
-            }
-        )*
-    };
-    (@change $atomic:ident, $($name:ident $function:ident),*) => {
-        $(
-            #[inline(always)]
-            unsafe fn $name(place: *mut Self, value: Self) -> Self {
-                // SAFETY: as above.
-                unsafe { $atomic::from_ptr(place) }.$function(value, Ordering::SeqCst)
-            }
-        )*
-    };
-}
-
-atomics! {
-    i32, AtomicI32;
-    u32, AtomicU32;
-    #[cfg(target_has_atomic = "64")] i64, AtomicI64;
-    #[cfg(target_has_atomic = "64")] u64, AtomicU64;
 }

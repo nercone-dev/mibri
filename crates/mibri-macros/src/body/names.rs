@@ -1,14 +1,13 @@
 //! What names stand for, where they are visible.
 
 use super::Translator;
-use super::control::Loop;
-use proc_macro2::{Ident, Span, TokenStream, TokenTree};
+use proc_macro2::{Ident, TokenStream, TokenTree};
 use std::collections::HashMap;
-use syn::{Error, Expr, Pat, Result, Stmt};
+use syn::{Expr, Pat, Stmt};
 
 /// What a name of the kernel stands for.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Name {
+pub enum Name {
     /// A value, or something of the host.
     Value,
     /// A variable: reading it is an operation of its own.
@@ -20,74 +19,25 @@ pub(super) enum Name {
 }
 
 impl Translator {
-    /// Names that are declared from now on are gone with [`close_scope`](Self::close_scope).
-    pub(super) fn open_scope(&mut self) {
+    /// Runs `body`. Names that are declared in it are gone afterwards.
+    pub(super) fn scoped<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
         self.scopes.push(HashMap::new());
-    }
-
-    pub(super) fn close_scope(&mut self) {
-        self.scopes.pop();
-    }
-
-    pub(super) fn inside<R>(&mut self, kind: Loop, body: impl FnOnce(&mut Self) -> R) -> R {
-        self.loops.push(kind);
         let result = body(self);
-        self.loops.pop();
+        self.scopes.pop();
         result
     }
 
-    pub(super) fn leave(&self, span: Span) -> Result<()> {
-        match self.loops.last() {
-            Some(Loop::Kernel) => Ok(()),
-            Some(Loop::Unrolled) => {
-                Err(Error::new(span, "an unrolled loop cannot be left: its body is repeated while the kernel is built"))
-            }
-            Some(Loop::Closure) | None => Err(Error::new(span, "there is no loop here to leave")),
-        }
-    }
-
-    pub fn declare_variable(&mut self, name: &syn::Ident) {
-        self.declare(name.to_string(), Name::Variable);
-    }
-
-    pub fn declare_read_only(&mut self, name: &syn::Ident) {
-        self.declare(name.to_string(), Name::ReadOnly);
-    }
-
-    pub(super) fn declare(&mut self, name: String, kind: Name) {
+    pub fn declare(&mut self, name: &Ident, kind: Name) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, kind);
+            scope.insert(name.to_string(), kind);
         }
     }
 
-    pub(super) fn kind(&self, name: &Ident) -> Option<Name> {
-        let name = name.to_string();
-        self.scopes.iter().rev().find_map(|scope| scope.get(&name)).copied()
-    }
-
-    pub(super) fn names(&self, expr: &Expr, kind: Name) -> bool {
-        match expr {
-            Expr::Path(path) => path.path.get_ident().is_some_and(|name| self.kind(name) == Some(kind)),
-            Expr::Paren(paren) => self.names(&paren.expr, kind),
-            Expr::Group(group) => self.names(&group.expr, kind),
-            Expr::Block(block) => matches!(block.block.stmts.last(), Some(Stmt::Expr(e, None)) if self.names(e, kind)),
-            _ => false,
-        }
-    }
-
-    /// Whether `test` holds for a word anywhere in the tokens.
-    pub(super) fn mentions(tokens: TokenStream, test: &dyn Fn(&Ident) -> bool) -> bool {
-        tokens.into_iter().any(|token| match token {
-            TokenTree::Ident(ident) => test(&ident),
-            TokenTree::Group(group) => Self::mentions(group.stream(), test),
-            _ => false,
-        })
-    }
-
+    /// Declares every name in a pattern as a value.
     pub(super) fn declare_pattern(&mut self, pattern: &Pat) {
         match pattern {
             Pat::Ident(p) => {
-                self.declare(p.ident.to_string(), Name::Value);
+                self.declare(&p.ident, Name::Value);
                 p.subpat.iter().for_each(|(_, p)| self.declare_pattern(p));
             }
             Pat::Or(p) => p.cases.iter().for_each(|p| self.declare_pattern(p)),
@@ -101,5 +51,32 @@ impl Translator {
             Pat::Guard(p) => self.declare_pattern(&p.pat),
             _ => {}
         }
+    }
+
+    pub(super) fn kind(&self, name: &Ident) -> Option<Name> {
+        let name = name.to_string();
+        self.scopes.iter().rev().find_map(|scope| scope.get(&name)).copied()
+    }
+
+    /// Whether an expression is nothing but a name of this kind.
+    pub(super) fn is_name(&self, expr: &Expr, kind: Name) -> bool {
+        match expr {
+            Expr::Path(path) => path.path.get_ident().is_some_and(|name| self.kind(name) == Some(kind)),
+            Expr::Paren(paren) => self.is_name(&paren.expr, kind),
+            Expr::Group(group) => self.is_name(&group.expr, kind),
+            Expr::Block(block) => {
+                matches!(block.block.stmts.last(), Some(Stmt::Expr(e, None)) if self.is_name(e, kind))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `test` holds for a word anywhere in the tokens.
+    pub(super) fn mentions(tokens: TokenStream, test: &dyn Fn(&Ident) -> bool) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Ident(ident) => test(&ident),
+            TokenTree::Group(group) => Self::mentions(group.stream(), test),
+            _ => false,
+        })
     }
 }

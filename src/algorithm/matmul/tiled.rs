@@ -1,31 +1,29 @@
 //! Products of whole tiles, for matrix units.
 
-use super::{MatMul, Part};
-use crate::buffer::Buffer;
+use super::{MatMul, Matrices, MatrixViews, Part};
 use crate::commands::{Commands, Dispatch};
 use crate::device::BackendKind;
 use crate::error::Result;
+use crate::invocation::Invocation;
 use crate::ir::{Builder, CompareOp, Stage, TileShape};
-use crate::kernel::{Expr, Float, Flow, Group, KernelType, Language, Local, Number, Shader, Tile, Variable, View};
-use crate::program::Invocation;
+use crate::kernel::{Expr, Float, Flow, Group, KernelType, Language, Local, Number, Tile, Variable, View};
 
 impl MatMul {
+    /// Computes a part that consists of whole tiles, `tiles` of them with each subgroup.
     pub(super) fn tiled<T: Float, O: Float, S: Float>(
         &self,
         commands: &mut Commands,
         shape: TileShape,
         tiles: [u32; 2],
         part: Part,
-        a: &Buffer<T>,
-        b: &Buffer<T>,
-        c: &Buffer<O>,
+        matrices: Matrices<'_, T, O>,
     ) -> Result<()> {
         let (accumulate, transposed) = (self.accumulate, self.transposed);
         let is_direct = Self::stores_tiles(commands.device(), O::SCALAR, &shape);
         let mut kernel = Invocation::new(Stage::Compute, "matmul_tiles", concat!(module_path!(), "::matmul_tiles"));
         kernel.workgroup(commands.device().info().subgroup_size);
         kernel.constant(&(shape, tiles, O::SCALAR, transposed, accumulate, is_direct));
-        Self::arguments(&mut kernel, part, a, b, c);
+        matrices.bind(&mut kernel, part);
         // SAFETY: the matrices are inside of the buffers.
         kernel.body(move || unsafe {
             Language::unchecked(|| {
@@ -39,6 +37,11 @@ impl MatMul {
         let groups = [part.columns / (shape.columns * tiles[1]), part.rows / (shape.rows * tiles[0]), 1];
         commands.dispatch(kernel, Dispatch::Groups(groups))?;
         Ok(())
+    }
+
+    /// Sums of so many tiles, row by row.
+    fn accumulators<S: Float>(shape: TileShape, [down, across]: [u32; 2]) -> Vec<Vec<Tile<S>>> {
+        (0..down).map(|_| (0..across).map(|_| Tile::accumulator(shape)).collect()).collect()
     }
 
     /// Adds the products of whole tiles to `sums`, for the output from `row` and
@@ -62,7 +65,7 @@ impl MatMul {
             column: Expr<u32>,
             stride: Expr<u32>,
         ) {
-            let start = MatMul::place(transposed, row, column, stride);
+            let start = Part::place(transposed, row, column, stride);
             // SAFETY: the caller vouches for it.
             unsafe {
                 if transposed { tile.load_transposed(from, start, stride) } else { tile.load(from, start, stride) }
@@ -91,17 +94,13 @@ impl MatMul {
 
     /// The tile kernel where `c` holds sums as the matrix units make them.
     fn direct_kernel<T: Float, S: Float>(shape: TileShape, tiles: [u32; 2], transposed: [bool; 2], accumulate: bool) {
-        let part = Shader::argument::<Part>();
-        let a = View::<T>::parameter(crate::ir::Access::Read);
-        let b = View::<T>::parameter(crate::ir::Access::Read);
-        let c = View::<S>::parameter(crate::ir::Access::ReadWrite);
+        let MatrixViews { part, a, b, c } = MatrixViews::<T, S>::parameters();
         let group = Group::id();
         let row = part.row + group.y() * (shape.rows * tiles[0]);
         let column = part.column + group.x() * (shape.columns * tiles[1]);
         let place =
             |i: usize, j: usize| (row + i as u32 * shape.rows) * part.c_stride + column + j as u32 * shape.columns;
-        let sums: Vec<Vec<_>> =
-            (0..tiles[0]).map(|_| (0..tiles[1]).map(|_| Tile::<S>::accumulator(shape)).collect()).collect();
+        let sums = Self::accumulators::<S>(shape, tiles);
         let each = |act: &dyn Fn(Tile<S>, Expr<u32>)| {
             for (i, sums) in sums.iter().enumerate() {
                 for (j, sum) in sums.iter().enumerate() {
@@ -125,15 +124,11 @@ impl MatMul {
         transposed: [bool; 2],
         accumulate: bool,
     ) {
-        let part = Shader::argument::<Part>();
-        let a = View::<T>::parameter(crate::ir::Access::Read);
-        let b = View::<T>::parameter(crate::ir::Access::Read);
-        let c = View::<O>::parameter(crate::ir::Access::ReadWrite);
+        let MatrixViews { part, a, b, c } = MatrixViews::<T, O>::parameters();
         let (height, width) = (shape.rows * tiles[0], shape.columns * tiles[1]);
         let group = Group::id();
         let (row, column) = (part.row + group.y() * height, part.column + group.x() * width);
-        let sums: Vec<Vec<_>> =
-            (0..tiles[0]).map(|_| (0..tiles[1]).map(|_| Tile::<S>::accumulator(shape)).collect()).collect();
+        let sums = Self::accumulators::<S>(shape, tiles);
         Self::add_tiles(shape, transposed, [a, b], part, [row, column], &sums);
         let whole = part.to / shape.inner;
         let results = Group::shared::<S>(height * width);
@@ -152,8 +147,8 @@ impl MatMul {
                 let mut sum = Flow::variable(results.at(element).get());
                 // The rest of the inner dimension, less than a tile.
                 Flow::for_each(Flow::range::<u32>(whole * shape.inner, part.to), |k: Expr<u32>| {
-                    let product = a.at(Self::place(transposed[0], r, k, part.a_stride)).get().cast::<S>()
-                        * b.at(Self::place(transposed[1], k, s, part.b_stride)).get().cast::<S>();
+                    let product = a.at(Part::place(transposed[0], r, k, part.a_stride)).get().cast::<S>()
+                        * b.at(Part::place(transposed[1], k, s, part.b_stride)).get().cast::<S>();
                     sum.set(sum.get() + product);
                 });
                 let place = c.at(r * part.c_stride + s);

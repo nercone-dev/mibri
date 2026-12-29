@@ -1,9 +1,10 @@
 //! Memory that is kept.
 
-use super::{Device, Lock};
+use super::Device;
 use crate::backend::Allocation;
 use crate::buffer::MemoryLocation;
 use crate::error::{Error, Result};
+use crate::system::Lock;
 use std::collections::VecDeque;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex};

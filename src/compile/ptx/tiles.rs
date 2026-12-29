@@ -37,100 +37,95 @@ impl<'a> PTXWriter<'a> {
         }
     }
 
+    /// The registers of a lane for a tile, one for each of its parts.
+    fn tile_registers(&self, id: TileID) -> Vec<String> {
+        let parts = Self::parts(&self.kernel.tiles[id.0 as usize]).len();
+        (0..parts).map(|part| format!("%t{}_{part}", id.0)).collect()
+    }
+
     pub(super) fn clear_tile(&mut self, id: TileID) {
-        let tile = self.kernel.tiles[id.0 as usize];
-        for part in 0..Self::parts(&tile).len() {
-            self.line(format!("mov.b32 %t{}_{part}, 0;", id.0));
+        for register in self.tile_registers(id) {
+            self.line(format!("mov.b32 {register}, 0;"));
         }
     }
 
-    pub(super) fn multiply_tiles(&mut self, accumulator: TileID, a: TileID, b: TileID) {
-        let list = |tile: TileID| {
-            let parts = Self::parts(&self.kernel.tiles[tile.0 as usize]).len();
-            let names: Vec<_> = (0..parts).map(|part| format!("%t{}_{part}", tile.0)).collect();
-            names.join(", ")
-        };
-        let (c, a, b) = (list(accumulator), list(a), list(b));
-        let name = match self.kernel.tiles[accumulator.0 as usize].scalar() {
-            Scalar::F32 => "m16n8k16.row.col.f32.f16.f16.f32",
-            _ => "m16n8k32.row.col.s32.s8.s8.s32",
-        };
-        self.line(format!("mma.sync.aligned.{name} {{{c}}}, {{{a}}}, {{{b}}}, {{{c}}};"));
-    }
-
     /// Loads or stores a tile.
-    pub(super) fn move_tile(&mut self, id: TileID, place: &MemoryPlace, stride: ValueID, transposed: bool, load: bool) {
+    pub(super) fn move_tile(
+        &mut self,
+        id: TileID,
+        place: &MemoryPlace,
+        stride: ValueID,
+        transposed: bool,
+        is_load: bool,
+    ) {
         let tile = self.kernel.tiles[id.0 as usize];
         let size = tile.scalar().size();
-        let (space, base) = match place {
-            MemoryPlace::Buffer(address) => ("global", self.place(address).0),
-            MemoryPlace::Shared { id, index } => ("shared", self.element(&format!("s{}", id.0), *index, tile.scalar())),
-        };
+        let element = self.element(place, tile.scalar());
         let stride = self.value(stride);
-        let index = self.index();
+        let index = self.invocation_index();
         let (group, quarter) = (self.register("r"), self.register("r"));
         self.line(format!("bfe.u32 {group}, {index}, 2, 3;"));
         self.line(format!("and.b32 {quarter}, {index}, 3;"));
-        // Bytes from element to element of a register.
-        let along = (tile.role == TileUse::A) != transposed;
-        // What is not made of whole words has to be put together.
-        let step = (!along && size < 4).then(|| {
+        // Elements that are neighbours in a register, but not in memory, are
+        // moved one by one, with so many bytes from one to the next.
+        let are_neighbours = (tile.role == TileUse::A) != transposed;
+        let step = (!are_neighbours && size < 4).then(|| {
             let (bytes, wide) = (self.register("r"), self.register("d"));
             self.line(format!("mul.lo.u32 {bytes}, {stride}, {size};"));
             self.line(format!("cvt.u64.u32 {wide}, {bytes};"));
             wide
         });
-        for (number, part) in Self::parts(&tile).into_iter().enumerate() {
-            let register = format!("%t{}_{number}", id.0);
+        for (register, part) in self.tile_registers(id).iter().zip(Self::parts(&tile)) {
             let (lines, within) = if transposed { (part.columns, part.rows) } else { (part.rows, part.columns) };
-            let mut position = |[groups, quarters, more]: [u32; 3]| {
+            let [line, within] = [lines, within].map(|[groups, quarters, first]| {
                 let at = self.register("r");
-                self.line(format!("mad.lo.u32 {at}, {group}, {groups}, {more};"));
+                self.line(format!("mad.lo.u32 {at}, {group}, {groups}, {first};"));
                 self.line(format!("mad.lo.u32 {at}, {quarter}, {quarters}, {at};"));
                 at
-            };
-            let (line, within) = (position(lines), position(within));
-            let (bytes, first) = (self.register("d"), self.register("d"));
+            });
+            let (bytes, address) = (self.register("d"), self.register("d"));
             self.line(format!("mad.lo.u32 {line}, {line}, {stride}, {within};"));
             self.line(format!("mul.wide.u32 {bytes}, {line}, {size};"));
-            let (start, offset) = base.split_once('+').unwrap_or((&base, "0"));
-            self.line(format!("add.u64 {first}, {start}, {bytes};"));
-            self.line(format!("add.u64 {first}, {first}, {offset};"));
+            self.line(format!("add.u64 {address}, {}, {bytes};", element.base));
+            self.line(format!("add.u64 {address}, {address}, {};", element.offset.unwrap_or(0)));
+            let space = element.space;
             match &step {
-                // An element of a sum, or neighbours: whole words.
-                None => {
-                    let line = if load {
-                        format!("ld.{space}.b32 {register}, [{first}];")
-                    } else {
-                        format!("st.{space}.b32 [{first}], {register};")
-                    };
-                    self.line(line);
-                }
-                Some(step) => self.move_apart(space, &register, &first, step, size, load),
+                Some(step) => self.move_apart(space, register, &address, step, size, is_load),
+                None if is_load => self.line(format!("ld.{space}.b32 {register}, [{address}];")),
+                None => self.line(format!("st.{space}.b32 [{address}], {register};")),
             }
         }
     }
 
     /// Loads or stores the elements of a register that are `step` bytes
-    /// apart, beginning at `place`, which becomes the end.
-    fn move_apart(&mut self, space: &str, register: &str, place: &str, step: &str, size: u32, load: bool) {
+    /// apart, beginning at `address`, which becomes that of the last.
+    fn move_apart(&mut self, space: &str, register: &str, address: &str, step: &str, size: u32, is_load: bool) {
         let bits = size * 8;
         for element in 0..4 / size {
             if element > 0 {
-                self.line(format!("add.u64 {place}, {place}, {step};"));
+                self.line(format!("add.u64 {address}, {address}, {step};"));
             }
             let value = self.register("r");
             let shift = element * bits;
-            if load {
-                self.line(format!("ld.{space}.u{bits} {value}, [{place}];"));
+            if is_load {
+                self.line(format!("ld.{space}.u{bits} {value}, [{address}];"));
                 match element {
                     0 => self.line(format!("mov.b32 {register}, {value};")),
                     _ => self.line(format!("bfi.b32 {register}, {value}, {register}, {shift}, {bits};")),
                 }
             } else {
                 self.line(format!("shr.u32 {value}, {register}, {shift};"));
-                self.line(format!("st.{space}.u{bits} [{place}], {value};"));
+                self.line(format!("st.{space}.u{bits} [{address}], {value};"));
             }
         }
+    }
+
+    pub(super) fn multiply_tiles(&mut self, accumulator: TileID, a: TileID, b: TileID) {
+        let [c, a, b] = [accumulator, a, b].map(|tile| self.tile_registers(tile).join(", "));
+        let name = match self.kernel.tiles[accumulator.0 as usize].scalar() {
+            Scalar::F32 => "m16n8k16.row.col.f32.f16.f16.f32",
+            _ => "m16n8k32.row.col.s32.s8.s8.s32",
+        };
+        self.line(format!("mma.sync.aligned.{name} {{{c}}}, {{{a}}}, {{{b}}}, {{{c}}};"));
     }
 }

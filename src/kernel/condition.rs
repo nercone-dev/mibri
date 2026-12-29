@@ -1,6 +1,8 @@
-//! Conditions, and values that depend on them.
+//! Conditions, and what the branches of an `if` give.
 
-use super::{BaseOf, Expr, Flow, IntoValue, KernelType, Place, Staged, Variable, seal};
+use super::place::BaseOf;
+use super::types::Staged;
+use super::{Expr, Flow, IntoValue, KernelType, Variable, seal};
 use crate::ir::{BinaryOp, Builder, Statement, UnaryOp};
 
 /// What `if` and `while` test. A `bool` known while the kernel is built
@@ -53,21 +55,19 @@ impl Expr<bool> {
     /// `&&` and `||`: `other` is computed only if it decides, unless it is
     /// free of effects.
     fn lazily(self, op: BinaryOp, other: impl FnOnce() -> Self) -> Self {
-        Builder::with(Builder::open);
-        let other = other();
-        let block = Builder::with(Builder::close);
+        let (other, block) = Flow::block(other);
         if block.iter().all(|s| matches!(s, Statement::Let(_, op) if op.is_pure())) {
             return Builder::with(|b| {
                 block.into_iter().for_each(|s| b.push(s));
                 Self::new(b.binary(op, self.id, other.id))
             });
         }
-        let result: Place<bool> = Flow::variable(self);
-        Builder::with(Builder::open);
-        Builder::with(|b| block.into_iter().for_each(|s| b.push(s)));
-        result.set(other);
+        let result = Flow::variable(self);
+        let ((), then) = Flow::block(|| {
+            Builder::with(|b| block.into_iter().for_each(|s| b.push(s)));
+            result.set(other);
+        });
         Builder::with(|b| {
-            let then = b.close();
             let condition = if op == BinaryOp::And { self.id } else { b.unary(UnaryOp::Not, self.id) };
             b.push(Statement::If { condition, then, otherwise: Vec::new() });
         });
@@ -87,15 +87,9 @@ impl Condition for Expr<bool> {
             return if known.bits == 1 { then() } else { otherwise() };
         }
         let slot = R::reserve();
-        Builder::with(Builder::open);
-        then().store(&slot);
-        let then = Builder::with(Builder::close);
-        Builder::with(Builder::open);
-        otherwise().store(&slot);
-        Builder::with(|b| {
-            let otherwise = b.close();
-            b.push(Statement::If { condition: self.id, then, otherwise });
-        });
+        let ((), then) = Flow::block(|| then().store(&slot));
+        let ((), otherwise) = Flow::block(|| otherwise().store(&slot));
+        Builder::with(|b| b.push(Statement::If { condition: self.id, then, otherwise }));
         // SAFETY: both branches stored a value.
         unsafe { R::load(&slot) }
     }
@@ -150,7 +144,7 @@ impl<V: Staged + IntoValue<<V as Staged>::Type>> Merge for V
 where
     V::Type: KernelType<Value = V>,
 {
-    // (Not a plain base: what is stored would go wherever that of another type
+    // (Not a plain `PlaceBase`: what is stored would go wherever that of another type
     // leads.)
     type Slot = BaseOf<V::Type>;
 

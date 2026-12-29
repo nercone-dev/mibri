@@ -68,6 +68,24 @@ impl Example {
         window.request_redraw();
         Ok(())
     }
+
+    fn handle(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        let Some(shown) = &mut self.shown else { return Ok(()) };
+        match event {
+            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::Resized(size) => {
+                shown.window.request_redraw();
+                shown.surface.resize(size.width, size.height)?;
+            }
+            WindowEvent::Occluded(is_hidden) => {
+                shown.is_hidden = is_hidden;
+                shown.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => self.draw()?,
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 impl ApplicationHandler for Example {
@@ -91,29 +109,7 @@ impl ApplicationHandler for Example {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let result = match event {
-            WindowEvent::CloseRequested => {
-                events.exit();
-                Ok(())
-            }
-            WindowEvent::Resized(size) => match &mut self.shown {
-                Some(shown) => {
-                    shown.window.request_redraw();
-                    shown.surface.resize(size.width, size.height)
-                }
-                None => Ok(()),
-            },
-            WindowEvent::Occluded(is_hidden) => {
-                if let Some(shown) = &mut self.shown {
-                    shown.is_hidden = is_hidden;
-                    shown.window.request_redraw();
-                }
-                Ok(())
-            }
-            WindowEvent::RedrawRequested => self.draw(),
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.handle(events, event) {
             eprintln!("{error}");
             events.exit();
         }

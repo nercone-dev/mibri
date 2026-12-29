@@ -1,9 +1,7 @@
 # Rendering
 
-Shaders are written like [kernels](kernels.md). A vertex shader gives a position in
-clip space, and may give a value for the fragment shader as well. A fragment shader
-gives a colour, or a tuple of up to four, one for each target. For a pass that only has a depth, as for
-shadows, it has no result: `#[fragment] fn shadow() {}`.
+Shaders are written like [kernels](kernels.md). A vertex shader gives a position in clip space, and
+may give a value for the fragment shader as well. A fragment shader gives a colour.
 
 ```rust
 use mibri::prelude::*;
@@ -35,58 +33,78 @@ assert_eq!(picture.read(0)?[..4], [255, 0, 0, 255]);
 # }
 ```
 
-There are no vertex formats or binding numbers: a vertex shader reads its buffers
-itself, with `Vertex::index()` and `Vertex::instance()`.
+There are no vertex formats or binding numbers. A vertex shader reads its buffers itself, with
+`Vertex::index()` and `Vertex::instance()`.
+
+Metal and Vulkan devices draw with their hardware. CPU, CUDA and HIP devices draw with kernels of
+Mibri. [performance.md](performance.md#rendering) says what that is good for.
 
 ## Coordinates
 
 They are the same on every backend:
 
 - Clip space: x to the right, y **up**, depth from 0 (near) to 1 (far), all divided by w.
-- Devices without rendering hardware leave out triangles with coordinates beyond some 10^19.
 - Pixels and textures: (0, 0) is the top left corner.
-- Pixel centres lie at one half. `FragmentInput::position()` gives them, the depth,
-  and `1 / w`.
+- Pixel centres lie at one half. `FragmentInput::position()` gives them, the depth, and `1 / w`.
+
+## Shaders
+
+| Function | |
+|---|---|
+| `Shader::discard()` | Keeps a pixel from being written |
+| `Shader::set_depth(depth)` | Replaces the depth of a pixel. It needs a depth target, and is held to 0 to 1 |
+| `FragmentInput::is_front()` | Whether the vertices of the triangle go around counter-clockwise on the target |
+| `Shader::ddx(value)`, `ddy` | The difference to the neighbouring pixel. See [sampling](#textures) for a condition |
+
+- A fragment shader gives a tuple of up to four colours if the pass has several targets.
+- For a pass that only has a depth, as for shadows, it has no result: `#[fragment] fn shadow() {}`.
+- `f32` values that go from the vertex to the fragment shader are interpolated with perspective.
+  Integers are not interpolated: the first vertex of the triangle decides. All of these values
+  together may have 60 numbers of 32 bits.
+- Shaders read buffers and sample textures, but cannot write to them.
 
 ## Draws
 
-`pass.draw` takes the shaders, a `DrawState`, a range of vertices and one of
-instances. `pass.draw_indexed` takes the vertices' indices from a buffer. `DrawState`
-says how colours are blended (`Blend`), whether and how the depth is tested
-(`DepthTest`), which side of triangles is left out (`Cull`) and how vertices make
-triangles (`Topology`). In a strip the index `u32::MAX` is reserved: some devices start a new
-strip there. `pass.scissor` limits the following draws to a rectangle.
+| Function of the pass | |
+|---|---|
+| `draw(vertex, fragment, state, vertices, instances)` | Draws a range of vertices for a range of instances |
+| `draw_indexed` | Takes the indices of the vertices from a buffer |
+| `draw_indirect`, `draw_indexed_indirect` | Take the numbers of vertices and instances from a buffer, see [below](#draws-that-a-kernel-decides) |
+| `scissor(x, y, width, height)` | Limits the following draws to a rectangle |
 
-Colours have premultiplied alpha. `Blend::Over`, `Add` and `Multiply` are what most pictures need;
-`Blend::Factors` takes any two factors, for the other operators of Porter and Duff or for `screen`.
+`DrawState` says how a draw is done:
 
-`pass.draw_indirect` and `pass.draw_indexed_indirect` take the numbers of vertices and instances from a
-buffer of `DrawArguments` or `IndexedDrawArguments`, a draw for each element. A kernel can write them,
-for example to leave out what nobody sees. They need rendering hardware: `DeviceInfo::indirect_draws`
-says whether the device has it.
+| Field | |
+|---|---|
+| `blend` | How the new colour meets the old one: `Blend::Replace`, `Over`, `Add` or `Multiply`. `Blend::Factors` takes any two factors, for the other operators of Porter and Duff or for `screen`. Colours have premultiplied alpha |
+| `depth` | Whether and how the depth is tested. `DrawState::default().depth()` keeps the nearest pixel, and `DepthTest` describes everything else |
+| `cull` | Which side of the triangles is left out |
+| `topology` | Whether the vertices make single triangles or a strip |
 
 Draws take effect in order, also where they overlap in a pixel.
 
-`Shader::discard()` keeps a pixel from being written, and `Shader::set_depth` replaces
-its depth, which needs a depth target and is held to 0 to 1. A pixel whose depth
-is NaN is left out. Shaders read buffers and sample textures, but cannot write to them.
+Details:
 
-Integers passed from the vertex to the fragment shader are not interpolated: the
-first vertex of the triangle decides. `f32` values are interpolated with perspective.
-All of them together may have 60 numbers of 32 bits.
+- In a strip, the index `u32::MAX` is reserved: some devices start a new strip there.
+- A pixel whose depth is NaN is left out.
+- Devices without rendering hardware leave out triangles with coordinates beyond some 10^19.
+- If a draw of a pass is refused, nothing of the pass is recorded.
+
+### Draws that a kernel decides
+
+`pass.draw_indirect` and `pass.draw_indexed_indirect` make a draw for each element of a buffer of
+`DrawArguments` or `IndexedDrawArguments`. A kernel can write this buffer, for example to leave out
+what nobody sees. These draws need rendering hardware: `DeviceInfo::indirect_draws` says whether the
+device has it.
 
 ## Targets
 
-`Targets` names the textures a pass draws to: up to four colours and a depth, with
-what happens to their old contents (`Load::Clear` or `Load::Keep`). If a draw of a pass is refused, nothing of the pass is
-recorded. `ColorTarget`
-draws to a mip level or layer of a texture. A pass cannot sample a texture that it draws to, not even another level of it:
-draw to a texture of its own and copy that, or use a kernel. A texture with four samples per pixel
-gives smooth edges, and `resolve` averages it into a plain one at the end of the pass.
+`Targets` names the textures that a pass draws to: up to four colours and a depth. For each one it
+says what happens to the old contents, `Load::Clear` or `Load::Keep`. `ColorTarget` can name a mip
+level or layer of a texture.
 
-Say what nobody needs after the pass: `ColorTarget::discard` for samples that were averaged, and
-`Targets::discard_depth` for depths that no later pass tests or samples. What the texture holds is undefined then. GPUs of
-Apple and of phones draw in tiles, and never write these to memory. On an M5, a pass with four samples took a third of the time.
+A texture with four samples per pixel gives smooth edges. `resolve` averages it into a plain texture
+at the end of the pass.
 
 ```rust
 use mibri::prelude::*;
@@ -117,6 +135,14 @@ assert_eq!(picture.read(0)?[..4], [255; 4]);
 # }
 ```
 
+**Say what nobody needs after the pass.** Use `ColorTarget::discard` for samples that were averaged,
+and `Targets::discard_depth` for depths that no later pass tests or samples. The contents of the
+texture are undefined then. GPUs of Apple and of phones draw in tiles, and never write these
+textures to memory. On an M5, this cut the time of a pass with four samples to a third.
+
+A pass cannot sample a texture that it draws to, not even another level of it. Draw to a separate
+texture and copy that, or use a kernel.
+
 ## Textures
 
 ```rust
@@ -145,6 +171,8 @@ assert!((red - 100.0 / 255.0).abs() < 0.01);
 # }
 ```
 
+The kind of parameter decides which texture it takes:
+
 | Parameter | Texture |
 |---|---|
 | `Texture2D` | `TextureDescriptor::new(format, width, height)` |
@@ -153,14 +181,31 @@ assert!((red - 100.0 / 255.0).abs() < 0.01);
 | `TextureCube` | `.cube()` |
 | `StorageTexture2D` | `.storage()`, which kernels can write |
 
-`sample` chooses the mip level by itself, which only fragment shaders can do. It compares four pixels that form a square, as
-`ddx` and `ddy` do, so all four have to get there: under a condition that differs between neighbours the result is undefined. Kernels
-and vertex shaders use `sample_level`. `load` reads a texel without a sampler; outside
-of the texture it gives zero.
+Shaders and kernels read textures in three ways:
 
-`Texture::write` replaces a whole level. For a part of one, as when a letter joins an atlas or a
-tile of a large picture arrives, `Texture::write_region` takes a `TextureRegion` and only sends
-that. `read_region` is its counterpart, and `Commands` has both, also from and to buffers:
+| Function | |
+|---|---|
+| `sample` | Chooses the mip level by itself. Only for fragment shaders |
+| `sample_level` | Samples the level that you give. For kernels and all shaders |
+| `load` | Reads one texel without a sampler. Outside of the texture it gives zero |
+
+`sample`, `ddx` and `ddy` compare four pixels that form a square, so all four have to get there.
+Under a condition that differs between neighbours, the result is undefined.
+
+sRGB formats hold colours as screens want them. Shaders always see and give linear ones.
+
+A new texture holds zeros. (A new buffer does not: it can [hold
+anything](buffers.md#creating-buffers).)
+
+### Copying texels
+
+`Texture::write` and `Texture::read` copy a whole mip level, given by its number, or a
+`TextureRegion`. A region is a part of a level, for example a letter that joins an atlas, or a tile
+of a large picture. `Commands::write_texture`, `copy_buffer_to_texture` and `copy_texture_to_buffer`
+take the same.
+
+A buffer or slice for texels has exactly as many bytes as the level or region. It starts at a
+multiple of four bytes and of the size of a texel.
 
 ```rust
 use mibri::prelude::*;
@@ -169,28 +214,35 @@ use mibri::prelude::*;
 let device = Device::new()?;
 let atlas = device.texture(TextureDescriptor::new(TextureFormat::R8Unorm, 2048, 2048))?;
 let letter = [255u8; 12 * 16];
-atlas.write_region(TextureRegion::new(100, 40, 12, 16), &letter)?;
-assert_eq!(atlas.read_region(TextureRegion::new(99, 40, 2, 1))?, [0, 255]);
+atlas.write(TextureRegion::new(100, 40, 12, 16), &letter)?;
+assert_eq!(atlas.read(TextureRegion::new(99, 40, 2, 1))?, [0, 255]);
 # Ok(())
 # }
 ```
 
-A new texture holds zeros. (A new buffer holds anything, also what this program had there before.)
+Texels are packed: rows from the top, layer after layer. A texture with several samples per pixel
+cannot be copied; resolve it.
 
-Storage textures have the formats `RGBA8Unorm`, `R16Float`, `RGBA16Float`, `R32Float`
-or `RGBA32Float`. A kernel can read a texel and then write it, but what it reads after a
-write, its own or another invocation's, is undefined until the kernel has ended: GPUs
-keep texels in caches of their own. Use a buffer for such work.
+### Storage textures
 
-sRGB formats hold colours as screens want them; shaders always see
-and give linear ones. Textures of 32-bit floats can only be filtered linearly, and resolved,
-where `DeviceInfo::float32_filter` is true.
+Storage textures have the format `RGBA8Unorm`, `R16Float`, `RGBA16Float`, `R32Float` or
+`RGBA32Float`.
 
-`Texture::handle` and `Sampler::handle` give a `Handle` that fits into buffers and
-structures, so that one draw can choose among any number of textures. In the kernel,
-`handle.open()` gives the texture. As for [pointers](kernels.md#pointers) this is
-`unsafe`: the texture has to be alive, and the invocation told about it with
-`uses_texture` or `uses_sampler`.
+A kernel can read a texel and then write it. What it reads after a write, its own or that of another
+invocation, is undefined until the kernel has ended, because GPUs keep texels in caches of their
+own. Use a buffer for such work.
+
+### Filtering 32-bit floats
+
+Textures of 32-bit floats can be filtered linearly and resolved only where
+`DeviceInfo::float32_filter` is true.
+
+### Choosing among many textures
+
+`Texture::handle` and `Sampler::handle` give a `Handle` that fits into buffers and structures. So
+one draw can choose among any number of textures. In the kernel, `handle.open()` gives the texture.
+As for [pointers](kernels.md#pointers), this is `unsafe`: the texture has to be alive, and you have
+to name it to the invocation with `uses_texture` or `uses_sampler`.
 
 ## Windows
 
@@ -208,20 +260,27 @@ if let Some(frame) = surface.frame()? {
 }
 ```
 
-Call `resize` when the window changes its size. [examples/window](../examples/window)
-is a complete program.
+- Some systems want `Surface::new` to be called on the main thread.
+- Call `resize` when the window changes its size.
+- Frames wait for the display. `set_vsync(false)` turns that off.
+- `frame` gives `None` if the window cannot show a picture at the moment. Try again at the next
+  redraw. If a side of the window is zero, it gives `None` without waiting, so do not ask for the
+  next redraw at once then.
+- CPU, CUDA and HIP devices have no way to a window. Their frames are copied to a Metal or Vulkan
+  device that has one, which costs time for each frame.
 
-A picture that nobody sees costs as much as any other. Some systems, macOS among them, go on giving frames to a window that is
-minimized or covered by others, at the full rate of the display. So a program that draws all the time should stop when
-its window library says that the window cannot be seen (`WindowEvent::Occluded` of winit), and draw again when that ends. Mibri does not
-decide this by itself: a program that only draws when something changes would lose its last picture. Do not ask for the next redraw at
-once if a side of the window is zero, either: `frame` gives `None` without waiting then.
+[examples/window](../examples/window) is a complete program.
 
-CPU, CUDA and HIP devices have no way to a window. Their frames are copied to a Metal
-or Vulkan device that has one, which costs time for each frame.
+### Windows that nobody sees
+
+A picture that nobody sees costs as much as any other. Some systems, among them macOS, keep giving
+frames to a window that is minimized or covered by others, at the full rate of the display. So a
+program that draws all the time should stop when its window library says that the window cannot be
+seen (`WindowEvent::Occluded` of winit), and draw again when that ends. Mibri does not decide this
+by itself, because a program that only draws when something changes would lose its last picture.
 
 ## Not available
 
-Points and lines, geometry and tessellation shaders, stencil buffers, compressed
-textures, and writing to memory from shaders. Lines and points are drawn
-as triangles; the rest is usually better done by a kernel.
+Points and lines, geometry and tessellation shaders, stencil buffers, compressed textures, and
+writing to memory from shaders. Draw lines and points as triangles. The rest is usually better done
+by a kernel.

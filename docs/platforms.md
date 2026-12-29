@@ -10,43 +10,54 @@
 | HIP | `libamdhip64` and `libhiprtc` of ROCm 6 or newer. On Windows the same of the driver, such as `amdhip64_6.dll` with `hiprtc0602.dll` |
 | CPU | Rust's standard library |
 
-A backend whose driver is missing or too old lists no devices. On Apple systems Vulkan
-is not used.
+A backend whose driver is missing or too old lists no devices. On Apple systems Vulkan is not used.
 
 With Vulkan 1.2 a device needs `VK_KHR_synchronization2`, `VK_KHR_dynamic_rendering`,
-`VK_EXT_subgroup_size_control` and `VK_EXT_shader_demote_to_helper_invocation`. Matrix units
-(`Tile`) are used from 1.3 on.
+`VK_EXT_subgroup_size_control` and `VK_EXT_shader_demote_to_helper_invocation`. [Matrix
+units](performance.md#matrix-units) (`Tile`) are used from 1.3 on.
 
 ## The three engines of the CPU backend
+
+[devices.md](devices.md#engines-how-kernels-run) says how to choose among the engines.
 
 | | `Precompiled` | `JIT` | `Interpreter` |
 |---|---|---|---|
 | Which kernels | Those that a build script [found](precompiling.md) | All others, where this is possible | What is left |
 | Where | Everywhere | x86-64 with SSE4.2 and AArch64, on Linux, Android, Windows, macOS, FreeBSD, NetBSD, OpenBSD and illumos, with the feature `jit` | Everywhere |
-| Speed, on an M5 | | The same to half, for most kernels | A quarter to a hundredth, and the same for products of large matrices |
+| Speed compared with `Precompiled`, on an M5 | | The same to half, for most kernels | A quarter to a hundredth, and the same for products of large matrices |
 | Lanes of a subgroup | 8 | 8 | 32, or 8 if kernels were compiled with the program |
+| Vectors | On x86-64 AVX2 with FMA and F16C where the processor has them. Elsewhere what every processor of the architecture has | 128 bits | |
 
-[devices.md](devices.md#how-kernels-run) says how to choose among them. Only the JIT makes code while the program runs. iOS, tvOS, watchOS
-and visionOS allow no program to do so, and hardened or sandboxed programs elsewhere may not either: Mibri tries once, and
-interprets if the system refuses. On macOS, a program with the hardened runtime, which Apple asks for to
-notarize it, needs the entitlement `com.apple.security.cs.allow-jit` for the JIT.
+The results of the engines are the same, except for the last bits of:
 
-Kernels that are compiled with the program use AVX2 with FMA and F16C on x86-64 where the processor has them, and what every
-processor of the architecture has elsewhere. The JIT keeps to vectors of 128 bits. It leaves kernels to the interpreter that would
-take long to compile (some thousands of operations with many barriers or branches) or need more than 64 KiB of stack. The results are the same, but for the
-last bits of `sin`, `exp` and the like, of sums of products where not every engine has an instruction that rounds once, and of
-running sums of `f64` in subgroups.
+- `sin`, `exp` and similar functions,
+- sums of products, where not every engine has an instruction that rounds once,
+- running sums of `f64` in subgroups.
 
-Where a program cannot start threads, as on `wasm32-unknown-unknown` and `wasm32-wasip1`, work is
-done when it is submitted, by the thread that does so. Kernels that were compiled with the program, but without optimization, may
-need megabytes of its stack then.
+### Where the JIT cannot run
 
-With little stack or address space, make fewer threads (`DeviceOptions::threads`), and remember
-that a 32-bit program can hold a few GiB in all, whatever `Device::memory` says about the machine.
+Only the JIT makes code while the program runs.
+
+- iOS, tvOS, watchOS and visionOS allow no program to do so. Hardened or sandboxed programs on other
+  systems may not either. Mibri tries once, and interprets if the system refuses.
+- On macOS, a program with the hardened runtime needs the entitlement
+  `com.apple.security.cs.allow-jit` for the JIT. Apple asks for the hardened runtime to notarize a
+  program.
+- The JIT leaves a kernel to the interpreter if it would take long to compile (some thousands of
+  operations with many barriers or branches) or needs more than 64 KiB of stack.
+
+### Threads, stack and address space
+
+- Where a program cannot start threads, as on `wasm32-unknown-unknown` and `wasm32-wasip1`, work is
+  done when it is submitted, by the thread that submits it. Kernels that were compiled with the
+  program, but without optimization, may then need megabytes of its stack.
+- With little stack or address space, use fewer threads (`DeviceOptions::threads`).
+- A 32-bit program can hold a few GiB in all, whatever `Device::memory` says about the machine.
 
 ## What was tested
 
-Every test ran on all of these, on the first five lines also with kernels that were compiled ahead:
+Every test ran on all of these. On the first five lines, the tests also ran with kernels that were
+compiled ahead.
 
 | Backend | Hardware | System |
 |---|---|---|
@@ -58,56 +69,84 @@ Every test ran on all of these, on the first five lines also with kernels that w
 | CPU | Ryzen 9 5900XT | Fedora 45, programs with 64 and 32 bits |
 | CPU | Emulated: Armv5, Armv7, RISC-V (RV64GC), PowerPC with 32 and 64 bits, LoongArch and s390x | Linux, in QEMU |
 
-- Android ran in its emulator only. The CPU backend passes every test there. Its Vulkan driver works
-  on top of another one that ignores requests for exact arithmetic, so some tests of rounding fail.
-- WebAssembly (`wasm32-wasip1`) ran in Node.js, without the tests that need threads or files.
-- For Windows, FreeBSD, NetBSD, illumos, OpenHarmony and Apple's own devices other than the Mac only the
-  build was checked by hand. (Windows also runs the CPU's tests before each release.)
-- The simulators of Apple's systems offer no GPU that Mibri can use: they run on the CPU.
-- Mibri has not run on NVIDIA's own hardware and driver yet: the CUDA backend was tested
+What was tested only in part, or not at all:
+
+- **NVIDIA:** Mibri has not run on NVIDIA's own hardware and driver yet. The CUDA backend was tested
   through [ZLUDA](https://github.com/vosen/ZLUDA) (v7-preview.28), and its programs were given to
-  NVIDIA's own assembler. Take that version of ZLUDA or a newer one: before v7-preview.27 it ended the program if a
-  thread waited for a device while its thread-local variables were dropped.
-- HIP has not run on Windows. The names of its libraries there are those of AMD's build scripts.
-- Metal libraries that are compiled ahead (`Profile::metal` with Xcode's Metal Toolchain) ran on the Mac, with and without matrix
-  units.
+  NVIDIA's own assembler. If you use ZLUDA, take that version or a newer one. Before v7-preview.27,
+  it ended the program if a thread waited for a device while its thread-local variables were
+  dropped.
+- **HIP on Windows** has not run. The names of its libraries there are those of AMD's build scripts.
+- **Android** ran in its emulator only. The CPU backend passes every test there. The emulator's
+  Vulkan driver works on top of another one that ignores requests for exact arithmetic, so some
+  tests of rounding fail.
+- **WebAssembly** (`wasm32-wasip1`) ran in Node.js, without the tests that need threads or files.
+- **Windows, FreeBSD, NetBSD, illumos, OpenHarmony and Apple's own devices other than the Mac:**
+  only the build was checked by hand. (Windows also runs the CPU's tests before each release.)
+- **Simulators of Apple's systems** offer no GPU that Mibri can use. They run on the CPU.
+- **Metal libraries that are compiled ahead** (`Profile::metal` with Xcode's Metal Toolchain) ran on
+  the Mac, with and without matrix units.
 
 ## Differences
 
-These remain although the source is the same:
+These differences between devices remain although the source is the same.
+
+**Numbers**
 
 | | |
 |---|---|
 | `f64` | Not on Metal |
-| 64-bit atomics | See `DeviceInfo::atomic64`. Not on processors without such operations, as Armv5 and 32-bit PowerPC |
-| Structures with 8-byte fields | On 32-bit x86, `#[derive(KernelType)]` refuses those whose `u64` or `f64` lies at an odd multiple of four bytes, which no device could read: put large fields first |
 | `f16` arithmetic | Done with 32 bits on CPU and CUDA, and on Vulkan devices without `shaderFloat16` |
 | `f64` to `f16` | Rounded twice on Vulkan devices without `shaderFloat16` |
+| Subnormal `f32` | Metal and Vulkan devices may take them for zero. So do atomic sums in buffers with CUDA |
 | Division of floats | Vulkan devices may be wrong in the last two bits |
-| `Subgroup::min` and `max` of nothing but NaN | NaN, but an infinity on some Vulkan devices |
-| Subnormal `f32` | Metal and Vulkan devices may take them for zero, and so do atomic sums in buffers with CUDA |
 | `mul_add` | Vulkan devices without `VK_KHR_shader_fma` may round twice |
 | Accuracy of `sin`, `exp`, ... | Differs in the last bits |
-| Corners of cube textures | With linear filtering CPU, CUDA and HIP take the mean of the three faces, as Vulkan recommends. Metal and Vulkan do what the hardware does |
+| `Subgroup::min` and `max` of nothing but NaN | NaN, but an infinity on some Vulkan devices |
+| Byte order in textures and buffers | That of the host |
+
+**Kernels**
+
+| | |
+|---|---|
+| Order of invocations | Undefined, and really different |
+| 64-bit atomics | See `DeviceInfo::atomic64`. Not on processors without such operations, as Armv5 and 32-bit PowerPC |
+| Structures with 8-byte fields | On 32-bit x86, `#[derive(KernelType)]` refuses those whose `u64` or `f64` lies at an odd multiple of four bytes, which no device could read. Put large fields first |
+| `Dispatch::Indirect` | On CUDA and HIP the submitting thread waits for the work before it, because these interfaces have no such dispatch |
+
+**Rendering**
+
+| | |
+|---|---|
 | Rendering | In hardware on Metal and Vulkan, by kernels on CPU, CUDA and HIP. Pixels at the very edge of a triangle can differ |
 | Draws that a buffer describes | On Metal, and on Vulkan devices with `drawIndirectFirstInstance` (`DeviceInfo::indirect_draws`) |
-| Order of invocations | Undefined, and really different |
+| Corners of cube textures | With linear filtering CPU, CUDA and HIP take the mean of the three faces, as Vulkan recommends. Metal and Vulkan do what the hardware does |
+
+**Failures**
+
+| | |
+|---|---|
 | Work after a lost device | CUDA, HIP and Metal refuse all later work of the process. With Vulkan the device can be opened again |
 
-Numbers in textures and buffers have the byte order of the host.
+## Limits of single backends
 
-Limits of single backends:
 
-- Vulkan: do not copy from a render target on one queue while another queue samples it, unless the device has
-  `VK_KHR_unified_image_layouts`.
-- Vulkan: devices without `fullDrawIndexUint32`, which are rare, only draw vertices whose indices are below 2^24.
-- HIP: do not run many programs at once on one GPU. One of AMD's GPUs has 4 queues for kernels and 16 for copies, and each process
-  takes up to 6 of them. Beyond that the GPU's own scheduler takes turns, and on the RX 9000 series it may
-  leave a process [without its turn for ever](https://github.com/ROCm/rocm-systems/issues/17484). ROCm's variable
-  `GPU_MAX_HW_QUEUES=1` makes a process take fewer.
-- HIP: atomic operations on host memory (`HostWrite`, `HostRead`) need a computer whose
-  PCIe slots pass them on, and those know no sums of `f32`, differences, minimum or maximum. GPUs before the RX 9000
-  leave out what is not possible without an error. Let kernels count in memory of the device, and copy the result.
 
-A `Dispatch::Indirect` on CUDA and HIP makes the submitting thread wait for the work
-before it, because these interfaces have no such dispatch.
+**Vulkan**
+
+- Do not copy from a render target on one queue while another queue samples it, unless the device
+  has `VK_KHR_unified_image_layouts`.
+- Devices without `fullDrawIndexUint32`, which are rare, only draw vertices whose indices are below
+  2^24.
+
+**HIP**
+
+- Do not run many programs at once on one GPU. One of AMD's GPUs has 4 queues for kernels and 16 for
+  copies, and each process takes up to 6 of them. Beyond that, the GPU's own scheduler takes turns,
+  and on the RX 9000 series it may leave a process [without its turn for
+  ever](https://github.com/ROCm/rocm-systems/issues/17484). ROCm's variable `GPU_MAX_HW_QUEUES=1`
+  makes a process take fewer.
+- Let kernels count in memory of the device, and copy the result. Atomic operations on memory of the
+  host (`HostWrite`, `HostRead`) need a computer whose PCIe slots pass them on. Those slots know no
+  sums of `f32`, differences, minimum or maximum. GPUs before the RX 9000 leave out what is not
+  possible, without an error.

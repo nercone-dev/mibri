@@ -1,17 +1,30 @@
 //! PTX, the assembly language NVIDIA's driver takes, written without help from
 //! NVIDIA's compiler.
+//!
+//! [`PTXWriter`] writes the body first, because that shows which registers are needed, and then puts the declarations
+//! before it. Methods with a parameter `to` write instructions whose result is in that register afterwards.
+//!
+//! In the written code `%v1` is a value, `%l1` a local variable, `l1` a local array, `s1` shared memory and `%t1_0` a
+//! part of a tile. Other registers have the letter of their class (`PTXWriter::class`).
 
 mod control;
 mod conversions;
-mod lanes;
+mod interface;
 mod memory;
 mod operations;
+mod subgroups;
 mod tiles;
 mod types;
 
 use crate::ir::*;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
+
+/// Where `break` and `continue` go in a loop.
+#[derive(Clone, Copy)]
+struct Loop {
+    exit: u32,
+    next: u32,
+}
 
 /// Writes one kernel.
 ///
@@ -20,14 +33,12 @@ use std::fmt::Write;
 pub struct PTXWriter<'a> {
     kernel: &'a Kernel,
     constants: Vec<Option<Constant>>,
-    /// Values the body assigns; the optimizer leaves many without use.
-    assigned: Vec<bool>,
     out: String,
     /// How many registers of each class there are.
     registers: HashMap<&'static str, u32>,
     labels: u32,
-    /// Where `break` and `continue` go in the loops around.
-    loops: Vec<(u32, u32)>,
+    /// The loops around, the innermost last.
+    loops: Vec<Loop>,
     /// Values that are the number of the lane.
     lanes: HashSet<ValueID>,
     /// Values that are the number of another lane in the same square of four.
@@ -35,7 +46,7 @@ pub struct PTXWriter<'a> {
 }
 
 impl<'a> PTXWriter<'a> {
-    /// The name every program's entry point has.
+    /// The name of every kernel's function.
     pub const ENTRY: &'static str = "mibri_main";
     /// Bytes of arguments a kernel can have, by the specification of PTX.
     pub const MOST_ARGUMENTS: u32 = 32764;
@@ -47,7 +58,6 @@ impl<'a> PTXWriter<'a> {
         let mut writer = Self {
             kernel,
             constants: kernel.constants(),
-            assigned: kernel.assigned(),
             out: String::new(),
             registers: HashMap::new(),
             labels: 0,
@@ -55,67 +65,26 @@ impl<'a> PTXWriter<'a> {
             lanes: HashSet::new(),
             neighbours: HashSet::new(),
         };
-        writer.declarations();
+        writer.clear_locals();
         writer.block(&kernel.body);
         writer.line("ret;");
-        writer.module(architecture)
-    }
-
-    /// Puts what the body needs before it.
-    fn module(self, architecture: u32) -> String {
-        let kernel = self.kernel;
-        // Later versions allow longer blocks, but fewer drivers know them.
-        let version = if kernel.argument_size > 4352 { "8.1" } else { "7.0" };
-        let mut module = format!(".version {version}\n.target sm_{architecture}\n.address_size 64\n");
-        let entry = Self::ENTRY;
-        let [x, y, z] = kernel.workgroup;
-        // Writing to a string cannot fail.
-        let _ = writeln!(module, ".visible .entry {entry}(.param .align 16 .b8 args[{}])", kernel.argument_size);
-        let _ = writeln!(module, ".reqntid {x}, {y}, {z}\n{{");
-        for (index, shared) in kernel.shared.iter().enumerate() {
-            let bytes = shared.length * shared.scalar.size();
-            let _ = writeln!(module, "  .shared .align 16 .b8 s{index}[{bytes}];");
-        }
-        for (index, local) in kernel.locals.iter().enumerate() {
-            if let Some(length) = local.length {
-                let _ = writeln!(module, "  .local .align 8 .b8 l{index}[{}];", length * local.scalar.size());
-            }
-        }
-        for class in ["p", "r", "d", "f", "g", "h"] {
-            if let Some(count) = self.registers.get(class) {
-                let _ = writeln!(module, "  .reg .{} %{class}<{count}>;", Self::class_type(class));
-            }
-        }
-        // Constants are literals and need none.
-        for (index, scalar) in kernel.values.iter().enumerate() {
-            if self.assigned[index] && self.constants[index].is_none() {
-                let _ = writeln!(module, "  .reg .{} %v{index};", Self::class_type(Self::class(*scalar)));
-            }
-        }
-        for (index, local) in kernel.locals.iter().enumerate() {
-            if local.length.is_none() {
-                let _ = writeln!(module, "  .reg .{} %l{index};", Self::class_type(Self::class(local.scalar)));
-            }
-        }
-        for (index, tile) in kernel.tiles.iter().enumerate() {
-            let ty = if tile.scalar() == Scalar::F32 { "f32" } else { "b32" };
-            let _ = writeln!(module, "  .reg .{ty} %t{index}_<{}>;", Self::parts(tile).len());
-        }
-        module.push_str(&self.out);
-        module.push_str("}\n");
-        module
-    }
-
-    fn register(&mut self, class: &'static str) -> String {
-        let count = self.registers.entry(class).or_insert(0);
-        *count += 1;
-        format!("%{class}{}", *count - 1)
+        let body = std::mem::take(&mut writer.out);
+        writer.signature(architecture);
+        writer.declarations();
+        writer.out + &body + "}\n"
     }
 
     fn line(&mut self, text: impl AsRef<str>) {
         self.out.push_str("  ");
         self.out.push_str(text.as_ref());
         self.out.push('\n');
+    }
+
+    /// A new register.
+    fn register(&mut self, class: &'static str) -> String {
+        let count = self.registers.entry(class).or_insert(0);
+        *count += 1;
+        format!("%{class}{}", *count - 1)
     }
 
     /// A value as an operand: a literal if it is a constant.
@@ -139,27 +108,7 @@ impl<'a> PTXWriter<'a> {
             return operand;
         }
         let register = self.register(Self::class(scalar));
-        self.line(format!("mov.{} {register}, {operand};", Self::held(scalar)));
+        self.line(format!("mov.{} {register}, {operand};", Self::type_name(scalar)));
         register
-    }
-
-    fn declarations(&mut self) {
-        for (index, local) in self.kernel.locals.iter().enumerate() {
-            match (local.length, local.scalar) {
-                (None, Scalar::Bool) => self.line(format!("setp.ne.u32 %l{index}, 0, 0;")),
-                (None, Scalar::F16 | Scalar::F32) => self.line(format!("mov.f32 %l{index}, 0f00000000;")),
-                (None, Scalar::F64) => self.line(format!("mov.f64 %l{index}, 0d0000000000000000;")),
-                (None, scalar) => self.line(format!("mov.{} %l{index}, 0;", Self::untyped(scalar))),
-                (Some(_), _) => {}
-            }
-        }
-    }
-
-    fn copy(&mut self, scalar: Scalar, to: &str, from: &str) {
-        if scalar == Scalar::Bool {
-            self.line(format!("or.pred {to}, {from}, {from};"));
-        } else {
-            self.line(format!("mov.{} {to}, {from};", Self::untyped(scalar)));
-        }
     }
 }

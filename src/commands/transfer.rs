@@ -1,12 +1,12 @@
 //! Copies, staging, and transfers between packed buffers and texture regions.
 
 use super::Commands;
-use crate::backend::host::HostMemory;
 use crate::backend::{Allocation, Command, Writes};
 use crate::buffer::Buffer;
 use crate::error::{Error, Result};
 use crate::kernel::{Element, Global, Integer, UInt2, Vector};
-use crate::texture::{Texels, Texture, TextureDescriptor, TextureFormat, TextureRegion, TextureStorage};
+use crate::system::HostMemory;
+use crate::texture::{Texels, Texture, TextureArea, TextureDescriptor, TextureFormat, TextureRegion, TextureStorage};
 use mibri_macros::kernel;
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ impl Rows {
         let [row, lines, _] = texture.extent(region.level);
         let [x, y, z] = region.origin.map(u64::from);
         let first = (z * lines as u64 + y) * row as u64 + x;
-        let inside = Texels::layout(texture).1[region.level as usize] + first * texel;
+        let inside = Texels::level_offset(texture, region.level) + first * texel;
         (rows(offset, width, width * height), rows(inside, row, row * lines))
     }
 }
@@ -112,57 +112,48 @@ impl Commands {
         self.push(Command::Fill { memory, offset, size, value });
     }
 
-    fn check_region(texture: &TextureDescriptor, region: &TextureRegion, size: u64) -> Result<()> {
-        texture.check_region(region)?;
-        let expected = texture.region_size(region);
+    /// The texels that an area means, which `size` bytes have to hold.
+    fn region(texture: &Texture, area: impl Into<TextureArea>, size: u64) -> Result<TextureRegion> {
+        let region = texture.descriptor().region(area)?;
+        let expected = texture.descriptor().region_size(&region);
         if size != expected {
             return Err(Error::Invalid(format!("{region:?} takes {expected} bytes, not {size}")));
         }
-        Ok(())
+        Ok(region)
     }
 
-    /// Replaces a level of a texture: rows from the top, layer after layer,
-    /// packed.
-    pub fn write_texture(&mut self, texture: &Texture, level: u32, texels: &[u8]) -> Result<&mut Self> {
-        self.write_texture_region(texture, texture.descriptor().level(level), texels)
-    }
-
-    /// Replaces a part of a level, packed in the same way.
-    pub fn write_texture_region(
+    /// Replaces texels: those of a mip level, given by its number, or of a [`TextureRegion`].
+    /// They are packed: rows from the top, layer after layer.
+    pub fn write_texture(
         &mut self,
         texture: &Texture,
-        region: TextureRegion,
+        area: impl Into<TextureArea>,
         texels: &[u8],
     ) -> Result<&mut Self> {
         self.check_device(&texture.device)?;
-        Self::check_region(texture.descriptor(), &region, texels.len() as u64)?;
+        let region = Self::region(texture, area, texels.len() as u64)?;
         let is_depth = |texel: &[u8; 4]| (0.0..=1.0).contains(&f32::from_ne_bytes(*texel));
         if texture.descriptor().format.is_depth() && !texels.as_chunks::<4>().0.iter().all(is_depth) {
             return Err(Error::Invalid("a depth lies from 0 to 1".to_owned()));
         }
         let from = self.stage(texels)?;
-        self.texture_from(from, texture, region)?;
+        self.fill_region(from, texture, region)?;
         Ok(self)
     }
 
-    /// Fills a whole level of a texture with packed texels.
-    pub fn copy_buffer_to_texture(&mut self, from: &Buffer<u8>, texture: &Texture, level: u32) -> Result<&mut Self> {
-        self.copy_buffer_to_region(from, texture, texture.descriptor().level(level))
-    }
-
-    /// Copies packed texels to a part of a level. Depths must lie from 0 to 1: others are
+    /// Copies packed texels to a level or region. Depths must lie from 0 to 1: others are
     /// undefined.
-    pub fn copy_buffer_to_region(
+    pub fn copy_buffer_to_texture(
         &mut self,
         from: &Buffer<u8>,
         texture: &Texture,
-        region: TextureRegion,
+        area: impl Into<TextureArea>,
     ) -> Result<&mut Self> {
         self.check_device(&texture.device)?;
         self.check_device(&from.device)?;
-        Self::check_region(texture.descriptor(), &region, from.size())?;
+        let region = Self::region(texture, area, from.size())?;
         Self::check_offset(from.offset, texture.descriptor().format)?;
-        self.texture_from((from.memory.clone(), from.offset), texture, region)?;
+        self.fill_region((from.memory.clone(), from.offset), texture, region)?;
         Ok(self)
     }
 
@@ -173,7 +164,8 @@ impl Commands {
         Err(Error::Invalid("texels in a buffer start at a multiple of their size and of 4".to_owned()))
     }
 
-    fn texture_from(
+    /// Copies packed texels from memory to a region, which was checked.
+    fn fill_region(
         &mut self,
         from: (Arc<dyn Allocation>, u64),
         texture: &Texture,
@@ -187,21 +179,16 @@ impl Commands {
         Ok(())
     }
 
-    /// Copies a whole level of a texture to a buffer, as packed texels.
-    pub fn copy_texture_to_buffer(&mut self, texture: &Texture, level: u32, to: &Buffer<u8>) -> Result<&mut Self> {
-        self.copy_region_to_buffer(texture, texture.descriptor().level(level), to)
-    }
-
-    /// Copies a part of a level to a buffer, packed.
-    pub fn copy_region_to_buffer(
+    /// Copies the texels of a level or region to a buffer, packed.
+    pub fn copy_texture_to_buffer(
         &mut self,
         texture: &Texture,
-        region: TextureRegion,
+        area: impl Into<TextureArea>,
         to: &Buffer<u8>,
     ) -> Result<&mut Self> {
         self.check_device(&texture.device)?;
         self.check_device(&to.device)?;
-        Self::check_region(texture.descriptor(), &region, to.size())?;
+        let region = Self::region(texture, area, to.size())?;
         Self::check_offset(to.offset, texture.descriptor().format)?;
         let to = (to.memory.clone(), to.offset);
         if let TextureStorage::Memory { texels, .. } = &texture.memory.storage {

@@ -1,6 +1,8 @@
 //! What a draw draws: vertices, instances, arguments in buffers.
 
 use super::*;
+use mibri::ir::Stage;
+use mibri::support::FragmentOutput;
 
 /// `Raw` has the layout of a buffer among the arguments.
 #[repr(C)]
@@ -16,18 +18,18 @@ struct Raw {
 #[test]
 fn draws_cannot_take_numbers_for_buffers() {
     fn number() {
-        let value = Shader::argument::<Raw>().length.cast::<f32>();
-        mibri::kernel::Colors::finish(float4(value, value, value, value));
+        let value = Raw::parameter().length.cast::<f32>();
+        FragmentOutput::finish(float4(value, value, value, value));
     }
     fn buffer() {
-        let value = View::<f32>::parameter(mibri::Access::Read).at(0u32.constant()).get();
-        mibri::kernel::Colors::finish(float4(value, value, value, value));
+        let value = View::<f32>::parameter(Access::Read).at(0u32.constant()).get();
+        FragmentOutput::finish(float4(value, value, value, value));
     }
     Devices::each(|device| {
         let target = Picture::target(device, 8, 8);
-        let list = device.buffer_from(&corners([8, 8], &[[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 0.5, 1.0)).unwrap();
+        let list = device.buffer_from(&whole([8, 8])).unwrap();
         let shader = |body: fn()| {
-            let mut shader = Invocation::new(mibri::ir::Stage::Fragment, "raw", "tests/render.rs::raw");
+            let mut shader = Invocation::new(Stage::Fragment, "raw", "tests/render/draws.rs");
             shader.data(&Raw { address: 16, length: 1, padding: 0 });
             shader.body(body);
             shader
@@ -99,7 +101,7 @@ fn buffers_say_what_is_drawn() {
                 }
             });
             if !device.info().indirect_draws {
-                assert!(matches!(result, Err(mibri::Error::Unavailable(_))));
+                assert!(matches!(result, Err(Error::Unavailable(_))));
                 continue;
             }
             result.unwrap();
@@ -133,15 +135,11 @@ fn instances_and_indices() {
         let indices = device.buffer_from(&[9u32, 0, 1, 2, 2, 1, 3]).unwrap();
         let target = Picture::target(device, 64, 64);
         let strip = DrawState::default().topology(Topology::TriangleStrip);
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK), |pass| {
-                pass.draw(instanced(&offsets), show_number(), strip, 0..4, 16..32)?;
-                let part = indices.slice(1..);
-                pass.draw_indexed(instanced(&offsets), show_number(), DrawState::default(), &part, 64..256)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &Targets::new(&target, BLACK), |pass| {
+            pass.draw(instanced(&offsets), show_number(), strip, 0..4, 16..32)?;
+            let part = indices.slice(1..);
+            pass.draw_indexed(instanced(&offsets), show_number(), DrawState::default(), &part, 64..256)
+        });
         Picture::read(&target).expect(
             |x, y| {
                 let number = (15 - y / 4) * 16 + x / 4;
@@ -161,19 +159,15 @@ fn scissors_keep_draws_inside() {
         let clip = device.buffer_from(&clip).unwrap();
         let target = Picture::target(device, 40, 30);
         let add = DrawState::default().blend(Blend::Add);
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, BLACK), |pass| {
-                assert_eq!(pass.size(), size);
-                pass.scissor(5, 9, 11, 13);
-                pass.draw(plain(&clip), fill(Float4::splat(1.0)), add, 0..3, 0..1)?;
-                pass.scissor(17, 1, 1000, 1000);
-                pass.draw(plain(&clip), fill(Float4::splat(2.0)), add, 0..3, 0..1)?;
-                pass.scissor(50, 50, 1, 1);
-                pass.draw(plain(&clip), fill(Float4::splat(4.0)), add, 0..3, 0..1)
-            })
-            .unwrap();
-        commands.submit().unwrap();
+        render(device, &Targets::new(&target, BLACK), |pass| {
+            assert_eq!(pass.size(), size);
+            pass.scissor(5, 9, 11, 13);
+            pass.draw(plain(&clip), fill(Float4::splat(1.0)), add, 0..3, 0..1)?;
+            pass.scissor(17, 1, 1000, 1000);
+            pass.draw(plain(&clip), fill(Float4::splat(2.0)), add, 0..3, 0..1)?;
+            pass.scissor(50, 50, 1, 1);
+            pass.draw(plain(&clip), fill(Float4::splat(4.0)), add, 0..3, 0..1)
+        });
         let expected = |x: u32, y: u32| {
             let first = (5..16).contains(&x) && (9..22).contains(&y);
             let second = x >= 17 && y >= 1;
@@ -197,13 +191,9 @@ fn thousands_of_layers_keep_their_order() {
             (DrawState::default().blend(Blend::Add), (LAYERS * (LAYERS - 1) / 2) as f32),
         ] {
             let target = Picture::target(device, size[0], size[1]);
-            let mut commands = device.commands();
-            commands
-                .render(&Targets::new(&target, BLACK), |pass| {
-                    pass.draw(numbered(&clip), show_number(), state, 0..places.len() as u32, 0..1)
-                })
-                .unwrap();
-            commands.submit().unwrap();
+            render(device, &Targets::new(&target, BLACK), |pass| {
+                pass.draw(numbered(&clip), show_number(), state, 0..places.len() as u32, 0..1)
+            });
             // Each layer is opaque, and adding adds that, too.
             let alpha = if state.blend == Blend::Add { LAYERS as f32 } else { 1.0 };
             Picture::read(&target).expect(|_, _| [expected, 0.0, 0.0, alpha], 0.0);
@@ -216,7 +206,7 @@ fn thousands_of_layers_keep_their_order() {
 #[test]
 fn endless_draws_are_refused() {
     Devices::each(|device| {
-        if device.backend().target().textures == mibri::ir::TextureModel::Hardware {
+        if device.backend().target().textures == TextureModel::Hardware {
             return;
         }
         let target = Picture::target(device, 4, 4);
@@ -239,34 +229,37 @@ fn many_draws_each_touch_their_own_pixels() {
         let target =
             device.texture(TextureDescriptor::new(TextureFormat::RGBA8Unorm, size[0], size[1]).target()).unwrap();
         let mut expected = vec![[0u8; 4]; (size[0] * size[1]) as usize];
-        let mut commands = device.commands();
-        commands
-            .render(&Targets::new(&target, Load::Clear([0.0; 4])), |pass| {
-                for i in 0..60u32 {
-                    let [x, y] = [i * 53 % size[0], i * 31 % size[1]];
-                    let [w, h] = [1 + i * 7 % 40, 1 + i * 5 % 23];
-                    let (right, bottom) = ((x + w).min(size[0]), (y + h).min(size[1]));
-                    // Every third is cut, and some of these are gone.
-                    let cut = if i % 3 == 0 { [x + 2, y + 1, 9, 9] } else { [0, 0, size[0], size[1]] };
-                    let [l, t, r, b] = [x, y, right, bottom].map(|n| n as f32);
-                    let places = [[l, t], [r, t], [l, b], [l, b], [r, t], [r, b]];
-                    let corners = device.buffer_from(&corners(size, &places, 0.5, 1.0))?;
-                    let color = [i as u8 + 1, 255 - i as u8, 7, 255];
-                    pass.scissor(cut[0], cut[1], cut[2], cut[3]);
-                    let tint = Vector(color.map(|c| c as f32 / 255.0));
-                    pass.draw(plain(&corners), fill(tint), DrawState::default(), 0..6, 0..1)?;
-                    for py in y.max(cut[1])..bottom.min(cut[1] + cut[3]) {
-                        for px in x.max(cut[0])..right.min(cut[0] + cut[2]) {
-                            expected[(py * size[0] + px) as usize] = color;
-                        }
+        render(device, &Targets::new(&target, Load::Clear([0.0; 4])), |pass| {
+            for i in 0..60u32 {
+                let [x, y] = [i * 53 % size[0], i * 31 % size[1]];
+                let [w, h] = [1 + i * 7 % 40, 1 + i * 5 % 23];
+                let (right, bottom) = ((x + w).min(size[0]), (y + h).min(size[1]));
+                // Every third is cut, and some of these are gone.
+                let cut = if i % 3 == 0 { [x + 2, y + 1, 9, 9] } else { [0, 0, size[0], size[1]] };
+                let [l, t, r, b] = [x, y, right, bottom].map(|n| n as f32);
+                let places = [[l, t], [r, t], [l, b], [l, b], [r, t], [r, b]];
+                let corners = device.buffer_from(&corners(size, &places, 0.5, 1.0))?;
+                let color = [i as u8 + 1, 255 - i as u8, 7, 255];
+                pass.scissor(cut[0], cut[1], cut[2], cut[3]);
+                let tint = Vector(color.map(|c| c as f32 / 255.0));
+                pass.draw(plain(&corners), fill(tint), DrawState::default(), 0..6, 0..1)?;
+                for py in y.max(cut[1])..bottom.min(cut[1] + cut[3]) {
+                    for px in x.max(cut[0])..right.min(cut[0] + cut[2]) {
+                        expected[(py * size[0] + px) as usize] = color;
                     }
                 }
-                Ok(())
-            })
-            .unwrap();
-        commands.submit().unwrap();
+            }
+            Ok(())
+        });
         assert_eq!(target.read(0).unwrap(), expected.concat());
     });
+}
+
+#[vertex]
+fn moved(corners: &[Float4], shift: Float2) -> (Float4, u32) {
+    let corner = corners[Vertex::index()];
+    let shift = shift * Vertex::instance() as f32;
+    (float4(corner.x + shift.x, corner.y + shift.y, corner.z, corner.w), Vertex::instance())
 }
 
 #[fragment]
@@ -286,39 +279,35 @@ fn small_draws_keep_to_their_own_arguments() {
             texture
         };
         let papers = [paper(255), paper(0), paper(51)];
-        let mut seed = 1u32;
-        let mut random = |below: u32| {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) % below
-        };
+        let mut random = Random::new(1);
         for indexed in [false, true] {
             let target = Picture::target(device, SIZE[0], SIZE[1]);
             let mut expected = vec![[0.0f32; 4]; (SIZE[0] * SIZE[1]) as usize];
             let mut commands = device.commands();
             let record = |pass: &mut Pass<'_>| {
                 for number in 0..300 {
-                    let [x, y] = SIZE.map(|size| random(size - 10));
-                    let [w, h] = [1 + random(30), 1 + random(30)];
+                    let [x, y] = SIZE.map(|size| random.below(size - 10));
+                    let [w, h] = [1 + random.below(30), 1 + random.below(30)];
                     let (left, top, right, bottom) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
                     let places = [[left, top], [right, top], [left, bottom], [right, bottom]];
                     // Corners at a place of their own in a buffer of their own.
-                    let first = random(5);
+                    let first = random.below(5);
                     let mut list = vec![Vector([f32::NAN; 4]); first as usize];
                     list.extend(corners(SIZE, &places, 0.5, 1.0));
                     let list = device.buffer_from(&list)?;
-                    let instances = random(3)..3;
-                    let step = [random(20) as f32, random(9) as f32];
+                    let instances = random.below(3)..3;
+                    let step = [random.below(20) as f32, random.below(9) as f32];
                     let shift = Float2::new(step[0] * 2.0 / SIZE[0] as f32, -step[1] * 2.0 / SIZE[1] as f32);
                     let colors: Vec<_> =
-                        (0..3).map(|_| Vector([(); 4].map(|()| random(5) as f32 / 8.0))).collect::<Vec<Float4>>();
+                        (0..3).map(|_| Vector([(); 4].map(|()| random.below(5) as f32 / 8.0))).collect::<Vec<Float4>>();
                     let paper = number % papers.len();
-                    let scissor = [random(40), random(30), 20 + random(60), 20 + random(60)];
+                    let scissor = [random.below(40), random.below(30), 20 + random.below(60), 20 + random.below(60)];
                     pass.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
                     let shaders = (moved(&list, shift), tinted(&device.buffer_from(&colors)?, &papers[paper]));
                     let state = DrawState::default().blend(Blend::Over);
                     if indexed {
                         let indices = [0, 1, 2, 2, 1, 3].map(|i| i + first);
-                        let gap = random(4) as usize;
+                        let gap = random.below(4) as usize;
                         let all = device.buffer_from(&[vec![0; gap], indices.to_vec()].concat())?;
                         pass.draw_indexed(shaders.0, shaders.1, state, &all.slice(gap..), instances.clone())?;
                     } else {

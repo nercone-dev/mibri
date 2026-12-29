@@ -1,22 +1,19 @@
 //! Types that kernels compute with.
 
-use super::{Bits, Expr, Place, PlaceBase, Variable, seal};
-use crate::ir::{Builder, Constant, Scalar, ValueID};
-use crate::program::Invocation;
+use super::condition::Merge;
+use super::place::PlaceBase;
+use super::{Bits, Expr, Place, Scalar, Variable, seal};
+use crate::invocation::Invocation;
+use crate::ir::{Builder, Constant, ValueID};
 use half::f16;
 use std::fmt;
 
-/// One scalar of a type, and where it is in the type's memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Leaf {
-    /// Its type.
-    pub scalar: Scalar,
-    /// Bytes from the start of the memory.
-    pub offset: u32,
-}
-
 /// A type kernels can compute with. Structures get it from
 /// `#[derive(KernelType)]`.
+///
+/// Kernels use [`constant`](Self::constant) and the two types. The other functions are for
+/// Mibri and its macros: they take a type apart into its scalars, the leaves, and may change
+/// in any version.
 ///
 /// # Safety
 ///
@@ -35,7 +32,7 @@ pub unsafe trait KernelType: Copy + Send + Sync + 'static {
     const ALIGN: u32;
 
     /// What a value of the type is inside a kernel.
-    type Value: Copy + IntoValue<Self> + super::Merge + Staged<Type = Self> + 'static;
+    type Value: Copy + IntoValue<Self> + Merge + Staged<Type = Self> + 'static;
     /// What a variable or buffer element of the type is inside a kernel.
     type Place: Variable<Type = Self>;
 
@@ -68,6 +65,15 @@ pub unsafe trait KernelType: Copy + Send + Sync + 'static {
     fn leaf_count() -> usize {
         Self::leaf_list().len()
     }
+}
+
+/// One scalar of a type, and where it is in the type's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leaf {
+    /// Its type.
+    pub scalar: Scalar,
+    /// Bytes from the start of the memory.
+    pub offset: u32,
 }
 
 /// What a kernel computes with for a type.
@@ -199,7 +205,7 @@ macro_rules! primitive {
 }
 
 macro_rules! numbers {
-    ($($type:ident $scalar:ident $kind:ident |$from:ident| $convert:expr;)*) => {
+    ($($type:ident $kind:ident |$from:ident| $convert:expr;)*) => {
         $(
             impl Number for $type {
                 fn from_f64($from: f64) -> Self {
@@ -208,6 +214,12 @@ macro_rules! numbers {
             }
 
             impl $kind for $type {}
+
+            impl From<$type> for Expr<$type> {
+                fn from(value: $type) -> Self {
+                    value.constant()
+                }
+            }
 
             impl Argument for $type {
                 type Host<'a> = Self;
@@ -234,17 +246,17 @@ primitive!(f32, F32, |v| Constant { scalar: Scalar::F32, bits: v.to_bits() as u6
 primitive!(f64, F64, |v| Constant { scalar: Scalar::F64, bits: v.to_bits() });
 
 numbers! {
-    i8 I8 Integer |v| v as Self;
-    u8 U8 Integer |v| v as Self;
-    i16 I16 Integer |v| v as Self;
-    u16 U16 Integer |v| v as Self;
-    i32 I32 Integer |v| v as Self;
-    u32 U32 Integer |v| v as Self;
-    i64 I64 Integer |v| v as Self;
-    u64 U64 Integer |v| v as Self;
-    f16 F16 Float |v| Constant::nearest_half(v);
-    f32 F32 Float |v| v as Self;
-    f64 F64 Float |v| v;
+    i8 Integer |v| v as Self;
+    u8 Integer |v| v as Self;
+    i16 Integer |v| v as Self;
+    u16 Integer |v| v as Self;
+    i32 Integer |v| v as Self;
+    u32 Integer |v| v as Self;
+    i64 Integer |v| v as Self;
+    u64 Integer |v| v as Self;
+    f16 Float |v| Constant::nearest_half(v);
+    f32 Float |v| v as Self;
+    f64 Float |v| v;
 }
 
 impl Real for f16 {}

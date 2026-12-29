@@ -1,21 +1,32 @@
 //! Types and constants.
 
-use std::hash::Hash;
-
 /// The type of one value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Scalar {
+    /// `bool`, in kernels only.
     Bool,
+    /// `i8`
     I8,
+    /// `u8`
     U8,
+    /// `i16`
     I16,
+    /// `u16`
     U16,
+    /// `i32`
     I32,
+    /// `u32`
     U32,
+    /// `i64`
     I64,
+    /// `u64`
     U64,
+    /// `f16`
     F16,
+    /// `f32`
     F32,
+    /// `f64`
     F64,
 }
 
@@ -55,6 +66,11 @@ impl Scalar {
 
     pub const fn is_integer(self) -> bool {
         !self.is_float() && !matches!(self, Self::Bool)
+    }
+
+    /// Whether it is an integer of 32 bits, which loops count with and indices are made of.
+    pub const fn is_integer32(self) -> bool {
+        matches!(self, Self::I32 | Self::U32)
     }
 }
 

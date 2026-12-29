@@ -1,7 +1,6 @@
 //! How a device is opened.
 
-use crate::device::FileCache;
-use crate::engine::Engines;
+use crate::device::{Engines, FileCache};
 use crate::precompile::Precompiled;
 
 /// How a device is opened.

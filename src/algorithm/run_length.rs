@@ -17,6 +17,7 @@ pub struct RunLength;
 impl RunLength {
     /// On a GPU, limit the work of any one run to a single page.
     const PAGE: u32 = 4096;
+    /// Extra invocations for each boundary between pages.
     const HELPERS: u32 = 128;
 
     /// Write the runs in order, and their total number to `count[0]`.
@@ -48,8 +49,8 @@ impl RunLength {
         // Scan one count per 16 bytes. Keep the boundary bits so the
         // second pass reads the input only at the start of each run.
         let blocks = length.div_ceil(16);
-        let masks = Length::scratch::<u32>(commands.device(), blocks)?;
-        let counts = Length::scratch::<u32>(commands.device(), blocks)?;
+        let masks = Buffer::<u32>::scratch(commands.device(), blocks)?;
+        let counts = Buffer::<u32>::scratch(commands.device(), blocks)?;
         commands.together(|commands| {
             let mark = if cfg!(target_endian = "little")
                 && let Ok(words) = input.cast::<u32>()
@@ -103,6 +104,7 @@ impl RunLength {
         Ok(())
     }
 
+    /// For every 16 bytes a mask of those that start a run, and their count.
     #[kernel]
     fn words(input: &[u32], masks: &mut [u32], counts: &mut [u32]) {
         let block = Global::id().x;
@@ -128,6 +130,7 @@ impl RunLength {
         counts[block] = mask.count_ones();
     }
 
+    /// The same as [`words`](Self::words), for input without words.
     #[kernel]
     fn bytes(input: &[u8], masks: &mut [u32], counts: &mut [u32]) {
         let block = Global::id().x;
@@ -146,6 +149,7 @@ impl RunLength {
         counts[block] = mask.count_ones();
     }
 
+    /// Writes the starts in each mask to the places that the scanned counts give.
     #[kernel]
     fn pack(input: &[u8], masks: &[u32], counts: &[u32], starts: &mut [u32], values: &mut [u8], count: &mut [u32]) {
         let block = Global::id().x;
@@ -163,6 +167,8 @@ impl RunLength {
         }
     }
 
+    /// Fills runs, each with some lanes. With `split` a run ends at the boundary of
+    /// a page, and helpers go on with it from there.
     #[kernel]
     fn expand(#[constant] lanes: u32, #[constant] split: bool, starts: &[u32], values: &[u8], output: &mut [u8]) {
         let id = Global::id().x;

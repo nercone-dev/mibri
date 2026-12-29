@@ -13,7 +13,7 @@ mod reference;
 mod value;
 mod writer;
 
-use common::Devices;
+use common::{Devices, Random};
 use generator::Generator;
 use half::f16;
 use mibri::ir::*;
@@ -84,7 +84,7 @@ impl Trial {
         let input = device.buffer_from(&Memory::words(&program.inputs)).unwrap();
         let output = device.buffer_from(&Memory::words(&Memory::zeros(program.output))).unwrap();
 
-        let mut invocation = Invocation::new(Stage::Compute, "random", "tests/random.rs");
+        let mut invocation = Invocation::new(Stage::Compute, "random", "tests/random");
         invocation.workgroup(program.workgroup);
         invocation.constant(&(seed, is_collective, is_processor));
         invocation.buffer(&input, Access::Read);
@@ -103,10 +103,8 @@ impl Trial {
     }
 
     fn run_all(is_collective: bool) {
-        // Kernels that become a part of the tests take much longer to compile.
-        let is_ahead = cfg!(mibri_precompiled) || std::env::var_os("MIBRI_TEST_RECORD").is_some();
         Devices::each(|device| {
-            let is_fast = device.info().backend == BackendKind::CPU && !is_ahead;
+            let is_fast = device.info().backend == BackendKind::CPU && !Devices::compile_ahead();
             (0..if is_fast { 200 } else { 20 }).for_each(|seed| Self::run(device, seed, is_collective));
         });
     }

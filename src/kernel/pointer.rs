@@ -1,10 +1,12 @@
 //! Addresses of buffers that are stored in memory.
 
+use super::implement::{copy_and_debug, reference};
 use super::view::ViewRoot;
-use super::{Argument, Element, Expr, IntoValue, KernelType, Leaf, Place, PlaceBase, Staged, View};
-use crate::ir::{Builder, Root, Scalar, ValueID};
-use crate::program::Invocation;
+use super::{Argument, Element, Expr, IntoValue, View};
+use crate::invocation::Invocation;
+use crate::ir::{Builder, Root};
 use bytemuck::{Pod, Zeroable};
+use std::fmt;
 use std::marker::PhantomData;
 
 /// The device address of a buffer's element, which kernels can follow. The
@@ -16,12 +18,6 @@ pub struct Pointer<T> {
     of: PhantomData<fn() -> T>,
 }
 
-impl<T> std::fmt::Debug for Pointer<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Pointer({:#x})", self.address)
-    }
-}
-
 impl<T> Clone for Pointer<T> {
     fn clone(&self) -> Self {
         *self
@@ -29,6 +25,12 @@ impl<T> Clone for Pointer<T> {
 }
 
 impl<T> Copy for Pointer<T> {}
+
+impl<T> fmt::Debug for Pointer<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Pointer({:#x})", self.address)
+    }
+}
 
 // SAFETY: a transparent `u64`; the marker has no size.
 unsafe impl<T: 'static> Zeroable for Pointer<T> {}
@@ -47,32 +49,9 @@ impl<T> Pointer<T> {
     }
 }
 
-// SAFETY: a transparent `u64`.
-unsafe impl<T: Element> KernelType for Pointer<T> {
-    const ALIGN: u32 = Scalar::U64.size();
-
-    type Value = PointerValue<T>;
-    type Place = Place<Self>;
-
-    fn leaves(offset: u32, out: &mut Vec<Leaf>) {
-        out.push(Leaf { scalar: Scalar::U64, offset });
-    }
-
-    unsafe fn from_leaves(leaves: &[ValueID]) -> PointerValue<T> {
-        PointerValue { address: Expr::new(leaves[0]), of: PhantomData }
-    }
-
-    fn to_leaves(value: &PointerValue<T>, out: &mut Vec<ValueID>) {
-        out.push(value.address.id());
-    }
-
-    unsafe fn place(base: PlaceBase) -> Place<Self> {
-        Place::new(base)
-    }
-
-    fn constant(self) -> PointerValue<T> {
-        PointerValue { address: self.address.constant(), of: PhantomData }
-    }
+reference! {
+    impl[T: Element] Pointer<T> as PointerValue<T>;
+    plain: true, bits: Pointer::address, wrap: PointerValue::from_address, unwrap: PointerValue::address
 }
 
 impl<T: Element> Argument for Pointer<T> {
@@ -89,33 +68,7 @@ pub struct PointerValue<T> {
     of: PhantomData<fn() -> T>,
 }
 
-impl<T> std::fmt::Debug for PointerValue<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("PointerValue").field(&self.address).finish()
-    }
-}
-
-impl<T> Clone for PointerValue<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for PointerValue<T> {}
-
-impl<T: Element> IntoValue<Pointer<T>> for PointerValue<T> {
-    fn into_value(self) -> Self {
-        self
-    }
-}
-
-impl<T: Element> Staged for PointerValue<T> {
-    type Type = Pointer<T>;
-
-    fn stage(self) -> Self {
-        self
-    }
-}
+copy_and_debug!(PointerValue.address);
 
 impl<T: Element> PointerValue<T> {
     /// The pointer with this device address.

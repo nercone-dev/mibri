@@ -1,21 +1,17 @@
-//! Buffers, shared memory and atomic operations.
+//! Buffers, shared memory, local variables and atomic operations.
 
 use super::CWriter;
 use crate::ir::*;
 
 impl<'a> CWriter<'a> {
-    fn device(&self) -> &'static str {
-        if self.metal() { "device " } else { "" }
-    }
-
-    /// A pointer to the element an address names.
-    pub(super) fn pointer(&self, address: &Address, scalar: Scalar) -> String {
-        self.pointer_to(address, self.value(address.index), scalar)
+    /// A pointer to an element of a buffer.
+    fn buffer_element(&self, address: &Address, scalar: Scalar) -> String {
+        self.buffer_element_at(address, self.value(address.index), scalar)
     }
 
     /// A pointer to the element `index` in place of the address's own.
-    fn pointer_to(&self, address: &Address, index: String, scalar: Scalar) -> String {
-        let (space, name, wide) = (self.device(), self.type_name(scalar), self.type_name(Scalar::U64));
+    fn buffer_element_at(&self, address: &Address, index: String, scalar: Scalar) -> String {
+        let (space, name, wide) = (self.dialect.buffer_space(), self.type_name(scalar), self.type_name(Scalar::U64));
         let root = match address.root {
             Root::Parameter(index) => format!("p{index}"),
             Root::Pointer(pointer) => format!("({space}uchar*){}", self.value(pointer)),
@@ -26,33 +22,36 @@ impl<'a> CWriter<'a> {
             Some(base) => format!("(({space}uchar*)({root}) + {} * {})", self.value(base), address.stride),
             None => root,
         };
-        if address.stride == scalar.size() && address.offset == 0 {
-            return format!("(({space}{name}*)({root}) + {index})");
+        let Address { stride, offset, .. } = *address;
+        let size = scalar.size();
+        if stride == size && offset == 0 {
+            format!("(({space}{name}*)({root}) + {index})")
+        } else if stride.is_multiple_of(size) && offset.is_multiple_of(size) {
+            let (stride, offset) = (stride / size, offset / size);
+            format!("(({space}{name}*)({root}) + (({wide}){index} * {stride} + {offset}))")
+        } else {
+            format!("({space}{name}*)(({root}) + (({wide}){index} * {stride} + {offset}))")
         }
-        if address.stride.is_multiple_of(scalar.size()) && address.offset.is_multiple_of(scalar.size()) {
-            let (stride, offset) = (address.stride / scalar.size(), address.offset / scalar.size());
-            return format!("(({space}{name}*)({root}) + (({wide}){index} * {stride} + {offset}))");
-        }
-        format!("({space}{name}*)(({root}) + (({wide}){index} * {} + {}))", address.stride, address.offset)
     }
 
+    /// A pointer to an element of memory that invocations share.
+    pub(super) fn element(&self, place: &MemoryPlace, scalar: Scalar) -> String {
+        match place {
+            MemoryPlace::Buffer(address) => self.buffer_element(address, scalar),
+            MemoryPlace::Shared { id, index } => format!("(s{} + {})", id.0, self.value(*index)),
+        }
+    }
+
+    /// The condition for the element to exist, if that is to be asked.
     fn inside(&self, address: &Address) -> Option<String> {
         address.bound.map(|bound| format!("{} < {}", self.value(address.index), self.value(bound)))
     }
 
-    pub(super) fn argument(&self, offset: u32, scalar: Scalar) -> String {
-        let name = self.type_name(scalar);
-        if self.metal() {
-            format!("*(constant {name}*)(args + {offset})")
-        } else {
-            format!("*(const {name}*)(args.bytes + {offset})")
-        }
-    }
-
-    pub(super) fn load(&mut self, id: ValueID, scalar: Scalar, address: &Address) {
+    pub(super) fn load(&mut self, id: ValueID, address: &Address) {
+        let scalar = self.kernel.scalar(id);
         let (id, name) = (id.0, self.type_name(scalar));
         let Some(inside) = self.inside(address) else {
-            let pointer = self.pointer(address, scalar);
+            let pointer = self.buffer_element(address, scalar);
             self.line(format!("const {name} v{id} = *{pointer};"));
             return;
         };
@@ -60,13 +59,13 @@ impl<'a> CWriter<'a> {
         // other: outside, element 0 is read and not used.
         let index = self.value(address.index);
         self.line(format!("const bool i{id} = {inside};"));
-        let pointer = self.pointer_to(address, format!("(i{id} ? {index} : 0u)"), scalar);
+        let pointer = self.buffer_element_at(address, format!("(i{id} ? {index} : 0u)"), scalar);
         self.line(format!("const {name} x{id} = *{pointer};"));
         self.line(format!("const {name} v{id} = i{id} ? x{id} : ({name})0;"));
     }
 
     pub(super) fn store(&mut self, address: &Address, value: ValueID) {
-        let pointer = self.pointer(address, self.kernel.scalar(value));
+        let pointer = self.buffer_element(address, self.kernel.scalar(value));
         let store = format!("*{pointer} = {};", self.value(value));
         match self.inside(address) {
             Some(inside) => self.line(format!("if ({inside}) {store}")),
@@ -74,8 +73,45 @@ impl<'a> CWriter<'a> {
         }
     }
 
-    pub(super) fn guarded_atomic(&mut self, id: ValueID, scalar: Scalar, place: &MemoryPlace, operation: &str) {
-        let name = self.type_name(scalar);
+    pub(super) fn load_local(&self, id: LocalID, index: Option<ValueID>) -> String {
+        match index {
+            Some(index) => format!("l{}[{}]", id.0, self.value(index)),
+            None => format!("l{}", id.0),
+        }
+    }
+
+    pub(super) fn store_local(&mut self, id: LocalID, index: Option<ValueID>, value: ValueID) {
+        self.line(format!("{} = {};", self.load_local(id, index), self.value(value)));
+    }
+
+    pub(super) fn load_shared(&self, scalar: Scalar, id: SharedID, index: ValueID) -> String {
+        let is_set = if scalar == Scalar::Bool { " != 0" } else { "" };
+        format!("s{}[{}]{is_set}", id.0, self.value(index))
+    }
+
+    pub(super) fn store_shared(&mut self, id: SharedID, index: ValueID, value: ValueID) {
+        self.line(format!("s{}[{}] = {};", id.0, self.value(index), self.value(value)));
+    }
+
+    pub(super) fn atomic(&mut self, id: ValueID, op: AtomicOp, place: &MemoryPlace, value: ValueID) {
+        let operation = self.dialect.atomic(op, &self.atomic_element(id, place), &self.value(value));
+        self.assign_inside(id, place, &operation);
+    }
+
+    pub(super) fn compare_exchange(&mut self, id: ValueID, place: &MemoryPlace, expected: ValueID, value: ValueID) {
+        let (pointer, expected, value) = (self.atomic_element(id, place), self.value(expected), self.value(value));
+        self.assign_inside(id, place, &format!("mibri_compare_exchange({pointer}, {expected}, {value})"));
+    }
+
+    fn atomic_element(&self, id: ValueID, place: &MemoryPlace) -> String {
+        let scalar = self.kernel.scalar(id);
+        self.dialect.atomic_pointer(place, scalar, self.element(place, scalar))
+    }
+
+    /// Assigns what an operation gives, or zero without doing it if the place
+    /// is outside of its buffer.
+    fn assign_inside(&mut self, id: ValueID, place: &MemoryPlace, operation: &str) {
+        let name = self.type_name(self.kernel.scalar(id));
         let inside = match place {
             MemoryPlace::Buffer(address) => self.inside(address),
             MemoryPlace::Shared { .. } => None,
@@ -86,46 +122,6 @@ impl<'a> CWriter<'a> {
                 self.line(format!("if ({inside}) v{} = {operation};", id.0));
             }
             None => self.line(format!("const {name} v{} = {operation};", id.0)),
-        }
-    }
-
-    pub(super) fn atomic_pointer(&self, place: &MemoryPlace, scalar: Scalar) -> (&'static str, String) {
-        match place {
-            MemoryPlace::Buffer(address) => ("device", self.pointer(address, scalar)),
-            MemoryPlace::Shared { id, index } => ("threadgroup", format!("(s{} + {})", id.0, self.value(*index))),
-        }
-    }
-
-    pub(super) fn atomic(&self, op: AtomicOp, place: &MemoryPlace, scalar: Scalar, value: ValueID) -> String {
-        let (space, pointer) = self.atomic_pointer(place, scalar);
-        let value = self.value(value);
-        let name = match op {
-            AtomicOp::Load => "load",
-            AtomicOp::Store => "store",
-            AtomicOp::Add => "fetch_add",
-            AtomicOp::Sub => "fetch_sub",
-            AtomicOp::Min => "fetch_min",
-            AtomicOp::Max => "fetch_max",
-            AtomicOp::And => "fetch_and",
-            AtomicOp::Or => "fetch_or",
-            AtomicOp::Xor => "fetch_xor",
-            AtomicOp::Exchange => "exchange",
-        };
-        if self.metal() {
-            let pointer = format!("({space} atomic_{}*){pointer}", self.type_name(scalar));
-            return match op {
-                AtomicOp::Load => format!("atomic_load_explicit({pointer}, memory_order_relaxed)"),
-                AtomicOp::Store => {
-                    format!("(atomic_store_explicit({pointer}, {value}, memory_order_relaxed), {value})")
-                }
-                _ => format!("atomic_{name}_explicit({pointer}, {value}, memory_order_relaxed)"),
-            };
-        }
-        let order = "__ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT";
-        match op {
-            AtomicOp::Load => format!("__hip_atomic_load({pointer}, {order})"),
-            AtomicOp::Store => format!("(__hip_atomic_store({pointer}, {value}, {order}), {value})"),
-            _ => format!("__hip_atomic_{name}({pointer}, {value}, {order})"),
         }
     }
 }

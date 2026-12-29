@@ -4,10 +4,10 @@
 //! writes is made of [`lanes`]. The program then has a [`ProcessorCode`] for it.
 
 pub mod lanes;
-mod source;
 pub mod vectors;
+mod write;
 
-pub use source::{RustSource, RustWriter};
+pub use write::{RustSource, RustWriter};
 
 use super::Frame;
 use std::fmt;
@@ -23,8 +23,8 @@ pub struct ProcessorCode {
 }
 
 impl ProcessorCode {
-    /// `context_size` and `numbers` are those of the [`RustSource`], and `is_optimized` says whether the compiler optimizes the function: otherwise it needs much
-    /// more stack.
+    /// `context_size` and `numbers` are those of the [`RustSource`], and `is_optimized` says whether
+    /// the compiler optimizes the function: otherwise it needs much more stack.
     ///
     /// # Safety
     ///

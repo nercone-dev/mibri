@@ -1,14 +1,19 @@
 //! The macros of [Mibri](https://github.com/nercone-dev/mibri). Use them
 //! through the `mibri` crate, which exports them.
+//!
+//! `entry` and `function` write the functions, `parameter` and `types` what their signatures
+//! become, and `body` translates what is inside of them. `derive` makes structures known to
+//! kernels. All that is written names nothing but `::mibri::support`.
 
-mod attributes;
+mod arguments;
 mod body;
 mod derive;
 mod entry;
 mod function;
+mod parameter;
 mod types;
 
-use attributes::{KernelAttributes, NoArguments};
+use arguments::{KernelArguments, NoArguments};
 use derive::Structure;
 use entry::{Entry, Stage};
 use function::Function;
@@ -21,10 +26,9 @@ use syn::{DeriveInput, Error, ImplItemFn, ItemFn, parse_macro_input};
 /// The size may use the function's `#[constant]` parameters.
 #[proc_macro_attribute]
 pub fn kernel(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let attributes = parse_macro_input!(attributes as KernelAttributes);
+    let arguments = parse_macro_input!(attributes as KernelArguments);
     let function = parse_macro_input!(item as ItemFn);
-    let entry = Entry::new(Stage::Compute, attributes, function);
-    entry.and_then(Entry::expand).unwrap_or_else(Error::into_compile_error).into()
+    Entry { stage: Stage::Compute, arguments, function }.expand().unwrap_or_else(Error::into_compile_error).into()
 }
 
 /// Makes a vertex shader of a function that gives a clip-space position
@@ -33,8 +37,8 @@ pub fn kernel(attributes: TokenStream, item: TokenStream) -> TokenStream {
 pub fn vertex(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let NoArguments = parse_macro_input!(attributes as NoArguments);
     let function = parse_macro_input!(item as ItemFn);
-    let entry = Entry::new(Stage::Vertex, KernelAttributes::default(), function);
-    entry.and_then(Entry::expand).unwrap_or_else(Error::into_compile_error).into()
+    let entry = Entry { stage: Stage::Vertex, arguments: KernelArguments::default(), function };
+    entry.expand().unwrap_or_else(Error::into_compile_error).into()
 }
 
 /// Makes a fragment shader of a function that gives a colour (`Float4`), or a
@@ -44,8 +48,8 @@ pub fn vertex(attributes: TokenStream, item: TokenStream) -> TokenStream {
 pub fn fragment(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let NoArguments = parse_macro_input!(attributes as NoArguments);
     let function = parse_macro_input!(item as ItemFn);
-    let entry = Entry::new(Stage::Fragment, KernelAttributes::default(), function);
-    entry.and_then(Entry::expand).unwrap_or_else(Error::into_compile_error).into()
+    let entry = Entry { stage: Stage::Fragment, arguments: KernelArguments::default(), function };
+    entry.expand().unwrap_or_else(Error::into_compile_error).into()
 }
 
 /// Makes a function that kernels, shaders and other such functions can call.

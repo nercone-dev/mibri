@@ -1,100 +1,76 @@
 //! Statements, and the ways that lanes take through them.
 
-use super::{Expiring, Label, Loop, Next, Writer};
-use crate::compile::processor::analysis::{Analysis, Shape};
-use crate::compile::processor::interpreter::memory::Memory;
+use super::{Label, Loop, Writer};
+use crate::compile::processor::analysis::{Divergence, Uses};
 use crate::compile::processor::interpreter::operations::Operations;
 use crate::compile::processor::interpreter::{Slot, Step};
-use crate::compile::processor::tile::ProcessorTile;
+use crate::compile::processor::tiles::ProcessorTile;
 use crate::ir::*;
-use std::cmp::Reverse;
 
-impl<'a> Writer<'a> {
-    /// Writes a block.
+/// What is written after a statement.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Next {
+    /// The statement after it.
+    Statement,
+    /// Something else: all lanes that were here have jumped away.
+    Elsewhere,
+}
+
+impl Writer<'_> {
     pub(super) fn block(&mut self, block: &Block) -> Result<Next, String> {
-        let mut expiring = Expiring::new();
-        let next = self.statements(block, &mut expiring)?;
-        self.expire(&mut expiring, u32::MAX);
-        Ok(next)
-    }
-
-    fn expire(&mut self, expiring: &mut Expiring, position: u32) {
-        while let Some(Reverse((last, size, slot))) = expiring.peek().copied()
-            && last <= position
-        {
-            expiring.pop();
-            self.give(size, Slot(slot));
-        }
-    }
-
-    pub(super) fn statements(&mut self, block: &Block, expiring: &mut Expiring) -> Result<Next, String> {
         for (index, statement) in block.iter().enumerate() {
             self.position += 1;
-            if self.statement(statement, expiring)? == Next::Nowhere {
-                // Positions go on after what is left out.
-                block[index + 1..].iter().for_each(|statement| self.position += Self::length(statement));
-                return Ok(Next::Nowhere);
+            if self.statement(statement)? == Next::Elsewhere {
+                self.skip(&block[index + 1..]);
+                return Ok(Next::Elsewhere);
             }
-            self.expire(expiring, self.position);
+            self.slots.expire(self.position);
         }
         Ok(Next::Statement)
     }
 
-    /// The positions that a statement takes.
-    pub(super) fn length(statement: &Statement) -> u32 {
-        let own = if matches!(statement, Statement::While { .. }) { 2 } else { 1 };
-        own + statement.blocks().into_iter().flatten().flatten().map(Self::length).sum::<u32>()
+    /// Goes on behind statements that are left out.
+    fn skip(&mut self, statements: &[Statement]) {
+        self.position += statements.iter().map(Uses::length).sum::<u32>();
     }
 
-    /// A slot for a value until its last use.
-    pub(super) fn define(&mut self, id: ValueID, expiring: &mut Expiring) -> Slot {
-        let size = Operations::held_size(self.kernel.scalar(id));
-        let slot = self.slot(size);
-        expiring.push(Reverse((self.lifetimes.last[id.0 as usize], size, slot.0)));
-        self.values[id.0 as usize] = Some(slot);
-        slot
-    }
-
-    fn statement(&mut self, statement: &Statement, expiring: &mut Expiring) -> Result<Next, String> {
+    fn statement(&mut self, statement: &Statement) -> Result<Next, String> {
         match statement {
-            Statement::Let(id, op) => self.operation(*id, op, expiring)?,
+            Statement::Let(id, op) => self.operation(*id, op)?,
             Statement::Store { address, value } => {
-                let place = self.address(address, self.kernel.scalar(*value));
-                self.store(place, *value);
-            }
-            Statement::StoreLocal { id, index: None, value } => {
-                let (to, value) = (self.locals[id.0 as usize], self.value(*value));
-                let scalar = self.kernel.locals[id.0 as usize].scalar;
-                let is_everyone = self.is_whole && self.active == self.alive && !self.analysis.returns_diverge();
-                if is_everyone || !self.analysis.is_local_varying(*id) || self.analysis.is_whole_store(statement) {
-                    self.compute(Operations::copy(scalar), to, &[value]);
-                } else {
-                    self.compute(Operations::merge(scalar), to, &[value, self.active]);
-                }
-            }
-            Statement::StoreLocal { id, index: Some(index), value } => {
-                let place = self.private(*id, *index);
-                let run = Memory::store(Self::held(self.kernel.scalar(*value)), place.is_aligned);
-                self.steps.push(Step::Store { run, from: self.value(*value), mask: self.active, place });
+                let scalar = self.kernel.scalar(*value);
+                let address = self.buffer(address, scalar);
+                self.store(*value, scalar, address);
             }
             Statement::StoreShared { id, index, value } => {
-                let place = self.shared(*id, *index, self.kernel.scalar(*value));
-                self.store(place, *value);
+                let scalar = self.kernel.scalar(*value);
+                self.store(*value, scalar, self.shared(*id, *index, scalar));
             }
+            Statement::StoreLocal { id, index: Some(index), value } => {
+                let scalar = Operations::held(self.kernel.scalar(*value));
+                self.store(*value, scalar, self.private(*id, *index));
+            }
+            Statement::StoreLocal { id, index: None, value } => self.store_variable(statement, *id, *value),
             Statement::If { condition, then, otherwise } => {
                 let next = self.branch(*condition, then, otherwise)?;
                 return Ok(self.after(statement, next));
             }
             Statement::For { index, start, end, body } => {
-                self.count(statement, [*index, *start, *end], body, expiring)?;
+                self.count(statement, *index, [*start, *end], body)?;
                 return Ok(self.after(statement, Next::Statement));
             }
             Statement::While { head, condition, body } => {
                 self.repeat(statement, head, *condition, body)?;
                 return Ok(self.after(statement, Next::Statement));
             }
-            Statement::Break | Statement::Continue => self.leave_loop(matches!(statement, Statement::Break)),
-            Statement::Return => self.leave_kernel(),
+            Statement::Break | Statement::Continue => {
+                self.leave_loop(matches!(statement, Statement::Break));
+                return Ok(Next::Elsewhere);
+            }
+            Statement::Return => {
+                self.leave_kernel();
+                return Ok(Next::Elsewhere);
+            }
             Statement::Barrier => self.steps.push(Step::Barrier),
             Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard => {
                 return Err("textures are memory for this backend, and shaders are parts of kernels".to_owned());
@@ -116,18 +92,18 @@ impl<'a> Writer<'a> {
                 self.steps.push(Step::MultiplyTiles { run, tiles });
             }
         }
-        let leaves = matches!(statement, Statement::Break | Statement::Continue | Statement::Return);
-        Ok(if leaves { Next::Nowhere } else { Next::Statement })
+        Ok(Next::Statement)
     }
 
-    fn move_tile(&mut self, id: TileID, place: &MemoryPlace, stride: ValueID, transposed: bool, is_load: bool) {
-        let kind = &self.kernel.tiles[id.0 as usize];
-        let place = match place {
-            MemoryPlace::Buffer(address) => self.address(address, kind.scalar()),
-            MemoryPlace::Shared { id, index } => self.shared(*id, *index, kind.scalar()),
-        };
-        let run = ProcessorTile::transfer(kind, is_load, transposed);
-        self.steps.push(Step::MoveTile { run, tile: self.tiles[id.0 as usize], place, stride: self.value(stride) });
+    fn store_variable(&mut self, statement: &Statement, id: LocalID, value: ValueID) {
+        let (to, value) = (self.locals[id.0 as usize], self.value(value));
+        let scalar = self.kernel.locals[id.0 as usize].scalar;
+        let is_everyone = self.is_whole && self.active == self.alive && !self.divergence.returns_diverge();
+        if is_everyone || !self.divergence.is_local_varying(id) || self.divergence.is_whole_store(statement) {
+            self.compute(Operations::copy(scalar), to, &[value]);
+        } else {
+            self.compute(Operations::merge(scalar), to, &[value, self.active]);
+        }
     }
 
     fn leave_loop(&mut self, is_break: bool) {
@@ -135,13 +111,16 @@ impl<'a> Writer<'a> {
         let Some([running, round]) = masks else {
             return self.steps.push(Step::Jump(if is_break { exit } else { next }.0));
         };
-        let masks = [round, running];
-        self.retire(&masks[..if is_break { 2 } else { 1 }]);
+        if is_break {
+            self.retire(&[round, running]);
+        } else {
+            self.retire(&[round]);
+        }
         self.leave_block();
     }
 
     fn leave_kernel(&mut self) {
-        if !self.analysis.returns_diverge() {
+        if !self.divergence.returns_diverge() {
             return self.steps.push(Step::End);
         }
         let masks: Vec<_> = self.loops.iter().filter_map(|l| l.masks).flatten().chain([self.alive]).collect();
@@ -155,23 +134,19 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Takes the active lanes out of masks. The mask of the active lanes, which
-    /// may be one of them, is the last.
+    /// Takes the active lanes out of masks.
     fn retire(&mut self, masks: &[Slot]) {
-        let is_active = |mask: &&Slot| **mask == self.active;
-        let others: Vec<_> =
-            masks.iter().filter(|mask| !is_active(mask)).chain(masks.iter().filter(is_active)).collect();
-        for mask in others {
-            // (No row may be read and written at once.)
-            if *mask == self.active {
-                self.steps.push(Step::Fill { to: *mask, size: 1, bits: 0 });
-            } else {
-                self.compute(Operations::take(true), *mask, &[self.active]);
-            }
+        for mask in masks.iter().filter(|mask| **mask != self.active) {
+            self.steps.push(Step::Compute { run: Operations::take(true), to: *mask, from: [self.active; 3] });
+        }
+        // The mask of the active lanes is the last, as the others need it. (And no row may be read
+        // and written at once.)
+        if masks.contains(&self.active) {
+            self.steps.push(Step::Fill { to: self.active, size: 1, bits: 0 });
         }
     }
 
-    /// Keeps the lanes of the active ones that are in `others`, too.
+    /// Keeps the lanes of a mask that are in `others`, too.
     fn keep(&mut self, mask: Slot, others: Slot) {
         if mask != others {
             self.compute(Operations::take(false), mask, &[others]);
@@ -181,14 +156,14 @@ impl<'a> Writer<'a> {
     /// Finds out which lanes are still there after a statement that some may
     /// have left the block in.
     fn after(&mut self, statement: &Statement, next: Next) -> Next {
-        if next == Next::Nowhere {
+        if next == Next::Elsewhere {
             return next;
         }
         let staying = match self.loops.last() {
             Some(innermost) => innermost.masks.map(|[_, round]| round),
-            None => self.analysis.returns_diverge().then_some(self.alive),
+            None => self.divergence.returns_diverge().then_some(self.alive),
         };
-        if let Some(staying) = staying.filter(|_| Analysis::leaves(statement, false)) {
+        if let Some(staying) = staying.filter(|_| Divergence::leaves_block(statement)) {
             // Who left is gone for all blocks up to the loop, so they can share
             // the mask.
             self.keep(self.active, staying);
@@ -210,24 +185,38 @@ impl<'a> Writer<'a> {
     }
 
     fn branch(&mut self, condition: ValueID, then: &Block, otherwise: &Block) -> Result<Next, String> {
-        let (second, merge) = (self.label(), self.label());
         let test = self.value(condition);
-        if self.analysis.shape(condition) == Shape::Uniform {
-            self.steps.push(Step::JumpUnless(test, second.0));
-            let first = self.nested(then, self.active, if otherwise.is_empty() { second } else { merge })?;
-            // (Also if nobody comes to the end: that of a block inside may be here.)
-            if !otherwise.is_empty() {
-                self.steps.push(Step::Jump(merge.0));
-            }
-            self.place(second);
-            let last = self.nested(otherwise, self.active, merge)?;
-            self.place(merge);
-            let is_left = first == Next::Nowhere && last == Next::Nowhere;
-            return Ok(if is_left { Next::Nowhere } else { Next::Statement });
+        if self.divergence.is_uniform(condition) {
+            self.branch_together(test, then, otherwise)
+        } else {
+            self.branch_apart(test, then, otherwise)?;
+            Ok(Next::Statement)
         }
-        let yes = self.slot(1);
+    }
+
+    /// A branch where all lanes go the same way.
+    fn branch_together(&mut self, test: Slot, then: &Block, otherwise: &Block) -> Result<Next, String> {
+        let (second, merge) = (self.label(), self.label());
+        self.steps.push(Step::JumpUnless(test, second.0));
+        let first = self.nested(then, self.active, if otherwise.is_empty() { second } else { merge })?;
+        // (Also if nobody comes to the end: that of a block inside may be here.)
+        if !otherwise.is_empty() {
+            self.steps.push(Step::Jump(merge.0));
+        }
+        self.place(second);
+        let last = self.nested(otherwise, self.active, merge)?;
+        self.place(merge);
+        let is_left = first == Next::Elsewhere && last == Next::Elsewhere;
+        Ok(if is_left { Next::Elsewhere } else { Next::Statement })
+    }
+
+    /// A branch where some lanes may go one way and some the other: both are gone, one after
+    /// the other, each with a mask.
+    fn branch_apart(&mut self, test: Slot, then: &Block, otherwise: &Block) -> Result<(), String> {
+        let (second, merge) = (self.label(), self.label());
+        let yes = self.slots.take(1);
         self.compute(Operations::both(), yes, &[self.active, test]);
-        let no = (!otherwise.is_empty()).then(|| self.slot(1));
+        let no = (!otherwise.is_empty()).then(|| self.slots.take(1));
         if let Some(no) = no {
             self.compute(Operations::without(), no, &[self.active, test]);
         }
@@ -237,41 +226,42 @@ impl<'a> Writer<'a> {
         if let Some(no) = no {
             self.steps.push(Step::JumpIfNone(no, merge.0));
             self.nested(otherwise, no, merge)?;
-            self.give(1, no);
+            self.slots.give(1, no);
         }
         self.place(merge);
-        self.give(1, yes);
-        Ok(Next::Statement)
+        self.slots.give(1, yes);
+        Ok(())
     }
 
     /// Masks for the lanes of a loop that they leave one by one.
     fn loop_masks(&mut self, statement: &Statement) -> Option<[Slot; 2]> {
-        self.analysis.is_divergent(statement).then(|| {
-            let masks = [self.slot(1), self.slot(1)];
+        self.divergence.is_divergent(statement).then(|| {
+            let masks = [self.slots.take(1), self.slots.take(1)];
             self.compute(Operations::copy(Scalar::Bool), masks[0], &[self.active]);
             masks
         })
     }
 
+    fn give_masks(&mut self, masks: Option<[Slot; 2]>) {
+        masks.into_iter().flatten().for_each(|mask| self.slots.give(1, mask));
+    }
+
+    /// Writes a `for`.
     fn count(
         &mut self,
         statement: &Statement,
-        [index, start, end]: [ValueID; 3],
+        index: ValueID,
+        [start, end]: [ValueID; 2],
         body: &Block,
-        expiring: &mut Expiring,
     ) -> Result<(), String> {
         let scalar = self.kernel.scalar(index);
-        let size = Operations::held_size(scalar);
         let masks = self.loop_masks(statement);
         let (first, limit) = (self.value(start), self.value(end));
-        // It is counted up at the end of each round, so it lives as long as
-        // the loop.
-        let counter = self.slot(size);
-        self.values[index.0 as usize] = Some(counter);
+        let counter = self.define(index);
         self.compute(Operations::copy(scalar), counter, &[first]);
         let [head, next, exit] = [(); 3].map(|()| self.label());
         self.place(head);
-        let test = self.slot(1);
+        let test = self.slots.take(1);
         self.compute(Operations::compare(CompareOp::Lt, scalar, false), test, &[counter, limit]);
         match masks {
             None => self.steps.push(Step::JumpUnless(test, exit.0)),
@@ -281,20 +271,21 @@ impl<'a> Writer<'a> {
                 self.steps.push(Step::JumpIfNone(round, exit.0));
             }
         }
-        self.give(1, test);
+        self.slots.give(1, test);
         self.loops.push(Loop { next, exit, masks });
         let active = masks.map_or(self.active, |[_, round]| round);
         self.nested(body, active, next)?;
         self.loops.pop();
+        self.position += 1;
         self.place(next);
         self.compute(Operations::increase(scalar), counter, &[counter]);
         self.steps.push(Step::Jump(head.0));
         self.place(exit);
-        expiring.push(Reverse((self.position, size, counter.0)));
-        masks.into_iter().flatten().for_each(|mask| self.give(1, mask));
+        self.give_masks(masks);
         Ok(())
     }
 
+    /// Writes a `while`. Its body sees the values of its head, so both are one block.
     fn repeat(&mut self, statement: &Statement, head: &Block, condition: ValueID, body: &Block) -> Result<(), String> {
         let masks = self.loop_masks(statement);
         let [start, exit] = [(); 2].map(|()| self.label());
@@ -307,8 +298,7 @@ impl<'a> Writer<'a> {
         }
         self.loops.push(Loop { next: start, exit, masks });
         self.ends.push(start);
-        let mut expiring = Expiring::new();
-        let next = self.statements(head, &mut expiring)?;
+        let next = self.block(head)?;
         self.position += 1;
         if next == Next::Statement {
             let test = self.value(condition);
@@ -320,17 +310,17 @@ impl<'a> Writer<'a> {
                 }
                 None => self.steps.push(Step::JumpUnless(test, exit.0)),
             }
-            self.statements(body, &mut expiring)?;
+            self.block(body)?;
         } else {
-            body.iter().for_each(|statement| self.position += Self::length(statement));
+            self.skip(body);
         }
+        self.position += 1;
         self.steps.push(Step::Jump(start.0));
-        self.expire(&mut expiring, u32::MAX);
         self.ends.pop();
         self.loops.pop();
         self.active = before;
         self.place(exit);
-        masks.into_iter().flatten().for_each(|mask| self.give(1, mask));
+        self.give_masks(masks);
         Ok(())
     }
 }
