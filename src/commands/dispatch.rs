@@ -4,7 +4,7 @@
 use super::Commands;
 use crate::backend::{Command, GroupCount, Resource, Writes};
 use crate::buffer::Buffer;
-use crate::device::{Compiled, QueueKind};
+use crate::device::{BackendKind, Compiled, QueueKind};
 use crate::error::{Error, Result};
 use crate::invocation::{Arguments, Invocation};
 use crate::ir::{Access, Gatherer};
@@ -151,7 +151,14 @@ impl Commands {
                 None => compiled = self.device.compiled(invocation, false)?,
             }
         }
-        let most = self.device.backend().target().groups_at_once(compiled.workgroup);
+        let target = self.device.backend().target();
+        // (Metal would start none, and say nothing.)
+        let is_beyond = |(groups, size): (&u32, u32)| groups.checked_mul(size).is_none();
+        if target.backend == BackendKind::Metal && grid.groups.iter().zip(compiled.workgroup).any(is_beyond) {
+            let name = invocation.name;
+            return Err(Error::Invalid(format!("{name}: Metal starts fewer than 2^32 invocations along an axis")));
+        }
+        let most = target.groups_at_once(compiled.workgroup);
         let parts = grid.part_count(most);
         if parts > Self::MOST_PARTS {
             return Err(Error::Invalid(format!("{}: a dispatch of {parts} parts is too large", invocation.name)));

@@ -6,6 +6,8 @@ use crate::ir::*;
 
 /// The three parts of a loop.
 pub(super) struct Parts {
+    /// Whether there can be rounds before the middle.
+    pub(super) has_before: bool,
     /// Where the middle starts.
     pub(super) start: ValueID,
     /// Where it ends. That may be before its start: then there is none.
@@ -98,6 +100,7 @@ impl Middle {
         let from = from.map(|from| values.binary(out, BinaryOp::Min, from, last));
         let rest = values.binary(out, BinaryOp::Max, from.unwrap_or(first), to);
         Parts {
+            has_before: from.is_some(),
             start: from.map_or(start, |from| values.cast(out, from, scalar)),
             end: values.cast(out, to, scalar),
             rest: values.cast(out, rest, scalar),

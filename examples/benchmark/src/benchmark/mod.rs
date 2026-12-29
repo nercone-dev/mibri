@@ -11,7 +11,7 @@ mod triangles;
 mod video;
 mod workloads;
 
-use mibri::{Commands, Device, Result};
+use mibri::{Commands, Device, Engine, Error, Result};
 use std::time::Instant;
 
 pub struct Benchmark {
@@ -40,6 +40,19 @@ impl Benchmark {
         let is_any = Self::PARTS.iter().any(|(name, _)| Self::is_asked(name));
         let parts = Self::PARTS.iter().filter(|(name, _)| !is_any || Self::is_asked(name));
         parts.into_iter().try_for_each(|(_, part)| part(self))
+    }
+
+    /// Refuses arguments that mean nothing, which would measure everything instead.
+    #[allow(dead_code)] // (The build script has none.)
+    pub fn check_arguments() -> Result<()> {
+        let is_known = |argument: &String| {
+            Self::PARTS.iter().any(|(name, _)| name == argument)
+                || Engine::ALL.into_iter().any(|engine| engine.to_string().to_lowercase() == *argument)
+        };
+        match std::env::args().skip(1).find(|argument| !is_known(argument)) {
+            Some(argument) => Err(Error::Invalid(format!("the benchmark has no part or engine {argument:?}"))),
+            None => Ok(()),
+        }
     }
 
     /// Whether the program was given this argument.

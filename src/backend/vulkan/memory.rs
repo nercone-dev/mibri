@@ -49,6 +49,8 @@ impl VulkanAllocation {
 
     pub(super) fn new(context: &Arc<Context>, size: u64, location: MemoryLocation) -> Result<Self> {
         let purpose = match location {
+            // (Drivers may list memory that only the device reaches first, also where there is just one.)
+            MemoryLocation::Device if context.abilities.info.unified_memory => Purpose::Shared,
             MemoryLocation::Device => Purpose::Device,
             // (Memory of the host if there is none left.)
             MemoryLocation::DeviceWrite => Purpose::Upload,

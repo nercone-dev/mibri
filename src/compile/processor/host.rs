@@ -106,7 +106,7 @@ impl Processor {
             fma: self.fma,
             exact_fma: self.fma,
             reductions: Target::WORDS,
-            float_atomics: false,
+            float_atomics: true,
             shared_float_atomics: true,
             shared_words: &[],
             halves: HalfCast::Stepwise,

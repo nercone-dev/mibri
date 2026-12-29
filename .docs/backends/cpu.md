@@ -39,8 +39,10 @@ Programs see the size of a subgroup, so it cannot change from kernel to kernel: 
   is missing in the program can therefore be compiled now.
 - If only the interpreter is left, the target has 32 lanes.
 - If the program has kernels for this processor (`CPUBackend::precompiled_for`), but the system lets
-  nobody make code, the missing ones are interpreted with the target of machine code. That is slower
-  for them than 32 lanes would be.
+  nobody make code, the missing ones are interpreted with the target of machine code. Kernels whose
+  invocations need nothing of each other still get all 32 lanes (`ProcessorProgram::interpreted`),
+  as nobody can tell how many there are. With 8 of them they took five times as long. The others are
+  slower than they would be with a target of their own.
 
 ## From invocations to loops
 
@@ -73,11 +75,28 @@ limits:
 
 Nobody can see how many lanes there are, as such a kernel uses no subgroups. Cranelift finds no
 vectors, so the JIT gets `Lanes` in place of `Plain`. Kernels whose workgroups have a single
-invocation keep one lane in any case.
+invocation keep one lane in any case. (The JIT writes rows of whole vectors, so it has the shortest
+one there, of four lanes, and uses the first.)
+
+**Variables of the parts.** When the loop through the invocations is divided, each part gets
+variables of its own (`Divider::rename_variables`). What holds for those in the middle would
+otherwise have to hold for the rounds before and after it, too.
+
+**Atomic sums of floats** are a loop for each lane (`Memory::add_floats`). Made of exchanges in the
+kernel, all lanes would try at once, and one of them succeed each time: with all of them at one
+place that took five times as long with the JIT, and twenty times when interpreted. The places are
+all read before the first one is changed, because a processor waits for several of them at once, but
+for none past an exchange. Without that, 4096 places that four threads shared took a Ryzen 9 5900XT
+five times as long. Sums of lanes that meet at one place are not put together first as those of
+integers are: the result would be rounded differently.
 
 **Sums of integers.** `SumVectorizer` gives the rounds of a loop that adds up integers to 16 lanes.
 Cranelift needs that for every such loop. LLVM needs it only for products of bytes (`Dot4`), as it
-does not know that four of them are one instruction.
+does not know that four of them are one instruction. Everything beside such a loop has a single lane
+then. So the JIT takes this way only if the kernel mostly adds up (`SumVectorizer::is_worth_it`):
+with 200 rounds of arithmetic before a sum of 16 numbers, a kernel took four times as long as with 8
+lanes. Where the two ways are equal was measured on an M5, with a sum of 16 and of 64 numbers beside
+1 to 200 rounds.
 
 ## What both kinds of machine code do
 
@@ -86,8 +105,11 @@ kernel in the same way, and their files have the same names. Unless workgroups a
 the function is one subgroup, and each value is a scalar or a row with an element for each lane.
 
 - **What differs between lanes** is found by `Divergence`. A value that is the same in all lanes is
-  kept as one scalar. For one that grows by a constant from lane to lane, as indices do, the first
-  lane and the step are kept, so that memory is read as whole vectors.
+  kept as one scalar, and so is a variable, if all lanes that can see it write it together: a branch
+  around the block that it lives in (its home) does not count. Otherwise the question whether an
+  invocation exists, which is around everything, would make each counter of a `while` differ. Such
+  loops took four times as long. For one that grows by a constant from lane to lane, as indices do,
+  the first lane and the step are kept, so that memory is read as whole vectors.
 - **Branches** on values that differ run both ways, with a mask of active lanes. Loops keep a mask
   of the lanes that are still inside. A variable that lives in one block needs no mask when it is
   written, because lanes outside of the block never see it.
@@ -144,6 +166,11 @@ only used for matrix tiles, which are chosen at run time.
   source reads once, and an index could then pass the comparison and be another one afterwards.
   `Indices` finds the loads whose values say where memory is reached. These are volatile
   (`Memory::fetch`). The others are not, because that would cost vectors.
+- **Lanes that are not active may be read for** where a whole row lies inside of its buffer. What
+  they get is thrown away. If another thread writes there at that moment, this is a race by the
+  rules of Rust, though not one of the kernel. The interpreter therefore asks whether all lanes are
+  active, which costs it a few percent under a condition. In machine code each condition would lose
+  its vectors, so this is a known deviation there.
 - **A pointer may lead to any address**, so what it leads to is read and written as `Anywhere<T>`, a
   packed structure. Otherwise the compiler would take each address for a multiple of the number's
   size, which is undefined behaviour if it is not, however well today's code works. Buffers are
@@ -220,6 +247,8 @@ invocations.
   after the last use of what is in it. What a loop uses from outside lives until its end.
 - What is the same in all lanes is computed once and written to the whole row, so that nobody who
   reads it has to know.
+- Workgroups of 16 invocations or fewer are put together in a row like those of machine code
+  (`MachineKernel::of_small_groups`). With `workgroup = 1`, 31 of 32 lanes would have nothing to do.
 - What is the same for every workgroup is written once for a dispatch (`ProcessorProgram::prepare`):
   numbers, addresses, positions in the workgroup (`FixedRow`), and what operations make of only such
   rows (`Writer::is_fixed`). The first made short kernels a third faster. The second, together with

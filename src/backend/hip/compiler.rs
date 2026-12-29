@@ -24,7 +24,7 @@ impl StreamCompiler for HIPCompiler {
     fn compile(&self, kernel: &Kernel, fresh: bool) -> Result<ModuleCode> {
         let format = self.supply.format();
         // (Code that the driver refused is compiled again, from the source.)
-        if !fresh && let Some(PrecompiledCode::Bytes(bytes)) = self.supply.precompiled(kernel) {
+        if !fresh && let Some(PrecompiledCode::Bytes(_, bytes)) = self.supply.precompiled(kernel) {
             return Ok(ModuleCode { bytes: bytes.into(), kept: self.supply.engines().jit });
         }
         let source = self.supply.source(kernel)?;

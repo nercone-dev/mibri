@@ -18,6 +18,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut c_void;
     fn munmap(address: *mut c_void, size: usize) -> c_int;
+    #[cfg(target_arch = "aarch64")]
     fn pthread_jit_write_protect_np(enabled: c_int);
     fn sys_icache_invalidate(start: *mut c_void, size: usize);
 }
@@ -71,9 +72,13 @@ impl CodeMemory {
     fn set_writing(&mut self, is_writing: bool) {
         if self.is_writing != is_writing {
             self.is_writing = is_writing;
+            // (Processors of Intel have no such protection, and macOS before 11 no such function.)
             // SAFETY: the declaration follows `pthread.h`. Kernels are compiled by
             // one thread, which runs no code between the two calls.
-            unsafe { pthread_jit_write_protect_np(!is_writing as c_int) };
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                pthread_jit_write_protect_np(!is_writing as c_int)
+            };
         }
     }
 }

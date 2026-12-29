@@ -50,8 +50,8 @@ alignment that the device needs, which can be less than what the host needs for 
 
 ### Large buffers
 
-Where the host cannot reach a buffer, `write` and `read` copy it in pieces of 4 MiB, so that they
-need little memory of the host on the way.
+Where the host cannot reach a buffer, or while a queue of the device is busy, `write` and `read`
+copy it in pieces of 4 MiB, so that they need little memory of the host on the way.
 
 - Nothing else that is submitted to the device's own queue runs between the pieces. Other threads
   wait that long to submit.
@@ -132,7 +132,8 @@ conditions are up to you:
   device reads.
 - No kernel writes to memory that is read-only for the host.
 - If you import the same memory twice, Mibri treats it as two buffers. Work on one does not wait for
-  work on the other.
+  work on the other. (With CUDA and HIP the second import is an error while the first buffer exists:
+  their drivers take the same memory only once.)
 
 ## Memory blocks with Vulkan
 
@@ -141,8 +142,10 @@ driver in blocks and divides them.
 
 - The first block has 16 MiB. Each following one is twice as large, up to
   `DeviceOptions::memory_block` (256 MiB by default; allowed are 4 to 256 MiB).
+- Blocks of memory that the host reaches have a quarter of that at most. Where the GPU shares the
+  memory of the host, these are all of them.
 - A buffer that is larger than the next block, or than half of the largest, gets memory of its own.
 - A block goes back to the driver when nothing in it is used any more. One block of each kind of
-  memory is kept until memory is short.
+  memory is kept until memory is short, also for something else than a buffer.
 
 Make `memory_block` smaller if other programs should get freed memory back sooner.

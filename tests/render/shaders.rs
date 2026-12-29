@@ -375,3 +375,36 @@ fn shaders_see_no_values_far_from_the_triangle() {
         }
     });
 }
+
+#[fragment]
+fn is_beyond(margin: f32) -> Float4 {
+    let z = FragmentInput::position().z;
+    if z > 1.0 + margin || z < -margin { float4(1.0, 0.0, 0.0, 1.0) } else { float4(0.0, 1.0, 0.0, 1.0) }
+}
+
+/// Also where the triangle has an edge on the near or far plane, and rounding leads beyond it.
+/// (Hardware may round what it interpolates. Mibri's own rasterizer keeps to the planes.)
+#[test]
+fn drawn_pixels_have_depths_between_the_planes() {
+    const SIZE: u32 = 64;
+    Devices::each(|device| {
+        let is_hardware = device.backend().target().textures == TextureModel::Hardware;
+        let margin = if is_hardware { 1e-6 } else { 0.0f32 };
+        let target = Picture::target(device, SIZE, SIZE);
+        for (plane, step) in [0.0f32, 1.0].into_iter().flat_map(|plane| (0..40).map(move |step| (plane, step))) {
+            let (other, w) = (0.013 + step as f32 * 0.0237, 1.0 + (step % 5) as f32 * 0.7);
+            let clip = [
+                corners([SIZE; 2], &[[200.5, 0.0]], other, 1.0),
+                corners([SIZE; 2], &[[0.5, 200.0]], plane, w),
+                corners([SIZE; 2], &[[0.5, -100.0]], plane, w * 1.3),
+            ]
+            .concat();
+            let buffer = device.buffer_from(&clip).unwrap();
+            render(device, &Targets::new(&target, BLACK), |pass| {
+                pass.draw(plain(&buffer), is_beyond(margin), DrawState::default(), 0..3, 0..1)
+            });
+            let picture = Picture::read(&target);
+            assert!(picture.pixels.iter().all(|pixel| pixel.0[0] == 0.0), "a depth beyond {plane}, {step}");
+        }
+    });
+}

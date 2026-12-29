@@ -173,3 +173,101 @@ fn depths_of_shaders_have_limits() {
         }
     });
 }
+
+/// A floor whose first corner lies beside the viewer, just in front of the eye or behind it.
+#[test]
+fn depths_stay_precise_where_a_corner_is_at_the_eye() {
+    const SIZE: u32 = 100;
+    const NEAR: f32 = 0.1;
+    Devices::each(|device| {
+        let target = Picture::target(device, SIZE, SIZE);
+        let depth = Picture::depth(device, SIZE, SIZE);
+        for first in [-1.0f32, 1.0, 1e-2, 1e-4, 1e-6] {
+            let corner = |x: f32, z: f32| Float4::new(x, z * 0.5 - 1.7, z - NEAR, z);
+            let corners = [corner(0.3, first), corner(-5000.0, 5000.0), corner(5000.0, 5000.0)];
+            let buffer = device.buffer_from(&corners).unwrap();
+            let test = DepthTest { compare: DepthCompare::Always, write: true };
+            let state = DrawState { depth: Some(test), ..DrawState::default() };
+            render(device, &Targets::new(&target, BLACK).depth(&depth, Load::Clear(0.5)), |pass| {
+                pass.draw(plain(&buffer), fill(Float4::splat(1.0)), state, 0..3, 0..1)
+            });
+            let picture = Picture::read(&target);
+            let depths: Vec<f32> = Picture::numbers(&depth.read(0).unwrap());
+            // The sides of the edges at a place on the target, whose sum is one over w there.
+            let [a, b, c] = corners.map(|corner| corner.0.map(f64::from));
+            let cross = |a: [f64; 4], b: [f64; 4]| {
+                [a[1] * b[3] - a[3] * b[1], a[3] * b[0] - a[0] * b[3], a[0] * b[1] - a[1] * b[0]]
+            };
+            let edges = [cross(b, c), cross(c, a), cross(a, b)];
+            let whole = a[0] * edges[0][0] + a[1] * edges[0][1] + a[3] * edges[0][2];
+            let mut seen = 0;
+            for (y, x) in (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (y, x))) {
+                let place = |v: u32| (v as f64 + 0.5) / SIZE as f64 * 2.0 - 1.0;
+                let sides = edges.map(|edge| (edge[0] * place(x) - edge[1] * place(y) + edge[2]) / whole);
+                let inverse: f64 = sides.iter().sum();
+                // (Not at its edges and at the near plane, where rounding decides.)
+                if sides.iter().any(|side| *side <= inverse.abs() * 1e-3) || inverse * NEAR as f64 > 0.99 {
+                    continue;
+                }
+                seen += 1;
+                let expected = 1.0 - NEAR as f64 * inverse;
+                let found = depths[(y * SIZE + x) as usize] as f64;
+                assert_eq!(picture.at(x, y)[0], 1.0, "{x} {y} is lost with {first:e}");
+                assert!((found - expected).abs() < 4e-6, "{x} {y}: {found}, not {expected} with {first:e}");
+            }
+            assert!(seen > 300, "{seen}");
+        }
+    });
+}
+
+/// What lies on the near or the far plane is not beyond it.
+#[test]
+fn an_edge_on_a_plane_is_drawn() {
+    const SIZE: u32 = 64;
+    Devices::each(|device| {
+        let target = Picture::target(device, SIZE, SIZE);
+        for (plane, step) in [0.0f32, 1.0].into_iter().flat_map(|plane| (0..20).map(move |step| (plane, step))) {
+            // The edge goes through the centres of the pixels in the middle, so that both sides
+            // together draw all of them.
+            let (other, w) = (0.013 + step as f32 * 0.0437, [1.0f32, 2.0, 0.5][step % 3]);
+            let edge =
+                [corners([SIZE; 2], &[[32.0, -100.0]], plane, w), corners([SIZE; 2], &[[32.0, 200.0]], plane, w * 4.0)];
+            let sides = [-200.0f32, 264.0].map(|x| corners([SIZE; 2], &[[x, 0.0]], other, 1.0));
+            clear(device, &target, [0.0; 4]);
+            for side in sides {
+                let clip = [&side[..], &edge[0], &edge[1]].concat();
+                draw(device, &target, &clip, [1.0; 4], DrawState::default().blend(Blend::Add));
+            }
+            Picture::read(&target).expect(|_, _| [1.0; 4], 0.0);
+        }
+    });
+}
+
+/// Triangles that lie beyond one plane as a whole, with corners on both sides of the eye.
+#[test]
+fn triangles_beyond_a_plane_are_not_drawn() {
+    Devices::each(|device| {
+        let target = Picture::target(device, 32, 32);
+        let mut random = Random::new(5);
+        let mut next = move |low: f32, high: f32| low + (random.fraction() * (high - low));
+        for round in 0..60 {
+            let (axis, is_beyond) = (round % 6, round % 2 == 0);
+            let clip: Vec<Float4> = (0..3)
+                .map(|corner| {
+                    let w = if corner == 0 { next(-2.0, -0.5) } else { next(0.5, 4.0) };
+                    let mut place = [next(-9.0, 9.0), next(-9.0, 9.0), next(-1.0, 3.0), w];
+                    let gap = next(0.01, 3.0);
+                    match axis {
+                        0 | 1 => place[0] = if is_beyond { w + gap } else { -w - gap },
+                        2 | 3 => place[1] = if is_beyond { w + gap } else { -w - gap },
+                        _ => place[2] = if is_beyond { w + gap } else { -gap },
+                    }
+                    Vector(place)
+                })
+                .collect();
+            clear(device, &target, [0.0; 4]);
+            draw(device, &target, &clip, [1.0; 4], DrawState::default());
+            Picture::read(&target).expect(|_, _| [0.0; 4], 0.0);
+        }
+    });
+}

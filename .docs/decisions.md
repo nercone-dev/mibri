@@ -169,7 +169,10 @@ What turns checks off for a while turns them on again when it is dropped (`Setti
 Values are numbers inside of a kernel, and every kernel has the same ones. A `View` or `Place` that
 was carried into another kernel through a `Cell` would name some other length there. So each knows
 its kernel (`Builder::serial`), and the builder never gives a number twice, not even one of a block
-that is thrown away. A plain `Expr` needs no such mark, as its type and visibility are validated.
+that is thrown away. A plain `Expr` needs no such mark: its visibility is validated, and its type
+wherever it goes. A buffer has no type of its own, so `PlaceBase::store` compares the value with the
+element. Without that, a value of 64 bits that claimed to be a byte (`Expr::new`, or a `Cell` from
+another kernel) was written over the end of the buffer.
 
 A variable can only be used in the block it was declared in (`Builder::expect_open`). Carried out of
 an `if` that does not run it would hold zero, which as the handle of a texture ends in a crash.
@@ -229,7 +232,10 @@ levels apart.
   barrier, of which there are at most 256, and inserts barriers in one pass from the end.
 - `Commands::finish` moves independent work together. For each range it notes the earliest batch in
   which a reader or a writer may run. A command asks for all of its arguments before it notes any of
-  them, so that one kernel can read and write the same slice.
+  them, so that one kernel can read and write the same slice. Boundaries between which nothing
+  differs any more are removed (`Dependencies::join`), but only after all of its arguments were
+  noted. With those left by 16,000 copies of slices, as many commands on the whole buffer took 0.6 s
+  to schedule.
 
 A `Plan` stays on one queue, so that its scratch memory can be used again. Each submission still
 gets its own fence, sees the latest uploads, and is encoded anew by the backend.
@@ -238,9 +244,16 @@ gets its own fence, sees the latest uploads, and is encoded anew by the backend.
 
 `Buffer::write` and `read` copy directly only while no queue of the device has work (`Activity`).
 Otherwise the device copies, in order with its work. What is submitted while the host copies waits
-only if it uses the same memory. A lock on all queues stopped the picture for a tenth of a second
-while 2 GiB were loaded. The host never waits for those who submit, which can take long where a
-queue is full.
+only if it uses the same bytes, and one of both writes. A lock on all queues stopped the picture for
+a tenth of a second while 2 GiB were loaded. The host never waits for those who submit, which can
+take long where a queue is full.
+
+Who has to wait for the host does so before the turn (`Queue::turn_for`). During the turn, everyone
+else would wait, too: a submission that had nothing to do with a copy of 1 GiB took 30 ms instead of
+0.1 when another one that used the buffer came first. Copies that only read overlap in time, so
+there may be one at any moment. While somebody waits for a memory (`Waiter`), the host therefore
+starts no more copies of it and leaves them to the device. Without that, eight threads that read a
+buffer all the time kept a submission waiting for ever.
 
 Large copies go in pieces of 4 MiB. One buffer of the host's as large as the copy would need as much
 memory again, and most of the time went into the system making new pages. The device copies one
@@ -291,9 +304,13 @@ rounded up to one of eight steps between two powers of two, which wastes a ninth
 scratch memory are kept by default: making memory costs a tenth of a millisecond on GPUs, which is
 nothing beside work that needs that much.
 
-If an allocation fails, `Device::with_room` lets go of the pools and of what finished work held, and
-tries once more. It does not wait for running work: a program may prefer the error to a pause of any
-length.
+When there is too much, the oldest memory goes, also if it is in use. To keep that and let go of
+what is free was considered: a plan has its scratch memory for as long as it exists, and a few of
+them would leave no room for anyone else's.
+
+If an allocation fails, `Device::with_room` lets go of the pools, of what finished work held and of
+what the backend keeps (`Backend::make_room`), and tries once more. It does not wait for running
+work: a program may prefer the error to a pause of any length.
 
 ### Compiled kernels are kept up to a number
 

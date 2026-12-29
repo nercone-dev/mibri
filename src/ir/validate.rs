@@ -12,6 +12,8 @@ use super::*;
 pub struct Validator<'a> {
     kernel: &'a Kernel,
     visible: Vec<bool>,
+    /// The values that were assigned so far, also those that cannot be seen any more.
+    assigned: Vec<bool>,
     /// The operands of the current statement; kept for its memory.
     operands: Vec<ValueID>,
 }
@@ -27,7 +29,8 @@ impl<'a> Validator<'a> {
         if kernel.locals.iter().any(|l| l.length == Some(0)) {
             return Err(format!("{}: a private array has no elements", kernel.name));
         }
-        let mut validator = Self { kernel, visible: vec![false; kernel.values.len()], operands: Vec::new() };
+        let (visible, assigned) = (vec![false; kernel.values.len()], vec![false; kernel.values.len()]);
+        let mut validator = Self { kernel, visible, assigned, operands: Vec::new() };
         let checked = validator.interface().and_then(|()| validator.block(&kernel.body, false));
         checked.map_err(|e| format!("{}: {e}", kernel.name))
     }
@@ -78,9 +81,10 @@ impl<'a> Validator<'a> {
     }
 
     fn define(&mut self, id: ValueID, defined: &mut Vec<u32>) -> Result<(), String> {
-        match self.visible.get_mut(id.0 as usize) {
-            Some(visible) if !*visible => {
-                *visible = true;
+        match self.assigned.get_mut(id.0 as usize) {
+            Some(assigned) if !*assigned => {
+                *assigned = true;
+                self.visible[id.0 as usize] = true;
                 defined.push(id.0);
                 Ok(())
             }
@@ -156,6 +160,11 @@ impl<'a> Validator<'a> {
         let stage = self.kernel.stage;
         let message = match statement {
             Statement::Discard if stage != Stage::Fragment => "only a fragment shader can discard",
+            Statement::Let(_, Op::Unary(UnaryOp::DerivativeX | UnaryOp::DerivativeY, _))
+                if stage != Stage::Fragment =>
+            {
+                "only a fragment shader has pixels beside it"
+            }
             _ if stage == Stage::Compute => return Ok(()),
             Statement::Let(_, Op::Atomic { .. } | Op::CompareExchange { .. }) => "shaders cannot use atomic operations",
             Statement::Let(_, op) if op.is_collective() => "shaders have no workgroup, no subgroup and no global index",

@@ -63,7 +63,7 @@ pub(crate) struct Divider {
 
 impl Divider {
     /// Loops with a known number of rounds below this stay whole.
-    const FEW_ROUNDS: u64 = 8;
+    const FEW_ROUNDS: i128 = 8;
     /// Statements that every kernel may grow by.
     const ROOM: usize = 400;
     /// Statements that a kernel for a processor may grow by in addition, for each that it has.
@@ -174,8 +174,8 @@ impl Divider {
             // The loops around the one through the invocations go through the rows of a workgroup.
             self.form.is_some()
         } else {
-            let [start, end] = this.ends.map(|id| self.values.constant_of(id).map(|c| c.bits));
-            !matches!((start, end), (Some(start), Some(end)) if end.saturating_sub(start) < Self::FEW_ROUNDS)
+            let [start, end] = this.ends.map(|id| self.values.constant_of(id).and_then(Constant::as_integer));
+            !matches!((start, end), (Some(start), Some(end)) if end - start < Self::FEW_ROUNDS)
         };
         let [start, end] = this.ends;
         is_worth_it
@@ -191,17 +191,40 @@ impl Divider {
         self.room -= Self::size(this.body) * 3;
         let [start, end] = this.ends;
         let parts = middle.parts(&mut self.values, this, self.lanes, out);
-        if parts.start != start {
-            let (index, body) = self.copy_loop(this, None);
+        if parts.has_before {
+            let (index, mut body) = self.copy_loop(this, None);
+            if is_through_invocations {
+                self.rename_variables(&mut body);
+            }
             out.push(Statement::For { index, start, end: parts.start, body });
         }
-        let (index, body) = self.copy_loop(this, Some(middle));
+        let (index, mut body) = self.copy_loop(this, Some(middle));
         if is_through_invocations {
+            self.rename_variables(&mut body);
             self.form = Some(Form::of(&self.values, &Loop::new(index, [parts.start, parts.end], &body)));
         }
         let body = self.block(body);
         out.push(Statement::For { index, start: parts.start, end: parts.end, body });
         out.push(Statement::For { index: this.index, start: parts.rest, end, body: this.body.clone() });
+    }
+
+    /// Gives an invocation variables of its own, which it always writes before it reads them. With
+    /// those of the loop it is a copy of, what is known about one would have to hold for both.
+    fn rename_variables(&mut self, body: &mut Block) {
+        fn rename(block: &mut Block, names: &mut HashMap<LocalID, LocalID>, locals: &mut Vec<Local>) {
+            for statement in block {
+                if let Statement::StoreLocal { id, index: None, .. }
+                | Statement::Let(_, Op::LoadLocal { id, index: None }) = statement
+                {
+                    *id = *names.entry(*id).or_insert_with(|| {
+                        locals.push(locals[id.0 as usize]);
+                        LocalID(locals.len() as u32 - 1)
+                    });
+                }
+                statement.blocks_mut().into_iter().flatten().for_each(|block| rename(block, names, locals));
+            }
+        }
+        rename(body, &mut HashMap::new(), &mut self.locals);
     }
 
     /// The number and body of a loop for another one, with new values, as each is computed only

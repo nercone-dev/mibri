@@ -6,7 +6,7 @@ use super::jit::JITCode;
 use super::machine::MachineKernel;
 use crate::device::{BackendKind, Engine};
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Statement};
+use crate::ir::{Kernel, Stage, Statement};
 
 /// What a run of the code gets: a subgroup of a workgroup.
 // (Compiled kernels of `jit` find the fields by their offsets.)
@@ -31,7 +31,8 @@ pub struct Frame {
 enum Code {
     Precompiled(ProcessorCode),
     JIT(Box<JITCode>),
-    Interpreted(Interpreter),
+    /// And whether it goes through a row of workgroups in one run.
+    Interpreted(Interpreter, bool),
 }
 
 /// A kernel that the processor can run.
@@ -76,13 +77,25 @@ impl ProcessorProgram {
     /// Prepares a kernel to be interpreted, with subgroups of one of
     /// [`LANES`](Self::LANES).
     pub fn interpreted(kernel: &Kernel, lanes: u32) -> Result<Self> {
-        Self::prepared(kernel, lanes, || Interpreter::compile(kernel, lanes).map(Code::Interpreted))
+        // A step costs the same for few lanes as for all, so all get work where nobody can tell how
+        // many there are. (Beside machine code a device has subgroups for that.)
+        let asked = lanes;
+        let lanes = if kernel.is_independent() { Interpreter::LANES as u32 } else { asked };
+        Self::prepared(kernel, lanes, || {
+            Self::check(kernel, asked)?;
+            let joined = MachineKernel::of_small_groups(kernel, lanes);
+            let code = Interpreter::compile(joined.as_ref().unwrap_or(kernel), lanes)?;
+            Ok(Code::Interpreted(code, joined.is_some()))
+        })
     }
 
     /// Refuses what no engine runs.
     pub(super) fn check(kernel: &Kernel, lanes: u32) -> std::result::Result<(), String> {
         if !Self::LANES.contains(&lanes) {
             return Err(format!("a subgroup cannot have {lanes} lanes"));
+        }
+        if kernel.stage != Stage::Compute {
+            return Err("shaders are parts of kernels for processors".to_owned());
         }
         let is_foreign =
             |s: &Statement| matches!(s, Statement::Texture(..) | Statement::StoreTexture { .. } | Statement::Discard);
@@ -111,16 +124,16 @@ impl ProcessorProgram {
         let context_size = match &code {
             Code::Precompiled(code) => code.context_size(),
             Code::JIT(code) => code.context_size(),
-            Code::Interpreted(code) => code.context_size(),
+            Code::Interpreted(code, _) => code.context_size(),
         };
         let stack = match code {
             Code::Precompiled(code) => code.stack(),
-            Code::JIT(_) | Code::Interpreted(_) => Self::USUAL_STACK,
+            Code::JIT(_) | Code::Interpreted(..) => Self::USUAL_STACK,
         };
         let joins_groups = match &code {
             Code::Precompiled(_) => MachineKernel::joins_groups(kernel),
             Code::JIT(code) => code.joins_groups(),
-            Code::Interpreted(_) => false,
+            Code::Interpreted(_, joins_groups) => *joins_groups,
         };
         Self {
             code,
@@ -138,7 +151,7 @@ impl ProcessorProgram {
         match self.code {
             Code::Precompiled(_) => Engine::Precompiled,
             Code::JIT(_) => Engine::JIT,
-            Code::Interpreted(_) => Engine::Interpreter,
+            Code::Interpreted(..) => Engine::Interpreter,
         }
     }
 
@@ -177,7 +190,7 @@ impl ProcessorProgram {
     // quarter slower on x86-64, as if by the places of what is on the stack.)
     #[inline(never)]
     pub unsafe fn prepare(&self, mut frame: Frame) {
-        let Code::Interpreted(code) = &self.code else { return };
+        let Code::Interpreted(code, _) = &self.code else { return };
         let contexts = frame.context;
         for subgroup in 0..self.subgroups {
             frame.subgroup = subgroup;
@@ -215,7 +228,7 @@ impl ProcessorProgram {
                     match &self.code {
                         Code::Precompiled(code) => code.run(&frame, state),
                         Code::JIT(code) => code.run(&frame, state),
-                        Code::Interpreted(code) => code.run(&frame, state),
+                        Code::Interpreted(code, _) => code.run(&frame, state),
                     }
                 };
                 if *next.get_or_insert(stop) != stop {

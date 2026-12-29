@@ -114,9 +114,10 @@ differs in two details:
 ## How many kernels are kept
 
 A device keeps the kernels it compiled, up to `DeviceOptions::kept_programs`, and as many pairs of
-shaders. Beyond that, it drops the one that has been unused the longest, and compiles it again if it
-is needed. Only programs that keep making new kernels get there, for example with a `#[constant]`
-that takes many values.
+shaders. (On GPUs, kernels with small workgroups that also run with `Dispatch::Indirect` are
+compiled in two ways, and as many of each are kept.) Beyond that, it drops the one that has been
+unused the longest, and compiles it again if it is needed. Only programs that keep making new
+kernels get there, for example with a `#[constant]` that takes many values.
 
 ## Keeping compiled kernels for the next run
 

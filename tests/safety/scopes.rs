@@ -162,3 +162,98 @@ fn caught_panics_in_branches_are_errors() {
     });
     assert!(invocation.build(device.backend().target()).is_err());
 }
+
+/// A value says what type it has only as long as nobody claims another one. A store of it must not
+/// reach what lies behind its element.
+#[test]
+fn values_do_not_change_their_type() {
+    Devices::each(|device| {
+        let whole = device.buffer_from(&[0x5au8; 24]).unwrap();
+        let first = |kept: Arc<Mutex<Option<Expr<u8>>>>| {
+            let own: Buffer<u8> = whole.slice(..8);
+            let mut first = Invocation::new(Stage::Compute, "first", "tests/safety/scopes.rs, small");
+            first.buffer(&own, Access::ReadWrite);
+            first.body(move || {
+                let value = View::<u8>::parameter(Access::ReadWrite).at(0u32).get();
+                *kept.lock().unwrap() = Some(value);
+            });
+            device.run(first, 1).unwrap();
+        };
+        let kept = Arc::new(Mutex::new(None));
+        first(kept.clone());
+        let claimed = |value: Expr<u64>| Expr::<u8>::new(value.id());
+        let carried = move |value: Expr<u64>| {
+            // (The number of the value from the other kernel, if it is there, is that of a large one here.)
+            let small: Expr<u8> = kept.lock().unwrap().unwrap();
+            if small.id().0 <= value.id().0 { small } else { Expr::new(value.id()) }
+        };
+        let bodies: [Box<dyn Fn(Expr<u64>) -> Expr<u8> + Send + Sync>; 2] = [Box::new(claimed), Box::new(carried)];
+        for (number, body) in bodies.into_iter().enumerate() {
+            let location: &'static str = ["claimed", "carried"][number];
+            let mut second = Invocation::new(Stage::Compute, "second", location);
+            second.buffer(&whole.slice(..8), Access::ReadWrite);
+            second.body(move || {
+                let out = View::<u8>::parameter(Access::ReadWrite);
+                let mut large = Global::id().x().cast::<u64>() + 0x1122_3344_5566_7788;
+                for _ in 0..40 {
+                    large = large * 3u64 + 1u64;
+                }
+                out.at(7u32).set(body(large));
+            });
+            assert!(matches!(device.run(second, 1), Err(Error::Kernel(_))), "{location}");
+        }
+        assert_eq!(whole.read().unwrap(), [0x5a; 24]);
+    });
+}
+
+/// The same for tiles, which a kernel may not even have.
+#[test]
+fn tiles_do_not_leave_their_kernel() {
+    Devices::each(|device| {
+        let Some(shape) = device.backend().target().tiles.first().copied() else { return };
+        if shape.accumulator != Scalar::F32 || shape.a != Scalar::F32 {
+            return;
+        }
+        let kept = Arc::new(Mutex::new(None));
+        let run = |location: &'static str, body: Box<dyn Fn() + Send + Sync>| {
+            let mut invocation = Invocation::new(Stage::Compute, "tiles", location);
+            invocation.workgroup(device.info().subgroup_size);
+            invocation.body(move || {
+                let _ = Subgroup::size();
+                body();
+            });
+            invocation.build(device.backend().target())
+        };
+        let keep = kept.clone();
+        run(
+            "makes tiles",
+            Box::new(move || {
+                let tiles = (Tile::<f32>::accumulator(shape), Tile::<f32>::a(shape), Tile::<f32>::b(shape));
+                *keep.lock().unwrap() = Some(tiles);
+            }),
+        )
+        .unwrap();
+        let error = run(
+            "has none",
+            Box::new(move || {
+                let (sum, a, b) = kept.lock().unwrap().unwrap();
+                sum.add_product(a, b);
+            }),
+        );
+        assert!(matches!(error, Err(Error::Kernel(_))), "{error:?}");
+    });
+}
+
+/// Only pixels have others beside them.
+#[test]
+fn a_vertex_has_no_derivatives() {
+    let device = &Devices::all()[0];
+    let shader = sloped();
+    assert!(matches!(shader.build(device.backend().target()), Err(Error::Kernel(_))));
+}
+
+#[vertex]
+fn sloped() -> Float4 {
+    let slope = (Vertex::index() as f32).unary(UnaryOp::DerivativeX);
+    float4(slope, slope, 0.0, 1.0)
+}

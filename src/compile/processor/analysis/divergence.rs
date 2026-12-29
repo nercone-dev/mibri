@@ -30,6 +30,12 @@ pub struct Divergence<'a> {
     whole_stores: HashSet<StatementKey>,
     /// The kernel and the loops around the statement being looked at.
     around: Vec<Enclosing>,
+    /// How many branches and loops around that statement only some lanes may be in.
+    splits: u32,
+    /// Variables that live in one block, see [`homes`](Self::homes).
+    homes: HashMap<StatementKey, Vec<LocalID>>,
+    /// The `splits` around the home of each variable, or none if it has no home.
+    splits_around_home: Vec<u32>,
 }
 
 /// A loop or, at the bottom, the kernel around a statement.
@@ -51,6 +57,9 @@ impl<'a> Divergence<'a> {
             divergent_return: false,
             whole_stores: HashSet::new(),
             around: vec![Enclosing { key: StatementKey::KERNEL, is_split: false }],
+            splits: 0,
+            homes: Self::homes(&kernel.body),
+            splits_around_home: vec![0; kernel.locals.len()],
         };
         // Everything is uniform until shown otherwise; what is shown for one
         // statement may matter for those before it.
@@ -61,10 +70,17 @@ impl<'a> Divergence<'a> {
                 break;
             }
         }
-        let mut accesses = HashMap::new();
-        Self::count_accesses(&kernel.body, &mut accesses);
-        divergence.find_whole_stores(&kernel.body, &accesses);
+        divergence.find_whole_stores(&kernel.body);
         divergence
+    }
+
+    /// Variables that only live in one block, which writes them first, by the first statement of
+    /// that block. Lanes that are not in the block cannot see what they hold.
+    pub fn homes(body: &Block) -> HashMap<StatementKey, Vec<LocalID>> {
+        let (mut all, mut homes) = (HashMap::new(), HashMap::new());
+        Self::count_accesses(body, &mut all);
+        Self::find_homes(body, &all, &mut homes);
+        homes
     }
 
     pub fn shape(&self, value: ValueID) -> Shape {
@@ -117,6 +133,9 @@ impl<'a> Divergence<'a> {
     }
 
     fn block(&mut self, block: &Block) {
+        if let Some(own) = block.first().and_then(|first| self.homes.get(&StatementKey::of(first))) {
+            own.iter().for_each(|id| self.splits_around_home[id.0 as usize] = self.splits);
+        }
         for statement in block {
             self.statement(statement);
         }
@@ -126,7 +145,8 @@ impl<'a> Divergence<'a> {
         match statement {
             Statement::Let(id, op) => self.shapes[id.0 as usize] = self.shape_of(*id, op),
             Statement::StoreLocal { id, index: None, value } => {
-                let is_split = self.around.iter().any(|a| a.is_split || self.divergent_loops.contains(&a.key));
+                // (Who is not in the home of the variable does not see that others change it.)
+                let is_split = self.splits > self.splits_around_home[id.0 as usize];
                 self.varying_locals[id.0 as usize] |= is_split || !self.is_uniform(*value);
             }
             Statement::If { condition, then, otherwise } => {
@@ -160,7 +180,9 @@ impl<'a> Divergence<'a> {
         let innermost = self.around.len() - 1;
         let before = self.around[innermost].is_split;
         self.around[innermost].is_split |= is_split;
+        self.splits += is_split as u32;
         body(self);
+        self.splits -= is_split as u32;
         self.around[innermost].is_split = before;
     }
 
@@ -276,10 +298,9 @@ impl<'a> Divergence<'a> {
         }
     }
 
-    /// Finds variables that only live in one block, which writes them first:
-    /// lanes that are not in the block cannot see what they hold.
-    fn find_whole_stores(&mut self, block: &Block, all: &HashMap<LocalID, u32>) {
-        let mut own = HashSet::new();
+    fn find_homes(block: &Block, all: &HashMap<LocalID, u32>, homes: &mut HashMap<StatementKey, Vec<LocalID>>) {
+        let Some(first) = block.first() else { return };
+        let mut own = Vec::new();
         let mut counts = HashMap::new();
         Self::count_accesses(block, &mut counts);
         let mut seen = HashMap::new();
@@ -288,15 +309,26 @@ impl<'a> Divergence<'a> {
                 && !seen.contains_key(id)
                 && counts.get(id) == all.get(id)
             {
-                own.insert(*id);
+                own.push(*id);
             }
             Self::count_accesses(std::slice::from_ref(statement), &mut seen);
         }
         if !own.is_empty() {
+            homes.insert(StatementKey::of(first), own);
+        }
+        for statement in block {
+            statement.blocks().into_iter().flatten().for_each(|block| Self::find_homes(block, all, homes));
+        }
+    }
+
+    /// Finds the writes that need not keep anything for lanes that are not active.
+    fn find_whole_stores(&mut self, block: &Block) {
+        let own = block.first().and_then(|first| self.homes.get(&StatementKey::of(first)));
+        if let Some(own) = own.map(|own| own.iter().copied().collect()) {
             self.mark_whole_stores(block, &own);
         }
         for statement in block {
-            statement.blocks().into_iter().flatten().for_each(|block| self.find_whole_stores(block, all));
+            statement.blocks().into_iter().flatten().for_each(|block| self.find_whole_stores(block));
         }
     }
 

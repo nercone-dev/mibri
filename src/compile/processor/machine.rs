@@ -32,6 +32,9 @@ impl MachineKernel {
     /// them until the first one is done.
     const LANES_FOR_CHAINS: u32 = 16;
 
+    /// Lanes of the shortest row, one vector of words.
+    const LEAST_LANES: u32 = 4;
+
     /// Bytes at the start of each context that nobody reads. Lanes that must not write to
     /// memory write there, as they read from [`Zeros`].
     pub(super) const SINK: u32 = 64;
@@ -46,8 +49,10 @@ impl MachineKernel {
         let is_plain = form == Form::Plain || kernel.workgroup[0] == 1;
         // Compilers know no products of four bytes that they could make of plain code.
         let has_products = single.uses(&|op| matches!(op, Op::Dot4 { .. }));
+        // (Everything else in the kernel gets a single lane then. A compiler that finds vectors has
+        // no other way for these products.)
         if is_plain
-            && (!finds_vectors || has_products)
+            && (if finds_vectors { has_products } else { SumVectorizer::is_worth_it(kernel) })
             && let Some(kernel) = SumVectorizer::run(&single)
         {
             return Self { kernel, lanes: SumVectorizer::LANES };
@@ -57,7 +62,17 @@ impl MachineKernel {
         }
         // Nobody sees how many lanes there are.
         let lanes = if form == Form::Chains { lanes.max(Self::LANES_FOR_CHAINS) } else { lanes };
-        Self { kernel: Self::divide(Joiner::join(kernel, lanes, 1), lanes, true).0, lanes }
+        // A workgroup of one invocation is one that keeps a processor busy: lanes do not share it,
+        // and there are as few as a row can have.
+        let (sharing, lanes) = if kernel.workgroup[0] == 1 { (1, Self::LEAST_LANES) } else { (lanes, lanes) };
+        Self { kernel: Self::divide(Joiner::join(kernel, sharing, 1), lanes, true).0, lanes }
+    }
+
+    /// A kernel for the interpreter whose lanes go through all invocations of a row of
+    /// workgroups, if one of these alone would leave half of the lanes or more without work.
+    pub(super) fn of_small_groups(kernel: &Kernel, lanes: u32) -> Option<Kernel> {
+        let is_small = kernel.workgroup.iter().product::<u32>() <= lanes / 2;
+        (is_small && Self::joins_groups(kernel)).then(|| Joiner::join(kernel, lanes, 1))
     }
 
     /// Whether one run goes through all workgroups of a row: no invocation can tell which

@@ -165,7 +165,7 @@ impl<'a> Description<'a> {
             name: base.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             kind,
             memory: self.memory(),
-            unified_memory: kind != DeviceKind::Discrete,
+            unified_memory: self.is_unified(),
             subgroup_size: subgroups.lanes,
             max_workgroup_invocations: limits
                 .max_compute_work_group_invocations
@@ -179,6 +179,28 @@ impl<'a> Description<'a> {
             float32_filter: TextureFormat::ALL.iter().filter(|format| format.is_float32()).all(|f| self.filters(*f)),
             indirect_draws: has(core.draw_indirect_first_instance),
         }
+    }
+
+    /// Whether the host reaches the memory of the device, and copies gain nothing.
+    fn is_unified(&self) -> bool {
+        const BOTH: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+            vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
+                | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+                | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+        );
+        // SAFETY: the device is one of the instance.
+        let memory = unsafe { self.instance.instance.get_physical_device_memory_properties(self.device) };
+        let is_reached = memory.memory_types_as_slice().iter().any(|kind| kind.property_flags.contains(BOTH));
+        is_reached
+            && match self.properties.core.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => false,
+                vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU => true,
+                // A graphics card may be behind it. That has memory of its own beside the host's.
+                _ => {
+                    let is_own = |heap: &vk::MemoryHeap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                    memory.memory_heaps_as_slice().iter().all(is_own)
+                }
+            }
     }
 
     /// Bytes of the device's own memory.

@@ -81,6 +81,7 @@ type AtomicRow = unsafe fn(Registers, &RowAddress, to: Slot, mask: Slot, operand
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FrameRow {
     GroupID(u8),
+    GroupsInRow,
     GroupCount(u8),
     SubgroupID,
     /// 0, 1, 2, ...
@@ -321,6 +322,7 @@ impl Interpreter {
         unsafe {
             match row {
                 FrameRow::GroupID(axis) => *registers.row_mut(to) = all(frame.group[axis as usize]),
+                FrameRow::GroupsInRow => *registers.row_mut(to) = all(frame.groups),
                 FrameRow::GroupCount(axis) => *registers.row_mut(to) = all(frame.count[axis as usize]),
                 FrameRow::SubgroupID => *registers.row_mut(to) = all(frame.subgroup),
                 FrameRow::Lane => *registers.row_mut(to) = std::array::from_fn(|lane| lane as u32),

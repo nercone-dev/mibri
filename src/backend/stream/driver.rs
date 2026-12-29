@@ -4,7 +4,8 @@ use crate::device::BackendKind;
 use crate::error::{Error, Result};
 use crate::system::Library;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::sync::RwLock;
+use std::ops::Range;
+use std::sync::{Mutex, RwLock};
 
 /// Declares the functions of a driver and what each vendor calls them.
 macro_rules! stream_functions {
@@ -89,6 +90,9 @@ pub struct StreamDriver {
     /// Devices that work no more, and why. Neither driver takes that back while the
     /// process lives.
     pub(super) lost: RwLock<Vec<(c_int, Error)>>,
+    /// Memory of the host that is imported now, from one address to another. The drivers take the
+    /// same only once for the whole process, and not every version of HIP says so.
+    pub(super) imported: Mutex<Vec<Range<usize>>>,
 }
 
 impl StreamDriver {
@@ -133,7 +137,7 @@ impl StreamDriver {
         };
         // SAFETY: the library is the driver of this kind and never unloaded.
         let functions = unsafe { StreamFunctions::load(&library, kind) }.map_err(missing)?;
-        let driver = Self { kind, library, functions, vendor, lost: RwLock::default() };
+        let driver = Self { kind, library, functions, vendor, lost: RwLock::default(), imported: Mutex::default() };
         // SAFETY: zero is the only flag there is.
         driver.check(unsafe { (driver.functions.initialize)(0) })?;
         Ok(driver)

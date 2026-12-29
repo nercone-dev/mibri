@@ -26,15 +26,14 @@ impl Event {
     /// How long a driver may fail to answer before the device counts as lost.
     const PATIENCE: Duration = Duration::from_secs(10);
 
-    /// Marks what is the end of a stream now.
-    pub(super) fn at_end(device: StreamDevice, stream: *mut c_void) -> Result<Self> {
-        let event = Self::new(device)?;
+    /// Marks what is the end of a stream now. Nobody asks for the event before.
+    pub(super) fn record(&self, stream: *mut c_void) -> Result<()> {
         // SAFETY: the event and the stream exist.
-        device.check(unsafe { (device.functions()?.record_event)(event.event, stream) })?;
-        Ok(event)
+        self.device.check(unsafe { (self.device.functions()?.record_event)(self.event, stream) })
     }
 
-    fn new(device: StreamDevice) -> Result<Self> {
+    /// An event that marks nothing yet.
+    pub(super) fn new(device: StreamDevice) -> Result<Self> {
         const DISABLE_TIMING: c_uint = 2;
         let mut event = null_mut();
         // SAFETY: writes one pointer.

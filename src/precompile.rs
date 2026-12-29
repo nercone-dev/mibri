@@ -23,6 +23,7 @@ pub use format::Format;
 pub use profile::Profile;
 
 use crate::compile::processor::{Instructions, ProcessorCode};
+use crate::device::BackendKind;
 use std::fmt;
 
 /// Code of one kernel for one format.
@@ -30,8 +31,8 @@ use std::fmt;
 pub enum PrecompiledCode {
     /// A function of the program.
     Processor(ProcessorCode),
-    /// What the driver takes.
-    Bytes(&'static [u8]),
+    /// What the driver of a GPU takes through this backend.
+    Bytes(BackendKind, &'static [u8]),
 }
 
 /// A kernel in a program.

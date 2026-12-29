@@ -1,7 +1,7 @@
 //! How a device is opened.
 
-use crate::device::{Engines, FileCache};
-use crate::precompile::Precompiled;
+use crate::device::{BackendKind, Engines, FileCache};
+use crate::precompile::{Precompiled, PrecompiledCode};
 
 /// How a device is opened.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,9 +59,11 @@ pub struct DeviceOptions {
 }
 
 impl DeviceOptions {
-    /// Whether the driver of a GPU can get the code of any kernel.
-    pub(crate) fn gives_code(&self) -> bool {
-        self.engines.jit || (self.engines.precompiled && !self.precompiled.is_empty())
+    /// Whether the driver of a GPU can get the code of any kernel through this backend.
+    pub(crate) fn gives_code(&self, backend: BackendKind) -> bool {
+        let is_for = |code: &PrecompiledCode| matches!(code, PrecompiledCode::Bytes(of, _) if *of == backend);
+        let mut kernels = self.precompiled.iter().flat_map(|precompiled| precompiled.kernels());
+        self.engines.jit || (self.engines.precompiled && kernels.any(|kernel| is_for(&kernel.code)))
     }
 
     /// The threads that the CPU backend uses if nobody says: one for each core,

@@ -115,12 +115,11 @@ impl Writer<'_> {
     fn builtin(&mut self, builtin: Builtin) -> Option<Slot> {
         let size = self.kernel.workgroup;
         let row = match builtin {
-            Builtin::GroupID(_) => return None,
+            Builtin::GroupID(_) | Builtin::GroupsInRow => return None,
             Builtin::SubgroupSize => return Some(self.number(4, self.lanes as u64)),
             Builtin::SubgroupCount => {
                 return Some(self.number(4, size.iter().product::<u32>().div_ceil(self.lanes) as u64));
             }
-            Builtin::GroupsInRow => return Some(self.number(4, 1)),
             Builtin::GroupCount(axis) => FrameRow::GroupCount(axis),
             Builtin::SubgroupID => FrameRow::SubgroupID,
             Builtin::Lane => FrameRow::Lane,
@@ -178,6 +177,7 @@ impl Writer<'_> {
             Op::Builtin(Builtin::GroupID(axis)) => {
                 self.steps.push(Step::ReadFrame { to, row: FrameRow::GroupID(*axis) });
             }
+            Op::Builtin(Builtin::GroupsInRow) => self.steps.push(Step::ReadFrame { to, row: FrameRow::GroupsInRow }),
             Op::Argument(offset) => {
                 let address = self.argument(*offset);
                 self.load(to, scalar, address);

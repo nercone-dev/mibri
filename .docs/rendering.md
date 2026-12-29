@@ -72,6 +72,11 @@ square of pixels, which gives derivatives.
   so the dispatch is indirect. That is free on a processor. CUDA and HIP have no such dispatch, and
   would have to wait for every draw; there all tiles look at their masks.
 
+- **What is beyond a plane as a whole is left out** (`Pipeline::is_visible`), whatever the signs of
+  its w are. The bounds of a triangle with a corner behind the eye are not known, so it is marked in
+  all tiles. Ground around the viewer has many of these behind and beside the view: with 720,000
+  triangles a picture took 72 ms on an M5, and 12 like this.
+
 ### Edges
 
 - **Homogeneous edge functions instead of clipping.** Triangles that cross the plane w = 0 need no
@@ -89,7 +94,10 @@ square of pixels, which gives derivatives.
   changes no digit, so the promises about shared edges hold.
 - **Depth and varyings are measured from one corner.** As weighted sums of all three, a flat
   triangle had depths that differed in the last digit, and a layer drawn over another one at the
-  same depth lost a quarter of its pixels.
+  same depth lost a quarter of its pixels. The depth of the corner is held to 0 to 1
+  (`Triangle::new`): that of one just before the eye can be 10^5, which left no digits for the rest.
+- **Near and far are asked before the division** (`Triangle::is_between_planes`). A quotient that is
+  rounded to 1.0000001 took pixels from edges that lie on the plane.
 - **Squares that are not hit get the values of a corner** (`Pipeline::bounded`). A subgroup runs the
   shader for all of its squares of four pixels if one is hit. Beside a triangle that reaches to the
   horizon, interpolated values grow without a limit. A loop that counts up to one of them ran for a

@@ -212,7 +212,7 @@ pub struct Performance;
 /// ```
 ///
 /// Floats have few atomic operations.
-/// ```compile_fail,E0277
+/// ```compile_fail,E0599
 /// use mibri::prelude::*;
 /// #[kernel]
 /// fn wrong(values: &mut [f32]) {

@@ -7,6 +7,7 @@ use crate::backend::Allocation;
 use crate::buffer::MemoryLocation;
 use crate::device::BackendKind;
 use crate::error::{Error, Result};
+use crate::system::Lock;
 use std::any::Any;
 use std::ffi::{c_int, c_uint};
 use std::ptr::{NonNull, null_mut};
@@ -90,6 +91,13 @@ impl StreamAllocation {
         let functions = device.functions()?;
         let host = pointer.as_ptr().cast();
         let mut address = 0;
+        let (start, bytes) = (pointer.addr().get(), size as usize);
+        // (Locked until the end, as another thread may be about to import the same.)
+        let mut imported = Lock::get(&device.driver.imported);
+        if imported.iter().any(|other| other.start < start + bytes && start < other.end) {
+            let message = format!("{} takes the same memory only once at a time", device.driver.kind);
+            return Err(Error::Invalid(message));
+        }
         // SAFETY: the memory is valid as the caller says.
         unsafe {
             let register = |flags: c_uint| device.check((functions.register_host)(host, size as usize, flags));
@@ -106,6 +114,7 @@ impl StreamAllocation {
                 return Err(error);
             }
         }
+        imported.push(start..start + bytes);
         let (mapped, location) = (Some(pointer), MemoryLocation::HostRead);
         Ok(Self { device, reclaimer: None, address, mapped, size, room: size, location })
     }
@@ -143,11 +152,13 @@ impl Drop for StreamAllocation {
             }
             // At once: its owner may free it as soon as this returns.
             None => {
+                let mut imported = Lock::get(&self.device.driver.imported);
                 if let Ok(functions) = self.device.functions() {
                     // SAFETY: this is the only owner, and the frontend dropped
                     // it after all work that uses it.
                     unsafe { (functions.unregister_host)(host) };
                 }
+                imported.retain(|range| range.start != host.addr());
             }
         }
     }

@@ -9,6 +9,8 @@ pub(super) struct Generator {
     visible: Vec<usize>,
     /// Steps that may still be made.
     left: u32,
+    /// The variables that live in one of the blocks around the next step.
+    scoped: Vec<usize>,
 }
 
 impl Generator {
@@ -17,7 +19,13 @@ impl Generator {
     pub(super) fn program(seed: u64, is_collective: bool, is_processor: bool) -> Program {
         const WHOLE: [[u32; 3]; 4] = [[64, 1, 1], [8, 8, 1], [16, 2, 2], [32, 4, 1]];
         const ANY: [[u32; 3]; 6] = [[64, 1, 1], [1, 1, 1], [13, 1, 1], [40, 1, 1], [4, 2, 3], [1, 1, 9]];
-        let mut own = Self { random: Random::new(seed), program: Program::default(), visible: Vec::new(), left: 0 };
+        let mut own = Self {
+            random: Random::new(seed),
+            program: Program::default(),
+            visible: Vec::new(),
+            left: 0,
+            scoped: Vec::new(),
+        };
         let workgroup = if is_collective && !is_processor { own.pick(&WHOLE) } else { own.pick(&ANY) };
         let groups = own.pick(&[[1, 1, 1], [3, 1, 1], [2, 2, 1], [1, 2, 2]]);
         let missing = workgroup.map(|length| if is_collective { 0 } else { own.below(length) });
@@ -96,6 +104,11 @@ impl Generator {
     /// Where values of the type can be, and the end of an index: that of the place, a little more,
     /// or none.
     fn place(&mut self, scalar: Scalar) -> (Place, u32) {
+        let scoped: Vec<_> =
+            self.scoped.iter().copied().filter(|local| self.program.locals[*local].scalar == scalar).collect();
+        if !scoped.is_empty() && self.below(4) != 0 {
+            return (Place::Local(self.pick(&scoped)), 1);
+        }
         let locals = (0..13).filter(|local| self.program.locals[*local].scalar == scalar).map(Place::Local);
         let mut places: Vec<_> = locals.collect();
         if scalar != Scalar::Bool {
@@ -116,6 +129,10 @@ impl Generator {
         let mut steps = Vec::new();
         for _ in 0..count.min(self.left) {
             self.left = self.left.saturating_sub(1);
+            if !self.scoped.is_empty() && self.below(5) < 2 {
+                self.change_scoped(&mut steps);
+                continue;
+            }
             let step = match self.below(10) {
                 0..=2 if together => self.share(&mut steps, depth),
                 3 | 4 if depth > 0 => self.branch(&mut steps, depth, in_loop),
@@ -225,10 +242,48 @@ impl Generator {
         }
     }
 
+    /// Changes a variable of a block around this step, as counters and sums are.
+    fn change_scoped(&mut self, steps: &mut Vec<Step>) {
+        let scoped = self.scoped.clone();
+        let place = Place::Local(self.pick(&scoped));
+        let Place::Local(local) = place else { return };
+        let scalar = self.program.locals[local].scalar;
+        let zero = self.known(Scalar::U32);
+        let old = self.add(steps, scalar, Function::Read(place, 1), &[zero]);
+        let other = self.known(scalar);
+        let op = if scalar == Scalar::Bool { BinaryOp::Xor } else { BinaryOp::Add };
+        let new = self.add(steps, scalar, Function::Binary(op), &[old, other]);
+        steps.push(Step::Write(place, 1, zero, new));
+    }
+
+    /// Declares variables that only live in the block that begins here. Mostly they start with a
+    /// constant, which is the same for all.
+    fn declare_scoped(&mut self, steps: &mut Vec<Step>) {
+        for _ in 0..self.below(4) {
+            let scalar = self.pick(&[Scalar::U32, Scalar::I32, Scalar::Bool, Scalar::U8, Scalar::F32]);
+            let zero = self.add(steps, Scalar::U32, Function::Constant(Value::Integer(0)), &[]);
+            let first = if scalar != Scalar::Bool && self.below(3) != 0 {
+                let value = self.value(scalar);
+                self.add(steps, scalar, Function::Constant(value), &[])
+            } else {
+                self.known(scalar)
+            };
+            self.program.locals.push(Local { scalar, length: None });
+            let local = self.program.locals.len() - 1;
+            steps.push(Step::Write(Place::Local(local), 1, zero, first));
+            self.scoped.push(local);
+        }
+    }
+
     /// The block of a branch or loop, which the invocation may leave at the end.
     fn inner(&mut self, depth: u32, in_loop: bool) -> Vec<Step> {
         let count = 1 + self.below(12);
-        let mut steps = self.block(count, depth - 1, in_loop, false);
+        let (scoped, visible) = (self.scoped.len(), self.visible.len());
+        let mut steps = Vec::new();
+        self.declare_scoped(&mut steps);
+        steps.append(&mut self.block(count, depth - 1, in_loop, false));
+        self.visible.truncate(visible);
+        self.scoped.truncate(scoped);
         match self.below(10) {
             0 | 1 if in_loop => steps.push(Step::Leave(Exit::Break)),
             2 | 3 if in_loop => steps.push(Step::Leave(Exit::Continue)),

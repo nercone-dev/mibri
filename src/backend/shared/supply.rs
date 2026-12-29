@@ -73,7 +73,7 @@ impl Supply {
     /// What the driver of a GPU gets for a kernel, by the best engine.
     pub fn code(&self, kernel: &Kernel) -> Result<DriverCode> {
         match self.precompiled(kernel) {
-            Some(PrecompiledCode::Bytes(bytes)) => Ok(DriverCode::Precompiled(bytes)),
+            Some(PrecompiledCode::Bytes(_, bytes)) => Ok(DriverCode::Precompiled(bytes)),
             _ => self.source(kernel).map(DriverCode::Source),
         }
     }

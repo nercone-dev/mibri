@@ -129,8 +129,10 @@ impl<T: Number> Tile<T> {
     /// Sums of integers wrap around.
     pub fn add_product<A: Number, B: Number>(self, a: Tile<A>, b: Tile<B>) {
         Builder::with(|builder| {
-            let shape = |id: TileID| builder.kernel().tiles[id.0 as usize].shape;
-            if shape(a.id) != shape(self.id) || shape(b.id) != shape(self.id) {
+            // (Those of another kernel may not exist here.)
+            let shape = |id: TileID| builder.kernel().tiles.get(id.0 as usize).map(|tile| tile.shape);
+            let own = shape(self.id);
+            if own.is_none() || shape(a.id) != own || shape(b.id) != own {
                 builder.error("the tiles belong to products of different shapes");
             }
             builder.push(Statement::TileMultiply { accumulator: self.id, a: a.id, b: b.id });

@@ -75,6 +75,8 @@ impl Devices {
             let mut devices = vec![with(Engine::Interpreter, None), with(Engine::Interpreter, Some(8))];
             if Processor::has_jit() {
                 devices.push(with(Engine::JIT, None));
+                // (As many as some kernels get by themselves.)
+                devices.push(with(Engine::JIT, Some(16)));
             }
             devices
         }

@@ -17,6 +17,13 @@ unsafe impl Send for Library {}
 unsafe impl Sync for Library {}
 
 impl Library {
+    /// The handle (`HINSTANCE`) of the running program.
+    #[cfg(windows)]
+    pub fn program() -> isize {
+        // SAFETY: without a name it is that of the program, which is always loaded.
+        unsafe { GetModuleHandleA(std::ptr::null()) as isize }
+    }
+
     /// The first of these libraries that is there, or what the system says about
     /// the last.
     ///
@@ -130,6 +137,7 @@ impl System {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetThreadErrorMode(mode: u32, before: *mut u32) -> i32;
+    fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
     fn GetLastError() -> u32;
     fn SetLastError(error: u32);
     fn LoadLibraryExA(name: *const c_char, reserved: *mut c_void, flags: u32) -> *mut c_void;

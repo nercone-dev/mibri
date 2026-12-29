@@ -57,6 +57,10 @@ impl<F: Fn(&Kernel) + Send + Sync + 'static> Backend for RecordingBackend<F> {
         self.backend.settle();
     }
 
+    fn make_room(&self) {
+        self.backend.make_room();
+    }
+
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
         (self.seen)(kernel);
         self.backend.compile(kernel)

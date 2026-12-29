@@ -4,7 +4,6 @@ use super::context::Context;
 use super::texture::VulkanTexture;
 use crate::backend::{PipelineState, Program};
 use crate::compile::spirv::SPIRVWriter;
-use crate::device::BackendKind;
 use crate::error::{Error, Result};
 use crate::ir::Kernel;
 use crate::render::{Blend, BlendFactor, Cull, DepthCompare, Topology};
@@ -21,9 +20,7 @@ impl VulkanProgram {
     /// The pipeline of a kernel.
     pub(super) fn compute(context: &Arc<Context>, kernel: &Kernel) -> Result<Self> {
         let abilities = &context.abilities;
-        let refuse = |message: String| {
-            Err(Error::Compile { backend: BackendKind::Vulkan, kernel: kernel.name.clone(), message })
-        };
+        let refuse = |message: String| Err(Error::Kernel(format!("{}: {message}", kernel.name)));
         let lanes = abilities.info.subgroup_size;
         let full = SPIRVWriter::has_full_subgroups(kernel, lanes);
         let invocations = kernel.workgroup.iter().product();

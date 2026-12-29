@@ -92,6 +92,19 @@ fn engines_choose_the_device() {
     }
 }
 
+/// A GPU that the program has no kernels for is no better than a processor that it has some for.
+#[test]
+fn kernels_for_processors_do_not_choose_a_gpu() {
+    if std::env::var("MIBRI_BACKEND").is_ok_and(|name| !name.is_empty()) {
+        return;
+    }
+    for engines in [Engines::only(Engine::Precompiled), Engines { jit: false, ..Engines::ALL }] {
+        let precompiled = vec![Devices::no_kernels()];
+        let device = Device::with_options(DeviceOptions { engines, precompiled, ..DeviceOptions::default() });
+        assert_eq!(device.unwrap().info().backend, BackendKind::CPU);
+    }
+}
+
 #[test]
 fn engines_have_names() {
     assert_eq!(Engines::ALL.to_string(), "precompiled or JIT or interpreter");

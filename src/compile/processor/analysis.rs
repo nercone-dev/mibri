@@ -17,7 +17,7 @@ use crate::ir::Statement;
 /// Tells the statements of a kernel apart, by where they are in memory. The kernel is borrowed
 /// for as long as anything is known about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct StatementKey(usize);
+pub(super) struct StatementKey(usize);
 
 impl StatementKey {
     /// The kernel itself, which is around all statements.

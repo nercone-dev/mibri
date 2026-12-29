@@ -157,7 +157,7 @@ impl Batch {
 
 /// The earliest batch in which the next reader or writer may run.
 /// Reading only depends on the last writer. Writing depends on both.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Ready {
     read: usize,
     write: usize,
@@ -202,7 +202,24 @@ impl Dependencies {
                 ready.write = ready.write.max(batch + 1);
             }
         });
+        // Only now: arguments that overlap need the boundaries of each other until here.
+        command.accesses(|a| self.join(a.id, a.start, a.end));
         batch
+    }
+
+    /// Removes the boundaries from `start` to `end` between which nothing differs. What was once
+    /// divided finely would otherwise cost every later command on all of it.
+    fn join(&mut self, id: usize, start: u64, end: u64) {
+        let before = self.0.range((id, 0)..(id, start)).next_back();
+        let mut before = before.map_or_else(Ready::default, |(_, ready)| *ready);
+        let is_needless = |(key, ready): (&(usize, u64), &Ready)| {
+            let is_same = std::mem::replace(&mut before, *ready) == *ready;
+            is_same.then_some(*key)
+        };
+        let needless: Vec<_> = self.0.range((id, start)..=(id, end)).filter_map(is_needless).collect();
+        for key in needless {
+            self.0.remove(&key);
+        }
     }
 }
 
@@ -266,5 +283,53 @@ mod tests {
         }
         assert!(expected.next().is_none());
         assert_eq!(count, batch + 1);
+    }
+    /// The same for copies whose two sides can be in the same memory and even overlap, as the
+    /// arguments of a kernel can.
+    #[test]
+    fn overlapping_arguments_keep_their_dependencies() {
+        let memory: [Arc<dyn Allocation>; 2] =
+            [(); 2].map(|_| Arc::new(HostAllocation::new(256, MemoryLocation::Device).unwrap()) as Arc<dyn Allocation>);
+        let mut seed = 7u32;
+        let mut next = |most: u64| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u64 % most
+        };
+        let mut dependencies = Dependencies::default();
+        // Memory, start and end of what was read and of what was written, and the batch.
+        let mut earlier: Vec<([(usize, u64, u64); 2], usize)> = Vec::new();
+        for _ in 0..3000 {
+            // (Large and small ones, so that boundaries come and go.)
+            let size = if next(8) == 0 { 256 } else { 1 + next(32) };
+            let sides = [(); 2].map(|_| {
+                let (id, start) = (next(2) as usize, next(257 - size));
+                (id, start, start + size)
+            });
+            let meets = |a: (usize, u64, u64), b: (usize, u64, u64)| a.0 == b.0 && a.1 < b.2 && b.1 < a.2;
+            let [read, written] = sides;
+            let must_follow = |other: &&([(usize, u64, u64); 2], usize)| {
+                let [others_read, others_written] = other.0;
+                meets(read, others_written) || meets(written, others_written) || meets(written, others_read)
+            };
+            let expected = earlier.iter().filter(must_follow).map(|(_, batch)| batch + 1).max().unwrap_or(0);
+            let at = |(id, start, _): (usize, u64, u64)| (memory[id].clone(), start);
+            assert_eq!(dependencies.schedule(&Command::Copy { from: at(read), to: at(written), size }), expected);
+            earlier.push((sides, expected));
+        }
+    }
+
+    /// What was divided finely does not stay so after something used all of it.
+    #[test]
+    fn boundaries_go_when_nothing_differs() {
+        const PARTS: u64 = 1000;
+        let memory: Arc<dyn Allocation> = Arc::new(HostAllocation::new(PARTS * 4, MemoryLocation::Device).unwrap());
+        let fill = |offset, size| Command::Fill { memory: memory.clone(), offset, size, value: 0 };
+        let mut dependencies = Dependencies::default();
+        for part in 0..PARTS {
+            assert_eq!(dependencies.schedule(&fill(part * 4, 4)), 0);
+        }
+        assert_eq!(dependencies.schedule(&fill(0, PARTS * 4)), 1);
+        assert_eq!(dependencies.schedule(&fill(4, 4)), 2);
+        assert!(dependencies.0.len() < 8, "{} boundaries", dependencies.0.len());
     }
 }

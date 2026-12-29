@@ -93,9 +93,15 @@ pub trait Backend: Send + Sync {
     }
 
     /// Frees what waits to be freed, if nothing uses it. This is called after the program
-    /// waited for the device, perhaps because it is about to end, or when memory ran out. If no
-    /// work is left, nothing may go on by itself afterwards.
+    /// waited for the device, perhaps because it is about to end. If no work is left, nothing
+    /// may go on by itself afterwards.
     fn settle(&self) {}
+
+    /// The same when memory ran out, before what failed is tried once more: also gives back
+    /// what is only kept to be faster later.
+    fn make_room(&self) {
+        self.settle();
+    }
 
     /// Compiles a compute kernel, which was built for [`target`](Self::target).
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>>;

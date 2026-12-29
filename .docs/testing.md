@@ -33,9 +33,9 @@ Further tests are beside the code that they are about, such as those of windows.
 (`src/documentation.rs`).
 
 `tests/common/` is shared by all programs. It opens the devices (`Devices`), and has random numbers,
-directories, and the recording of kernels. The CPU is there up to three times: interpreting with 32
-lanes and with 8, and with the JIT where that is possible. Each of these devices may use only one
-engine (`Engines::only`), so that none hides the failure of another.
+directories, and the recording of kernels. The CPU is there up to four times: interpreting with 32
+lanes and with 8, and with the JIT where that is possible, with 8 lanes and with 16. Each of these
+devices may use only one engine (`Engines::only`), so that none hides the failure of another.
 
 These variables change what is run:
 
@@ -165,6 +165,11 @@ through buffer addresses. Leave out `Command::Barrier` once: `algorithms` gives 
 same, but `commands`, `textures` and `render` give `SYNC-HAZARD-*`. If they do not, the layers do
 not look at all. Barriers between kernels that only use buffers are covered by the results of the
 tests alone.
+
+**Metal has layers, too**, which the environment turns on: `MTL_DEBUG_LAYER=1`, with
+`MTL_DEBUG_LAYER_ERROR_MODE=nslog` to go on after a message, and `MTL_SHADER_VALIDATION=1`. What
+they say of unused bindings and of a depth state that is set twice is harmless. With the second one,
+`tiles` seems to need too much memory for its workgroups, which it does not without.
 
 ## Random kernels
 

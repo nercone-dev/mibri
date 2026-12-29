@@ -16,6 +16,19 @@ pub(super) struct Running {
     pub(super) waits: Vec<Fence>,
 }
 
+/// Finished work until its resources are freed. Others may wait for the end of that.
+struct Leaving<'a> {
+    backlog: &'a Backlog,
+    submission: u64,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        Lock::get(&self.backlog.leaving).retain(|leaving| *leaving != self.submission);
+        self.backlog.left.notify_all();
+    }
+}
+
 /// The unfinished work of a queue.
 pub(super) struct Backlog {
     /// That of its device, which holds this. (A fence can belong to another device.)
@@ -75,10 +88,10 @@ impl Backlog {
                 }
             }
             if let Some(finished) = self.finish(&activity, submission) {
+                // (Declared first, so that it ends last, also if a panic comes from what is freed.)
+                let _leaving = Leaving { backlog: self, submission };
                 // Resources are freed here, without the lock.
                 drop(finished);
-                Lock::get(&self.leaving).retain(|leaving| *leaving != submission);
-                self.left.notify_all();
             }
         }
     }

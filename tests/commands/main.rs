@@ -10,7 +10,7 @@ mod waits;
 
 use common::Devices;
 use mibri::prelude::*;
-use mibri::{Commands, Error, Fence, MemoryLocation, QueueKind};
+use mibri::{BackendKind, Commands, Error, Fence, MemoryLocation, QueueKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 

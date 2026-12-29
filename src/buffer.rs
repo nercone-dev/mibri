@@ -191,9 +191,10 @@ impl<T: Element> Buffer<T> {
         // is idle nothing else uses them. (Bytes: see `mapped`.)
         let copy = || unsafe { HostMemory::copy(data.as_ptr().cast(), mapped.as_ptr().cast(), size_of_val(data)) };
         let activity = self.device.activity();
-        let is_written = activity.while_idle(&self.memory, copy).is_some();
+        let end = self.end(data.len());
+        let is_written = activity.while_idle(&self.memory, self.offset..end, true, copy).is_some();
         if is_written {
-            activity.written(&self.memory, self.offset, self.offset + size_of_val(data) as u64);
+            activity.written(&self.memory, self.offset, end);
         }
         is_written
     }
@@ -267,9 +268,10 @@ impl<T: Element> Buffer<T> {
         // device or the fence.
         let _ = self.device.own_queue().settle();
         let activity = self.device.activity();
-        activity.check(&self.memory, self.offset, self.end(length))?;
+        let end = self.end(length);
+        activity.check(&self.memory, self.offset, end)?;
         if let Some(mapped) = mapped
-            && activity.while_idle(&self.memory, || copy(mapped, 0, length)).is_some()
+            && activity.while_idle(&self.memory, self.offset..end, false, || copy(mapped, 0, length)).is_some()
         {
             return Ok(());
         }

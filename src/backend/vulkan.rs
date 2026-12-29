@@ -99,6 +99,11 @@ impl Backend for VulkanBackend {
         self.initializer.release_left();
     }
 
+    fn make_room(&self) {
+        self.settle();
+        self.context.trim();
+    }
+
     fn compile(&self, kernel: &Kernel) -> Result<Arc<dyn Program>> {
         Ok(Arc::new(VulkanProgram::compute(&self.context, kernel)?))
     }

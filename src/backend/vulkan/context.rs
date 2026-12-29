@@ -172,6 +172,14 @@ impl Context {
         })
     }
 
+    /// Gives memory that is kept for later back to the driver.
+    pub fn trim(&self) {
+        if let Some(allocator) = Lock::get(&self.allocator).as_mut() {
+            // SAFETY: it is the device that all of the memory is from.
+            unsafe { allocator.trim(&self.device) };
+        }
+    }
+
     /// Gives back what [`allocate`](Self::allocate) gave.
     pub fn free(&self, part: Part) {
         if let Some(allocator) = Lock::get(&self.allocator).as_mut() {

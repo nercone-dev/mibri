@@ -289,9 +289,15 @@ impl<'a> RustWriter<'a> {
         self.assign(counter, &raised);
     }
 
-    /// A loop that only fills bytes is one call.
+    /// A loop that only fills bytes is one call. (Some lane is active, or nobody would come here.)
     fn fill_bytes(&mut self, fill: &ByteFill, [start, end]: [ValueID; 2]) {
         let (parameter, mask) = (fill.parameter, self.active_mask());
+        if let [Some(start), Some(end), Some(bound), Some(byte)] =
+            [start, end, fill.bound, fill.byte].map(|id| self.uniform(id))
+        {
+            self.code.line(format!("Memory::fill_range(p{parameter}, {start}, {end}, {bound}, {byte});"));
+            return;
+        }
         let [start, end, bound, byte] = [start, end, fill.bound, fill.byte].map(|id| self.row(id));
         self.code.line(format!("Memory::fill_bytes(p{parameter}, {mask}, {start}, {end}, {bound}, {byte});"));
     }

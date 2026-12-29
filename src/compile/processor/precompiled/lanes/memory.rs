@@ -247,7 +247,7 @@ impl Memory {
     ///
     /// At `base` starts a buffer of at least `bound` bytes that the kernel may write to.
     #[inline(always)]
-    pub(crate) unsafe fn fill_range(base: *mut u8, start: u32, end: u32, bound: u32, byte: u8) {
+    pub unsafe fn fill_range(base: *mut u8, start: u32, end: u32, bound: u32, byte: u8) {
         let end = end.min(bound);
         if start < end {
             // SAFETY: the range is not empty, and inside of the buffer.

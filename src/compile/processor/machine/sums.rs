@@ -10,6 +10,16 @@ pub struct SumVectorizer {
     values: Values,
     locals: Vec<Local>,
     has_changed: bool,
+    /// Whether loops count that read memory in any way, before anyone took their questions out.
+    takes_any_load: bool,
+}
+
+/// How much a kernel does, in statements that run.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    /// In loops that add up integers.
+    summing: u64,
+    other: u64,
 }
 
 /// What a loop adds up: the variable, and how.
@@ -53,6 +63,57 @@ impl SumVectorizer {
     /// Enough to fill several registers, as products and sums take some time each.
     pub const LANES: u32 = 16;
 
+    /// Rounds of a loop, where nobody knows how many there are.
+    const USUAL_ROUNDS: u64 = 64;
+    /// How many times as much a kernel has to do in such loops as beside them. There it loses its
+    /// lanes, which costs more than those of a sum are worth: they read from places of their own
+    /// otherwise, one after the other.
+    const WORTH: u64 = 2;
+
+    fn of(kernel: &Kernel, takes_any_load: bool) -> Self {
+        let values = Values::of(kernel, vec![false; kernel.values.len()]);
+        Self { values, locals: kernel.locals.clone(), has_changed: false, takes_any_load }
+    }
+
+    /// Whether a kernel, before its loops were divided, mostly adds up integers in loops.
+    pub fn is_worth_it(kernel: &Kernel) -> bool {
+        let Work { summing, other } = Self::of(kernel, true).work(&kernel.body);
+        summing >= other.saturating_mul(Self::WORTH)
+    }
+
+    fn work(&self, block: &Block) -> Work {
+        let mut all = Work::default();
+        for statement in block {
+            let times = match statement {
+                Statement::For { index, start, end, body } => {
+                    let rounds = self.rounds([*start, *end]);
+                    if self.sum_loop(*index, [*start, *end], body).is_some() {
+                        all.summing = all.summing.saturating_add(rounds.saturating_mul(body.len() as u64));
+                        continue;
+                    }
+                    rounds
+                }
+                Statement::While { .. } => Self::USUAL_ROUNDS,
+                _ => 1,
+            };
+            all.other = all.other.saturating_add(1);
+            for block in statement.blocks().into_iter().flatten() {
+                let inside = self.work(block);
+                all.summing = all.summing.saturating_add(inside.summing.saturating_mul(times));
+                all.other = all.other.saturating_add(inside.other.saturating_mul(times));
+            }
+        }
+        all
+    }
+
+    fn rounds(&self, ends: [ValueID; 2]) -> u64 {
+        let [start, end] = ends.map(|id| self.values.constant_of(id).and_then(Constant::as_integer));
+        match (start, end) {
+            (Some(start), Some(end)) => (end - start).clamp(0, u64::MAX as i128) as u64,
+            _ => Self::USUAL_ROUNDS,
+        }
+    }
+
     /// `None` if there is no such loop.
     pub fn run(kernel: &Kernel) -> Option<Kernel> {
         // (All lanes would do these, or have an array of their own.)
@@ -60,8 +121,7 @@ impl SumVectorizer {
         if kernel.uses(&is_atomic) || kernel.locals.iter().any(|local| local.length.is_some()) {
             return None;
         }
-        let values = Values::of(kernel, vec![false; kernel.values.len()]);
-        let mut vectorizer = Self { values, locals: kernel.locals.clone(), has_changed: false };
+        let mut vectorizer = Self::of(kernel, false);
         let body = vectorizer.block(&kernel.body);
         if !vectorizer.has_changed {
             return None;
@@ -103,6 +163,10 @@ impl SumVectorizer {
     /// What a loop adds up, if it does nothing else, and reads memory at even distances without
     /// a question.
     fn sum_loop<'a>(&self, index: ValueID, [start, end]: [ValueID; 2], body: &'a Block) -> Option<SumLoop<'a>> {
+        // (Rounds are counted with 32 bits.)
+        if !self.values.scalar(index).is_integer32() {
+            return None;
+        }
         let mut inside = HashSet::from([index]);
         Divider::assigned(body, &mut inside);
         let steps = self.steps(index, body, &inside);
@@ -110,7 +174,7 @@ impl SumVectorizer {
         let mut read: HashMap<LocalID, ValueID> = HashMap::new();
         for statement in body {
             match statement {
-                Statement::Let(_, Op::Load(address)) if self.is_even(address, &found) => {}
+                Statement::Let(_, Op::Load(address)) if self.takes_any_load || self.is_even(address, &found) => {}
                 Statement::Let(_, Op::Load(_)) => return None,
                 Statement::Let(id, Op::LoadLocal { id: local, index: None }) => {
                     if read.insert(*local, *id).is_some() {
@@ -274,5 +338,33 @@ impl SumVectorizer {
             out.push(Statement::StoreLocal { id: *part, index: None, value });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::processor::Processor;
+    use crate::kernel::{Expr, Flow, Global, Integer, Variable, View};
+
+    /// The largest number of a loop with an index of type `T`.
+    fn largest<T: Integer>() -> Kernel {
+        let target = Processor::of_host().target(Processor::LANES, true);
+        let body = || {
+            let out = View::<u32>::parameter(Access::ReadWrite);
+            let most = Flow::variable(0u32);
+            Flow::for_each(Flow::range::<T>(T::from_f64(0.0), T::from_f64(1048576.0)), |i: Expr<T>| {
+                most.set(most.get().max(i.cast::<u32>()));
+            });
+            out.at(Global::id().x()).set(most.get());
+        };
+        Builder::build("largest", Stage::Compute, [1; 3], &target, body).unwrap()
+    }
+
+    /// Rounds are counted with 32 bits, which more than 2^36 of 16 lanes each do not fit into.
+    #[test]
+    fn long_indices_are_left_alone() {
+        assert!(SumVectorizer::run(&largest::<u32>()).is_some());
+        assert!(SumVectorizer::run(&largest::<u64>()).is_none());
     }
 }

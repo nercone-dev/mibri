@@ -77,6 +77,12 @@ divides them.
 - What finds no room in a block gets an allocation of its own before `OutOfMemory` is given. A
   nearly full card has room for a small buffer, but not for another block.
 
+**Memory in common.** Where the processor and the GPU share their memory, `Purpose::Shared` asks for
+memory that both reach (`DeviceInfo::unified_memory` promises it). The first type that suits the
+device is not enough: on AMD's APUs, RADV lists some that only the device reaches before the others.
+Whether memory is shared is told by its types and not by the kind of the device alone, as a virtual
+one may have a graphics card behind it (`Description::is_unified`).
+
 **Where buffers lie.** `Purpose::Upload` takes memory of the card that the host can write to, if
 there is any. It is right for arguments, and for those who ask for `MemoryLocation::DeviceWrite`.
 `MemoryLocation::HostWrite` is memory of the host instead: with `Purpose::Upload` the card would
@@ -97,7 +103,11 @@ each), and passes no faster. For so little, no barrier has to know what comes be
 (`Timeline::proof`). When a device is reset, its semaphores are signalled as if the work were done,
 and RADV says that the device is lost only when something is submitted. Without the number, results
 that were never computed would be given out without an error. Some drivers even count to the end of
-all numbers, so `Timeline` also compares with the last submission.
+all numbers, so `Timeline` also compares with the last submission. If the semaphore and the number
+say so, work counts as done, also if later work was lost. The number alone is not enough, as nobody
+promises what is in memory once the driver itself says that the device is lost. All other work is
+lost as soon as one queue has found out:
+the specification promises an end for waits, but not that a semaphore's value ever changes again.
 
 **Only a lost device ends work with an error.** A driver may have no memory to answer whether work
 is done (`VK_ERROR_OUT_OF_HOST_MEMORY` of a wait). It is asked again, because taking that for an end

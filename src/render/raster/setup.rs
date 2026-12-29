@@ -138,6 +138,15 @@ impl Pipeline {
     #[function]
     fn is_visible(#[constant] cull: Cull, area: f32, a: Float4, b: Float4, c: Float4) -> bool {
         let visible = area.abs() > 0.0 && area.abs() < f32::INFINITY && (a.w > 0.0 || b.w > 0.0 || c.w > 0.0);
+        // What is covered is a sum of the corners, none of which counts negatively. So it is
+        // beyond a plane if all of them are, whatever the signs of their w.
+        let outside = (a.x > a.w && b.x > b.w && c.x > c.w)
+            || (a.x < -a.w && b.x < -b.w && c.x < -c.w)
+            || (a.y > a.w && b.y > b.w && c.y > c.w)
+            || (a.y < -a.w && b.y < -b.w && c.y < -c.w)
+            || (a.z > a.w && b.z > b.w && c.z > c.w)
+            || (a.z < 0.0 && b.z < 0.0 && c.z < 0.0);
+        let visible = visible && !outside;
         match cull {
             Cull::None => visible,
             Cull::Clockwise => visible & (area < 0.0),

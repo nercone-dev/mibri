@@ -194,7 +194,10 @@ impl Precompiler {
                 }
                 _ if written.get(fingerprint) == Some(&false) => continue,
                 // (Rust looks beside the file that says so.)
-                _ => format!("Bytes(include_bytes!(\"{fingerprint}\"))"),
+                _ => {
+                    let backend = format.backend();
+                    format!("Bytes(BackendKind::{backend:?}, include_bytes!(\"{fingerprint}\"))")
+                }
             };
             let bytes = fingerprint.0;
             entries += &format!(
@@ -204,6 +207,7 @@ impl Precompiler {
         let processors = processors.into_iter().collect::<Vec<_>>().join(", ");
         format!(
             "// Written by Mibri.\n\
+             use ::mibri::BackendKind;\n\
              use ::mibri::compile::processor::Instructions;\n\
              use ::mibri::compile::processor::precompiled::{{ProcessorCode, lanes::*}};\n\
              use ::mibri::precompile::{{Fingerprint, Precompiled, PrecompiledCode, PrecompiledKernel}};\n\n\

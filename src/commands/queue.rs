@@ -65,7 +65,24 @@ impl Queue {
                 drop(fence.wait());
             }
         }
-        self.turn().submit(commands, waits)
+        self.turn_for(&commands).submit(commands, waits)
+    }
+
+    /// A turn that begins when the host copies nothing that these commands use. Waiting for that
+    /// during the turn would keep back all others, too, whose work has nothing to do with it.
+    fn turn_for(&self, commands: &[Command]) -> Turn<'_> {
+        /// Who never gets one like that waits during the turn ([`Turn::submit`]).
+        const TRIES: usize = 16;
+        let mut waiter = self.activity.waiter();
+        for _ in 0..TRIES {
+            waiter.wait_for(commands);
+            // (The host starts no copy during a turn, so this stays true.)
+            let turn = self.turn();
+            if !self.activity.is_host_using(commands) {
+                return turn;
+            }
+        }
+        self.turn()
     }
 
     /// Keeps everyone else from submitting until it is dropped.
@@ -120,7 +137,7 @@ impl Drop for Turn<'_> {
 impl Turn<'_> {
     pub(super) fn submit(&self, commands: Arc<Vec<Command>>, waits: Vec<Fence>) -> Result<Fence> {
         let queue = self.queue;
-        queue.activity.wait_for_host(&commands);
+        queue.activity.waiter().wait_for(&commands);
         // What others did before this counts as done before it.
         queue.activity.release_finished();
         // Without the lock of `running`: some backends wait here, and others
@@ -139,5 +156,76 @@ impl Drop for Queue {
         // The work uses memory that is about to be freed.
         let _ = self.wait_all();
         self.activity.leave(&self.backlog);
+    }
+}
+
+#[cfg(all(test, feature = "cpu", not(target_family = "wasm")))]
+mod tests {
+    use crate::device::{BackendKind, Device};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// Work that has to wait for the host keeps nobody back who has nothing to do with it.
+    #[test]
+    fn a_long_copy_of_the_host_only_stops_who_uses_the_same_memory() {
+        let device = &Device::with_backend(BackendKind::CPU).unwrap();
+        let [busy, free] = [(); 2].map(|_| device.buffer_from(&[1u32; 64]).unwrap());
+        let fill = |buffer: &crate::Buffer<u32>| {
+            let mut commands = device.commands();
+            commands.fill(buffer, 7).unwrap();
+            commands.submit().unwrap().wait().unwrap();
+        };
+        std::thread::scope(|scope| {
+            let (told, waited) = channel();
+            let blocked = device.activity().while_idle(&busy.memory, 0..busy.size(), false, || {
+                let blocked = scope.spawn(|| fill(&busy));
+                // (Long enough that the other one waits, and a slow machine only sees less.)
+                std::thread::sleep(Duration::from_millis(50));
+                scope.spawn(move || {
+                    fill(&free);
+                    told.send(free.read().unwrap()).unwrap();
+                });
+                let seen = waited.recv_timeout(Duration::from_secs(20)).expect("others had to wait, too");
+                assert_eq!(seen, [7; 64]);
+                assert!(!blocked.is_finished());
+                blocked
+            });
+            blocked.unwrap().join().unwrap();
+        });
+        assert_eq!(busy.read().unwrap(), [7; 64]);
+    }
+
+    /// Reads of the host may overlap in time, so that there is always one.
+    #[test]
+    fn those_who_read_all_the_time_keep_nobody_from_writing() {
+        let device = &Device::with_backend(BackendKind::CPU).unwrap();
+        let buffer = &device.buffer_from(&vec![0u32; 1 << 20]).unwrap();
+        let is_over = &AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut out = vec![0; buffer.len()];
+                    while !is_over.load(Ordering::Relaxed) {
+                        buffer.read_into(&mut out).unwrap();
+                        assert!(out.iter().all(|number| *number == out[0]), "a read while others write");
+                    }
+                });
+            }
+            let (told, done) = channel();
+            scope.spawn(move || {
+                for round in 1..=20u32 {
+                    let mut commands = device.commands();
+                    commands.fill(buffer, round).unwrap();
+                    commands.submit().unwrap();
+                    buffer.write(&vec![round + 100; buffer.len()]).unwrap();
+                }
+                told.send(()).unwrap();
+            });
+            let in_time = done.recv_timeout(Duration::from_secs(60));
+            is_over.store(true, Ordering::Relaxed);
+            in_time.expect("the reads never made room");
+        });
+        assert_eq!(buffer.read().unwrap()[0], 120);
     }
 }

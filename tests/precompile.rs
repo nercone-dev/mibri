@@ -69,7 +69,12 @@ struct Compiling;
 
 impl Compiling {
     fn open(device: &Device, options: DeviceOptions) -> Arc<dyn Backend> {
-        let options = DeviceOptions { precompiled: vec![Devices::no_kernels()], ..options };
+        // (With the lanes that its kernels would be compiled for.)
+        let cpu_subgroup_size = match device.profile().unwrap().format {
+            Format::Processor { lanes, .. } => Some(lanes),
+            _ => None,
+        };
+        let options = DeviceOptions { precompiled: vec![Devices::no_kernels()], cpu_subgroup_size, ..options };
         Backends::open(device.info(), &options, true).unwrap()
     }
 }
@@ -196,7 +201,7 @@ fn broken_libraries_are_replaced() {
         noted.record(device.profile().unwrap(), |device| run(device).map(|_| ())).unwrap();
         let broken = |fingerprint: Fingerprint| PrecompiledKernel {
             fingerprint,
-            code: PrecompiledCode::Bytes(b"MTLB but nothing else"),
+            code: PrecompiledCode::Bytes(BackendKind::Metal, b"MTLB but nothing else"),
         };
         let kernels = noted.fingerprints().into_iter().map(broken).collect::<Vec<_>>().leak();
         // SAFETY: Metal checks libraries, and refuses these.

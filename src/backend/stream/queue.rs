@@ -49,16 +49,15 @@ impl StreamQueue {
     /// The event at the end of a submission, unless it is known to be done.
     fn event(&self, submission: u64) -> Option<Arc<Event>> {
         let state = Lock::get(&self.state);
-        state.running.iter().find(|(number, _)| *number == submission).map(|(_, event)| event.clone())
+        // (The numbers have no gaps.)
+        let (first, _) = state.running.front()?;
+        let index = usize::try_from(submission.checked_sub(*first)?).ok()?;
+        state.running.get(index).map(|(_, event)| event.clone())
     }
 
     fn finish(&self, submission: u64) {
         let mut state = Lock::get(&self.state);
         while state.running.pop_front_if(|(number, _)| *number <= submission).is_some() {}
-    }
-
-    fn mark(&self) -> Result<Event> {
-        Event::at_end(self.device, self.stream)
     }
 
     /// Whether events of the other queue mean something here: not to the driver of another vendor.
@@ -98,8 +97,10 @@ impl StreamQueue {
         // checked that they exist. One thread submits at a time, and when this
         // returns the copy is done, or the driver has given up.
         unsafe {
+            let event = Event::new(self.device)?;
             self.device.copy(host.as_ptr() as u64, memory.address() + offset, 12, self.stream)?;
-            self.mark()?.wait(None)?;
+            event.record(self.stream)?;
+            event.wait(None)?;
             Ok(std::ptr::read(host.as_ptr().cast()))
         }
     }
@@ -163,8 +164,11 @@ impl QueueObject for StreamQueue {
         let mut counts = Lock::get(&self.turn);
         let _submitting = self.reclaimer.submitting();
         let result = self.device.functions().and_then(|functions| {
+            // Before the first command: without an event nobody could tell that the work was done.
+            let event = Event::new(self.device)?;
             Command::for_each_merged(&commands, |command| self.run(functions, command, &mut counts))?;
-            self.mark()
+            event.record(self.stream)?;
+            Ok(event)
         });
         let event = match result {
             Ok(event) => Arc::new(event),

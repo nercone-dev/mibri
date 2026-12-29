@@ -76,7 +76,7 @@ impl Device {
     /// if there is none at all.
     fn open_best(backends: &[BackendKind], options: &DeviceOptions, missing: Error) -> Result<Self> {
         // (Of processors, their backend knows more: it opens where it can run something.)
-        let runs_something = |info: &DeviceInfo| info.backend == BackendKind::CPU || options.gives_code();
+        let runs_something = |info: &DeviceInfo| info.backend == BackendKind::CPU || options.gives_code(info.backend);
         let (mut refused, mut is_idle) = (None, false);
         for info in Self::ranked(backends) {
             if !runs_something(&info) {

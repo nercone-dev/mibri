@@ -78,9 +78,12 @@ impl Timeline {
         }
         // SAFETY: the semaphore is a timeline.
         match unsafe { self.context.device.get_semaphore_counter_value(self.semaphore) } {
-            Ok(done) => self.confirm(done).map(|()| done >= submission),
+            // (What was done before the device was lost has its proof.)
+            Ok(done) if done >= submission => self.confirm(done).or_else(|_| self.confirm(submission)).map(|()| true),
             Err(vk::Result::ERROR_DEVICE_LOST) => Err(self.context.lose()),
-            Err(_) => Ok(false),
+            // Another queue may have found out, and this one's driver call need not say so.
+            _ if self.context.is_lost() => Err(self.context.lose()),
+            _ => Ok(false),
         }
     }
 
@@ -95,6 +98,7 @@ impl Timeline {
             match unsafe { self.context.device.wait_semaphores(&info, timeout) } {
                 Ok(()) => self.confirm(submission)?,
                 Err(vk::Result::ERROR_DEVICE_LOST) => return Err(self.context.lose()),
+                Err(_) if self.context.is_lost() => return Err(self.context.lose()),
                 Err(_) if left.is_some_and(|left| left.is_zero()) => return Err(Error::Timeout),
                 Err(vk::Result::TIMEOUT) => {}
                 // The driver had no memory to wait with, but the work goes on.

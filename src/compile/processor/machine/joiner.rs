@@ -1,8 +1,9 @@
 //! One loop over the invocations of all workgroups in a row.
 
+use crate::compile::processor::analysis::Divergence;
 use crate::ir::loops::{Divider, Values};
 use crate::ir::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Puts the workgroups of a row into one, whose body is a loop over all of their invocations.
 pub struct Joiner<'a> {
@@ -11,6 +12,8 @@ pub struct Joiner<'a> {
     /// Invocations that each lane does in a round, one after the other.
     together: u32,
     values: Values,
+    /// Variables that need no zero at the start of an invocation.
+    written_first: HashSet<LocalID>,
 }
 
 /// The loop, and what is computed before it.
@@ -65,12 +68,10 @@ impl<'a> Joiner<'a> {
     /// [`Builtin::GroupsInRow`] says, `lanes` at a time, or `together` one after the other in
     /// each round.
     pub fn join(kernel: &'a Kernel, lanes: u32, together: u32) -> Kernel {
-        let [width, height, depth] = kernel.workgroup;
-        // A workgroup of one invocation is one that keeps a processor busy: lanes do not share
-        // it.
-        let lanes = if width == 1 { 1 } else { lanes };
+        let [_, height, depth] = kernel.workgroup;
         let values = Values::of(kernel, vec![false; kernel.values.len()]);
-        let mut joiner = Self { kernel, lanes, together, values };
+        let written_first = Divergence::homes(&kernel.body).into_values().flatten().collect();
+        let mut joiner = Self { kernel, lanes, together, values, written_first };
         let mut start = Block::new();
         let row = joiner.begin(&mut start);
         let mut body = Block::new();
@@ -124,7 +125,7 @@ impl<'a> Joiner<'a> {
         };
         let global = v.binary(body, BinaryOp::Add, row.first, place);
         for (id, local) in (0..).zip(&self.kernel.locals) {
-            if local.length.is_none() {
+            if local.length.is_none() && !self.written_first.contains(&LocalID(id)) {
                 let zero = Op::Constant(Constant { scalar: local.scalar, bits: 0 });
                 let value = v.emit(body, local.scalar, zero);
                 body.push(Statement::StoreLocal { id: LocalID(id), index: None, value });

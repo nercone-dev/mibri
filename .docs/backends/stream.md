@@ -85,6 +85,10 @@ dropped therefore lets go of its events before its stream, those of the `Reclaim
 (`Reclaimer::forget_stream`). How often it crashed depended on what else ran. What showed it for
 certain was a library before the driver's functions that counts such calls.
 
+**The event is made before the first command** of a submission. If there is no memory for it at the
+end, everything has run, but `submit` would have to say that it failed, and a program that tries
+again would do its work twice.
+
 **Uploads.** Streams have no order among each other. As on every backend, a queue waits for the last
 write of the host that went through the device's own queue (`Device::last_upload`).
 
@@ -108,6 +112,10 @@ series some of them do nothing there ([docs/platforms.md](../../docs/platforms.m
 `-fatomic-fine-grained-memory` would turn all atomic operations into loops, also those on memory of
 the device. Memory that is not coherent (`hipHostMallocNonCoherent`) could not be tested: there was
 no such GPU.
+
+**Memory of the host is imported once at a time** (`StreamDriver::imported`). CUDA refuses a second
+registration of the same pages. The source of ROCm 7.2 does not, and gives the address of the first.
+Whichever buffer went first would take the memory from the other.
 
 ## Textures
 

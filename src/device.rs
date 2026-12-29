@@ -167,7 +167,8 @@ impl Device {
     /// writes, or write what it reads, while such work runs. A kernel must not
     /// write to memory that is read-only for the host. Memory that is imported
     /// twice is two buffers to Mibri: work on one does not wait for work on the
-    /// other.
+    /// other. (With CUDA and HIP that is an error, as their drivers take the same
+    /// memory only once at a time.)
     pub unsafe fn import<T: Element>(&self, data: NonNull<[T]>) -> Result<Buffer<T>> {
         let bytes = (data.len() * size_of::<T>()) as u64;
         if bytes == 0 {
@@ -262,7 +263,7 @@ impl Device {
                 self.0.staging.clear();
                 self.0.results.clear();
                 self.0.scratch.clear();
-                self.0.backend.settle();
+                self.0.backend.make_room();
                 make()
             }
             result => result,

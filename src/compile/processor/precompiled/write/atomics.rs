@@ -45,8 +45,9 @@ impl<'a> RustWriter<'a> {
         let (ty, lanes) = (Self::lane_type(word), self.lanes);
         let change = format!("<{ty} as Atomic>::{}", Self::change(op));
         let row = self.row(value);
-        // Lanes that only add to one place do it together.
-        if let Some(reduction) = MachineKernel::reduction(op)
+        // Lanes that only add to one place do it together. (Not floats, whose sum would be another.)
+        if !scalar.is_float()
+            && let Some(reduction) = MachineKernel::reduction(op)
             && !self.uses.is_used(id)
             && let MemoryPlace::Buffer(address) = place
             && let Pattern::Same { place, inside } = self.pattern(address, scalar.size())
@@ -58,7 +59,10 @@ impl<'a> RustWriter<'a> {
         }
         let LanePlaces { places, mask } = self.atomic_places(place);
         let row = self.bitcast(true, scalar, word, &row);
-        let old = format!("Memory::atomic_each::<{ty}, {lanes}>({mask}, {places}, {row}, {change})");
+        let old = match (scalar, op) {
+            (Scalar::F32, AtomicOp::Add) => format!("Memory::add_floats::<{lanes}>({mask}, {places}, {row})"),
+            _ => format!("Memory::atomic_each::<{ty}, {lanes}>({mask}, {places}, {row}, {change})"),
+        };
         Data::Varying(self.bitcast(true, word, scalar, &old))
     }
 

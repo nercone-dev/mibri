@@ -90,8 +90,7 @@ impl TextureDescriptor {
 
     /// Bytes of a level, packed.
     pub fn level_size(&self, level: u32) -> u64 {
-        let [width, height, depth] = self.extent(level);
-        width as u64 * height as u64 * depth as u64 * self.format.size() as u64 * self.samples as u64
+        self.region_size(&self.level(level))
     }
 
     /// All of a level.
@@ -126,7 +125,7 @@ impl TextureDescriptor {
         texels.saturating_mul(self.format.size() as u64 * self.samples as u64)
     }
 
-    pub(super) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let fail = |message: &str| Err(Error::Invalid(format!("texture: {message}")));
         if self.width == 0 || self.height == 0 || self.depth == 0 || self.levels == 0 {
             return fail("every size must be at least 1");

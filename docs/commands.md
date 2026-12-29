@@ -80,6 +80,9 @@ makes those wait that depend on each other, and lets the others overlap.
 
 A kernel whose invocations work together needs a multiple of its workgroup size.
 
+An axis can have up to 2^32 invocations, rounded up to whole workgroups. With Metal it has to be
+fewer than that.
+
 Limits of `Dispatch::Indirect`:
 
 - The number of groups along an axis is cut to what the device can start at once, which is 65535 on
@@ -98,9 +101,18 @@ Limits of `Dispatch::Indirect`:
 | `fence.is_done()` | Asks without waiting |
 | `device.wait()` | Waits for everything that was submitted to the device's own queue |
 
-`submit` itself returns at once, with two exceptions: `Dispatch::Indirect` with CUDA and HIP, and a
-list that waits for a fence of a device of another backend. In the second case it waits for that
-fence first.
+`submit` itself returns at once, with these exceptions:
+
+- `Dispatch::Indirect` with CUDA and HIP waits for the work before it.
+- A list that waits for a fence of a device of another backend waits for that fence first.
+- If another thread is in the middle of `Buffer::read` or `write`, a list that uses the same bytes
+  waits for that copy. Two that only read do not wait for each other. If the copy goes
+  [in pieces](buffers.md#large-buffers), every list for the device's own queue waits for it.
+- With Metal, 256 submissions can be under way in a queue. The next one waits for the first of them.
+- On systems without threads, such as WebAssembly, the CPU backend does the work itself.
+
+If `submit` gives an error, nothing of the list has run, except with CUDA and HIP: their drivers
+take one command after the other, and may refuse one in the middle.
 
 ## Compiling before the first use
 

@@ -270,9 +270,18 @@ impl<'a, 'b> CraneliftWriter<'a, 'b> {
         }
     }
 
-    /// A loop that only fills bytes is a call for each lane.
+    /// A loop that only fills bytes is a call for each lane, or one if all do the same. (Some lane is
+    /// active, or nobody would come here.)
     fn fill_bytes(&mut self, fill: &ByteFill, [start, end]: [ValueID; 2]) {
         let base = self.buffer(fill.parameter);
+        if let [Some(start), Some(end), Some(bound), Some(byte)] =
+            [start, end, fill.bound, fill.byte].map(|id| self.uniform(id))
+        {
+            let [start, end, bound, byte] =
+                [start, end, bound, byte].map(|value| self.b.ins().uextend(types::I64, value));
+            self.call(Library::fill as *const (), &[base, start, end, bound, byte], types::I64);
+            return;
+        }
         let active = self.active_mask();
         let [start, end, bound, byte] = [start, end, fill.bound, fill.byte].map(|id| self.row(id));
         // Lanes that are not active get an empty range, even if their other inputs

@@ -126,7 +126,7 @@ impl Allocator {
             result = unsafe { self.allocate_from(kind, device, requirements, resident, is_own) };
             // Downloads that find no room in cached memory do not try another,
             // which the host would read many times slower.
-            if result.is_ok() || purpose != Purpose::Upload {
+            if result.is_ok() || purpose == Purpose::Download {
                 break;
             }
         }
@@ -318,6 +318,8 @@ impl Allocator {
 pub enum Purpose {
     /// Only the device uses it.
     Device,
+    /// The same, where the host has the memory of the device in common with it.
+    Shared,
     /// The host writes and the device reads.
     Upload,
     /// The device writes and the host reads, or the host both.
@@ -336,6 +338,7 @@ impl Purpose {
             vk::MemoryPropertyFlags::from_raw(HOST.as_raw() | vk::MemoryPropertyFlags::HOST_CACHED.as_raw());
         match self {
             Self::Device => &[DEVICE],
+            Self::Shared => &[BOTH, DEVICE],
             Self::Upload => &[BOTH, HOST],
             Self::Download => &[CACHED, HOST],
         }

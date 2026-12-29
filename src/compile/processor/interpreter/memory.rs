@@ -1,6 +1,7 @@
 //! Functions that move rows from and to memory, and the addresses they get.
 
 use super::{AtomicRow, Interpreter, LoadRow, Registers, Row, Slot, StoreRow};
+use crate::compile::processor::precompiled::lanes;
 use crate::compile::processor::scalar::{Anywhere, Element, Flag, Half};
 use crate::ir::{AtomicOp, Scalar};
 use std::sync::atomic::*;
@@ -116,7 +117,7 @@ impl RowAddress {
     }
 
     /// Whether the elements from the first lane's on are there for all lanes.
-    /// `is_load` says that lanes which are not active may read theirs, too.
+    /// `is_load` says that it does not matter which lanes are active.
     ///
     /// # Safety
     ///
@@ -190,8 +191,16 @@ impl Memory {
                 *to = [value.unwrap_or_default(); Interpreter::LANES];
             } else if address.has_row(registers, mask, true) {
                 let from = address.of_lane(registers, 0).cast::<T>();
+                let active = registers.row::<u8>(mask);
+                if address.pattern == Pattern::WholeRow || *active == [1; Interpreter::LANES] {
+                    for (lane, to) in to.iter_mut().enumerate() {
+                        *to = from.add(lane).read().held();
+                    }
+                    return;
+                }
+                // (Another thread may be writing what lanes that are not active would read.)
                 for (lane, to) in to.iter_mut().enumerate() {
-                    *to = from.add(lane).read().held();
+                    *to = if active[lane] != 0 { from.add(lane).read().held() } else { T::Held::default() };
                 }
             } else {
                 let (addresses, inside) = (address.of_lanes(registers), address.inside(registers, mask));
@@ -287,6 +296,7 @@ impl Memory {
             Scalar::I64 => integer!(AtomicI64, i64),
             #[cfg(target_has_atomic = "64")]
             Scalar::U64 => integer!(AtomicU64, u64),
+            Scalar::F32 if op == AtomicOp::Add => Some(Self::add_floats),
             // The bits of a float can be moved.
             Scalar::F32 => choose!(AtomicU32, u32, |place, value|
                 Load => { let _ = value; place.load(Ordering::SeqCst) },
@@ -323,6 +333,26 @@ impl Memory {
             #[cfg(target_has_atomic = "64")]
             8 => choose!(AtomicU64, u64),
             _ => None,
+        }
+    }
+
+    /// As `lanes::Memory::add_floats`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`load_row`](Self::load_row), for reading and writing.
+    unsafe fn add_floats(registers: Registers, address: &RowAddress, to: Slot, mask: Slot, operands: [Slot; 2]) {
+        // SAFETY: passed on to the caller.
+        unsafe {
+            let (addresses, inside) = (address.of_lanes(registers), address.inside(registers, mask));
+            let place = |lane: usize| RowAddress::pointer(addresses[lane]).cast::<u32>();
+            let seen: Row<u32> =
+                std::array::from_fn(|lane| if inside[lane] != 0 { lanes::Memory::seen(place(lane)) } else { 0 });
+            let values = registers.row::<u32>(operands[0]);
+            for (lane, to) in registers.row_mut::<u32>(to).iter_mut().enumerate() {
+                let sum = || lanes::Memory::add_float(place(lane), values[lane], seen[lane]);
+                *to = if inside[lane] != 0 { sum() } else { 0 };
+            }
         }
     }
 

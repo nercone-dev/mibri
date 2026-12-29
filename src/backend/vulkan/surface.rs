@@ -23,7 +23,7 @@ use image::Image;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use window::Window;
 
 /// What the images of a window are made for.
@@ -168,7 +168,10 @@ impl VulkanSurface {
         let device = &self.context.device;
         // Only for what has to do with the window: other work may take long, and
         // whoever submits some would wait, too.
-        self.images.iter_mut().for_each(|image| image.wait(&self.context));
+        self.images.iter_mut().for_each(Image::wait_until_unused);
+        // (From here on it is the window system that may take so long, for all of them.)
+        let deadline = Instant::now() + Self::PATIENCE;
+        self.images.iter_mut().for_each(|image| image.wait_until_shown(&self.context, deadline));
         for image in self.images.drain(..) {
             // SAFETY: neither the device nor the window system uses them.
             unsafe { image.destroy(device) };
@@ -353,7 +356,7 @@ impl SurfaceObject for VulkanSurface {
         // The image was free, so the window system is long done with its semaphore. Only a
         // fence has to be made ready again; without one nobody waits here.
         if image.shown != vk::Fence::null() {
-            image.wait_until_shown(&self.context);
+            image.wait_until_shown(&self.context, Instant::now() + Self::PATIENCE);
         }
         let drawn = [image.drawn];
         if let Err(error) = finished.and_then(|()| queue.signal(drawn[0])) {

@@ -98,11 +98,22 @@ impl Unused<'_> {
 struct Uses<'a> {
     /// The statement that assigns each value, except for the numbers of loops.
     assigned: Vec<Option<&'a Statement>>,
-    /// The writes to each variable.
-    written: Vec<Vec<&'a Statement>>,
+    /// The writes to each variable, and the branch or loop around each.
+    written: Vec<Vec<(&'a Statement, Option<usize>)>>,
+    /// The branches and loops that are looked at so far.
+    around: Vec<Around>,
     /// The values that are known to be used, and those of them whose operands are not yet.
     used: Vec<bool>,
     waiting: Vec<ValueID>,
+}
+
+/// A branch or loop, which only matters if something inside of it does.
+struct Around {
+    /// The condition of a branch, or where a loop starts and ends. Empty once they are known to
+    /// be used.
+    needs: Vec<ValueID>,
+    /// The one around it.
+    outer: Option<usize>,
 }
 
 impl<'a> Uses<'a> {
@@ -114,18 +125,20 @@ impl<'a> Uses<'a> {
         let mut uses = Self {
             assigned: vec![None; values],
             written: vec![Vec::new(); locals],
+            around: Vec::new(),
             used: vec![false; values],
             waiting: Vec::new(),
         };
-        Statement::walk(&kernel.body, &mut |statement| uses.note(statement));
+        uses.note_block(&kernel.body, None);
         let mut read = vec![false; locals];
         let mut found: Vec<LocalID> = kernel.interface.clone().locals().map(|id| *id).collect();
         let mut operands = Vec::new();
         loop {
             while let Some(id) = found.pop() {
                 if !std::mem::replace(&mut read[id.0 as usize], true) {
-                    for statement in std::mem::take(&mut uses.written[id.0 as usize]) {
+                    for (statement, around) in std::mem::take(&mut uses.written[id.0 as usize]) {
                         statement.collect_operands(&mut operands);
+                        uses.reach(around);
                     }
                     uses.mark(&mut operands);
                 }
@@ -149,23 +162,60 @@ impl<'a> Uses<'a> {
         }
     }
 
-    /// Notes what a statement assigns or writes, and marks what has an effect of its own.
-    fn note(&mut self, statement: &'a Statement) {
-        let mut operands = Vec::new();
-        match statement {
-            Statement::Let(id, op) => {
-                self.assigned[id.0 as usize] = Some(statement);
-                if !op.is_removable() {
-                    operands.push(*id);
-                }
+    /// Marks what decides whether something in a branch or loop runs, as that matters.
+    fn reach(&mut self, mut around: Option<usize>) {
+        while let Some(index) = around {
+            let mut needs = std::mem::take(&mut self.around[index].needs);
+            if needs.is_empty() {
+                return;
             }
-            Statement::Texture(ids, _) => {
-                ids.iter().for_each(|id| self.assigned[id.0 as usize] = Some(statement));
-            }
-            Statement::StoreLocal { id, .. } => self.written[id.0 as usize].push(statement),
-            Statement::While { condition, .. } => operands.push(*condition),
-            _ => statement.collect_operands(&mut operands),
+            self.mark(&mut needs);
+            around = self.around[index].outer;
         }
-        self.mark(&mut operands);
+    }
+
+    /// Notes what the statements of a block assign or write, and marks what has an effect of its
+    /// own.
+    fn note_block(&mut self, block: &'a Block, around: Option<usize>) {
+        for statement in block {
+            let mut inside = around;
+            let mut operands = Vec::new();
+            let has_effect = match statement {
+                Statement::Let(id, op) => {
+                    self.assigned[id.0 as usize] = Some(statement);
+                    operands.push(*id);
+                    !op.is_removable()
+                }
+                Statement::Texture(ids, _) => {
+                    ids.iter().for_each(|id| self.assigned[id.0 as usize] = Some(statement));
+                    false
+                }
+                Statement::StoreLocal { id, .. } => {
+                    self.written[id.0 as usize].push((statement, around));
+                    false
+                }
+                Statement::If { .. } | Statement::For { .. } => {
+                    let mut needs = Vec::new();
+                    statement.collect_operands(&mut needs);
+                    self.around.push(Around { needs, outer: around });
+                    inside = Some(self.around.len() - 1);
+                    false
+                }
+                // (It may never end.)
+                Statement::While { condition, .. } => {
+                    operands.push(*condition);
+                    true
+                }
+                _ => {
+                    statement.collect_operands(&mut operands);
+                    true
+                }
+            };
+            if has_effect {
+                self.mark(&mut operands);
+                self.reach(around);
+            }
+            statement.blocks().into_iter().flatten().for_each(|block| self.note_block(block, inside));
+        }
     }
 }

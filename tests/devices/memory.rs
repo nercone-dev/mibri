@@ -1,6 +1,8 @@
 //! How much memory there is, and how it goes back.
 
 use super::*;
+use std::alloc::Layout;
+use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -61,4 +63,82 @@ fn what_is_left_of_a_device_follows_its_buffers() {
         drop(buffers);
         expect_missing(0);
     }
+}
+
+/// Whole pages of the host, on any system.
+struct Pages(NonNull<u32>);
+
+impl Pages {
+    const LAYOUT: Layout = match Layout::from_size_align(128 << 10, 64 << 10) {
+        Ok(layout) => layout,
+        Err(_) => panic!("no such layout"),
+    };
+    const LENGTH: usize = Self::LAYOUT.size() / size_of::<u32>();
+
+    fn new() -> Self {
+        // SAFETY: the size is not zero.
+        Self(NonNull::new(unsafe { std::alloc::alloc_zeroed(Self::LAYOUT) }).unwrap().cast())
+    }
+
+    fn numbers(&self) -> NonNull<[u32]> {
+        NonNull::slice_from_raw_parts(self.0, Self::LENGTH)
+    }
+
+    fn read(&self) -> Vec<u32> {
+        // SAFETY: whoever calls this waited for all work on them.
+        unsafe { self.numbers().as_ref() }.to_vec()
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: they were allocated with this layout, and no buffer is left.
+        unsafe { std::alloc::dealloc(self.0.as_ptr().cast(), Self::LAYOUT) };
+    }
+}
+
+#[kernel]
+fn raise(values: &mut [u32]) {
+    let i = Global::id().x;
+    values[i] = values[i] + i;
+}
+
+/// Memory of the host is used in place. A second import of it is a buffer of its own or an error, and
+/// never takes the memory from the first.
+#[test]
+fn memory_of_the_host_can_be_imported() {
+    Devices::each(|device| {
+        let pages = Pages::new();
+        let length = Pages::LENGTH as u32;
+        // SAFETY: the pages outlive the buffers and all work on them.
+        let import = || unsafe { device.import(pages.numbers()) };
+        let first = match import() {
+            Ok(first) => first,
+            // (Not every driver of Vulkan can.)
+            Err(Error::Unavailable(_)) => return,
+            Err(error) => panic!("{error}"),
+        };
+        device.run(raise(&first), length).unwrap().wait().unwrap();
+        let mut rounds = 1;
+        for _ in 0..3 {
+            match import() {
+                Ok(second) => {
+                    device.run(raise(&second), length).unwrap().wait().unwrap();
+                    rounds += 1;
+                }
+                Err(error) => assert!(matches!(error, Error::Invalid(_)), "{error}"),
+            }
+            device.run(raise(&first), length).unwrap().wait().unwrap();
+            rounds += 1;
+            assert!(pages.read().into_iter().eq((0..length).map(|i| i * rounds)));
+        }
+        drop(first);
+        device.wait().unwrap();
+        // Once the first is gone, everybody can.
+        let again = import().unwrap();
+        device.run(raise(&again), length).unwrap().wait().unwrap();
+        assert!(pages.read().into_iter().eq((0..length).map(|i| i * (rounds + 1))));
+        drop(again);
+        device.wait().unwrap();
+    });
 }

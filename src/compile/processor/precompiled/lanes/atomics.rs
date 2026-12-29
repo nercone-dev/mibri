@@ -32,6 +32,60 @@ impl Memory {
         mask.zip3(places, value, |mask, place, value| unsafe { Self::atomic_if(mask != 0, place, value, f) })
     }
 
+    /// Reads the bits of a number that other threads may add to.
+    ///
+    /// # Safety
+    ///
+    /// The place is aligned, and other threads change it with atomic operations only.
+    #[inline(always)]
+    pub unsafe fn seen(place: *mut u32) -> u32 {
+        // SAFETY: the caller vouches for the place.
+        unsafe { AtomicU32::from_ptr(place) }.load(Ordering::Relaxed)
+    }
+
+    /// Adds to an `f32`, given as its bits, and gives those from before. `seen` is what the place
+    /// held a moment ago, which mostly is still there.
+    ///
+    /// # Safety
+    ///
+    /// As for [`seen`](Self::seen).
+    #[inline]
+    pub unsafe fn add_float(place: *mut u32, value: u32, mut seen: u32) -> u32 {
+        // SAFETY: the caller vouches for the place.
+        let place = unsafe { AtomicU32::from_ptr(place) };
+        loop {
+            let sum = (f32::from_bits(seen) + f32::from_bits(value)).to_bits();
+            match place.compare_exchange_weak(seen, sum, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(before) => return before,
+                Err(now) => seen = now,
+            }
+        }
+    }
+
+    /// The same for the lanes of a mask. The others get zero.
+    ///
+    /// # Safety
+    ///
+    /// As for [`seen`](Self::seen), in the lanes of the mask.
+    #[inline(always)]
+    pub unsafe fn add_floats<const N: usize>(
+        mask: Mask<N>,
+        places: Lanes<*mut u8, N>,
+        value: Lanes<u32, N>,
+    ) -> Lanes<u32, N> {
+        // All are read first: a processor waits for several places at once, but for none while it
+        // changes another one.
+        // SAFETY: the caller vouches for the places.
+        let seen = mask.zip(places, |mask, place| if mask != 0 { unsafe { Self::seen(place.cast()) } } else { 0 });
+        Lanes(from_fn(|lane| {
+            if mask.0[lane] == 0 {
+                return 0;
+            }
+            // SAFETY: as above.
+            unsafe { Self::add_float(places.0[lane].cast(), value.0[lane], seen.0[lane]) }
+        }))
+    }
+
     /// Exchanges what equals `expected` in the lanes of a mask.
     ///
     /// # Safety

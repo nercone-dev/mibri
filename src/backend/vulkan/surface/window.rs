@@ -64,7 +64,7 @@ impl Window {
                 }
                 (_, RawWindowHandle::Win32(window)) => {
                     let info = vk::Win32SurfaceCreateInfoKHR::default()
-                        .hinstance(window.hinstance.map_or(0, |h| h.get()))
+                        .hinstance(window.hinstance.map_or_else(Self::program, |h| h.get()))
                         .hwnd(window.hwnd.get());
                     ash::khr::win32_surface::Instance::new(entry, instance).create_win32_surface(&info, None)
                 }
@@ -77,5 +77,13 @@ impl Window {
             }
         };
         surface.map_err(Context::error)
+    }
+
+    /// The handle of the running program, which Windows wants to have and windows need not name.
+    fn program() -> isize {
+        #[cfg(windows)]
+        return crate::system::Library::program();
+        #[cfg(not(windows))]
+        0
     }
 }

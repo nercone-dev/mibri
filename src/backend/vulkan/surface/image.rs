@@ -39,22 +39,23 @@ impl Image {
         self.uses.append(&mut Lock::get(&texture.uses));
     }
 
-    /// Waits until neither work nor the window system needs the image any more.
-    pub fn wait(&mut self, context: &Context) {
+    /// Waits until no work uses the image any more.
+    pub fn wait_until_unused(&mut self) {
         self.uses.drain(..).for_each(|usage| usage.wait());
-        self.wait_until_shown(context);
     }
 
     /// Waits until the window system does not need the semaphore any more, and makes the fence ready
     /// for the next time.
-    pub fn wait_until_shown(&mut self, context: &Context) {
+    pub fn wait_until_shown(&mut self, context: &Context, deadline: Instant) {
         let Some(queue) = self.shown_by.take() else { return };
         if self.shown == vk::Fence::null() {
             return Self::wait_until_idle(context, &queue);
         }
         let (device, fences) = (&context.device, [self.shown]);
+        // (With no time left this only asks.)
+        let left = deadline.saturating_duration_since(Instant::now()).as_nanos() as u64;
         // SAFETY: the fence was given to the window system and not reset.
-        if unsafe { device.wait_for_fences(&fences, true, VulkanSurface::PATIENCE.as_nanos() as u64) }.is_err() {
+        if unsafe { device.wait_for_fences(&fences, true, left) }.is_err() {
             // The queue waits for the fences of what it showed, too.
             Self::wait_until_idle(context, &queue);
         }

@@ -120,3 +120,17 @@ fn every_invocation_runs_once() {
         }
     });
 }
+
+/// As many as an axis can have at most, or an error: never none without a word.
+#[test]
+fn the_largest_dispatches_are_not_lost() {
+    // (Others would go through all of them, which takes seconds.)
+    for device in Devices::all().iter().filter(|device| device.info().backend == BackendKind::Metal) {
+        let out = device.buffer_from(&[0u32; 4]).unwrap();
+        let ran = device.run(mark(&out), u32::MAX).and_then(|fence| fence.wait());
+        assert!(ran.is_err() || out.read().unwrap() == [1; 4]);
+        // The device goes on.
+        device.run(mark(&out), 4).unwrap().wait().unwrap();
+        assert_eq!(out.read().unwrap(), [1; 4]);
+    }
+}

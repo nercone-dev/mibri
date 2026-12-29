@@ -32,9 +32,9 @@ impl Pipeline {
         Flow::if_then(Subgroup::any(any), || {
             let mut covered = Vec::new();
             for (sample, (weights, hit)) in weights.iter().zip(hits).enumerate() {
-                let depth = triangle.depth(*weights);
-                let mut hit =
-                    hit & depth.compare(CompareOp::Ge, triangle.zero) & depth.compare(CompareOp::Le, 1.0f32.constant());
+                let mut hit = hit & triangle.is_between_planes(*weights);
+                // (On a plane rounding may lead beyond it.)
+                let depth = triangle.depth(*weights).max(0.0).min(1.0);
                 if shader.interface.depth.is_none() {
                     hit = hit & self.passes_depth(depth, sample, held);
                 }
@@ -43,7 +43,7 @@ impl Pipeline {
             let any = covered.iter().fold(false.constant(), |any, (hit, _)| any | *hit);
             Flow::if_then(Subgroup::any(any), || {
                 let center = if let [center] = weights[..] { center } else { triangle.weigh((0.5, 0.5)) };
-                self.give_inputs(&shader.interface, triangle, Self::bounded(any, center));
+                self.give_inputs(&shader.interface, triangle, any, Self::bounded(any, center));
                 let discarded = Flow::variable(false.constant());
                 let results = shader.discard_into(discarded).run();
                 self.write_samples(&results, covered, discarded, held, |sample| {
@@ -111,8 +111,9 @@ impl Pipeline {
         [0, 1, 2].map(|i: usize| square.select::<f32>(weights[i], corner_only[i]))
     }
 
-    /// Writes the variables that a fragment shader reads, for a place with these weights.
-    fn give_inputs(&self, interface: &Interface, triangle: &Triangle, weights: [Expr<f32>; 3]) {
+    /// Writes the variables that a fragment shader reads, for a place with these weights. `any` says
+    /// whether the triangle is in the pixel.
+    fn give_inputs(&self, interface: &Interface, triangle: &Triangle, any: Expr<bool>, weights: [Expr<f32>; 3]) {
         let whole = weights[0] + weights[1] + weights[2];
         for (n, (id, varying)) in (0u32..).zip(&interface.varyings) {
             let (varyings, first) = triangle.varyings;
@@ -129,7 +130,10 @@ impl Pipeline {
         }
         if let Some(place) = interface.fragment_position {
             let divisor = whole / Triangle::sum(weights, triangle.w);
-            let position = [triangle.pixel.x() + 0.5, triangle.pixel.y() + 0.5, triangle.depth(weights), divisor];
+            // (Pixels beside the triangle keep what lies beyond the planes, for derivatives.)
+            let depth = triangle.depth(weights);
+            let depth = any.select::<f32>(depth.max(0.0).min(1.0), depth);
+            let position = [triangle.pixel.x() + 0.5, triangle.pixel.y() + 0.5, depth, divisor];
             place.into_iter().zip(position).for_each(|(id, value)| InlineShader::store(id, value.id()));
         }
         if let Some(id) = interface.front_facing {
@@ -175,8 +179,9 @@ impl Triangle {
         let z = [rows[0].w(), rows[1].w(), rows[2].w()];
         let w = [rows[3].x(), rows[3].y(), rows[3].z()];
         // Measured from one corner, so that a triangle of one depth has just
-        // this depth everywhere: other triangles are compared with it.
-        let base = w[0].compare(CompareOp::Gt, zero).select::<f32>(z[0] / w[0], zero);
+        // this depth everywhere: other triangles are compared with it. (Any number would do. That
+        // of a corner just before the eye can be huge, and take all digits from the depths.)
+        let base = w[0].compare(CompareOp::Gt, zero).select::<f32>((z[0] / w[0]).max(0.0).min(1.0), zero);
         let rest = [0, 1, 2].map(|i: usize| w[i].mul_add(-base, z[i]));
         Self { batch, pixel, rows, flags, counter_clockwise, varyings, zero, w, base, rest }
     }
@@ -196,6 +201,14 @@ impl Triangle {
 
     fn depth(&self, weights: [Expr<f32>; 3]) -> Expr<f32> {
         self.base + Self::sum(weights, self.rest) / Self::sum(weights, self.w)
+    }
+
+    /// Whether the depth at a place with these weights is from 0 to 1. This is asked before the
+    /// division: what lies on a plane is not beyond it, however the quotient is rounded.
+    fn is_between_planes(&self, weights: [Expr<f32>; 3]) -> Expr<bool> {
+        // (Both sums are rounded alike, so one of smaller numbers is never the larger one.)
+        let z = Self::sum(weights, [0, 1, 2].map(|i: usize| self.rows[i].w()));
+        z.compare(CompareOp::Ge, self.zero) & z.compare(CompareOp::Le, Self::sum(weights, self.w))
     }
 
     /// Whether a place with these weights belongs to the triangle, if it is `inside` of the

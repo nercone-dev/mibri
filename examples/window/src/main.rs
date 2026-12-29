@@ -39,9 +39,16 @@ struct Example {
     shown: Option<Shown>,
     /// Frames until the example ends by itself.
     frames: Option<u32>,
+    /// Why the example ended before anyone asked for it.
+    failure: Option<Box<dyn std::error::Error>>,
 }
 
 impl Example {
+    fn fail(&mut self, events: &ActiveEventLoop, error: impl Into<Box<dyn std::error::Error>>) {
+        self.failure.get_or_insert(error.into());
+        events.exit();
+    }
+
     fn draw(&mut self) -> Result<()> {
         let Some(Shown { window, surface, is_hidden }) = &mut self.shown else { return Ok(()) };
         // Nobody would see it. When that changes there is an event, which asks for the next
@@ -93,25 +100,18 @@ impl ApplicationHandler for Example {
         let attributes = Window::default_attributes().with_title("Mibri");
         let window = match events.create_window(attributes) {
             Ok(window) => Arc::new(window),
-            Err(error) => {
-                eprintln!("no window: {error}");
-                return events.exit();
-            }
+            Err(error) => return self.fail(events, format!("no window: {error}")),
         };
         let size = window.inner_size();
         match Surface::new(&self.device, window.clone(), size.width, size.height) {
             Ok(surface) => self.shown = Some(Shown { window, surface, is_hidden: false }),
-            Err(error) => {
-                eprintln!("no surface: {error}");
-                events.exit();
-            }
+            Err(error) => self.fail(events, format!("no surface: {error}")),
         }
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if let Err(error) = self.handle(events, event) {
-            eprintln!("{error}");
-            events.exit();
+            self.fail(events, error);
         }
         if self.frames == Some(0) {
             events.exit();
@@ -128,7 +128,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     };
     println!("{:?}", device.info());
     let frames = arguments.next().map(|frames| frames.parse()).transpose()?;
-    let mut example = Example { device, start: Instant::now(), shown: None, frames };
+    let mut example = Example { device, start: Instant::now(), shown: None, frames, failure: None };
     EventLoop::new()?.run_app(&mut example)?;
-    Ok(())
+    example.failure.map_or(Ok(()), Err)
 }

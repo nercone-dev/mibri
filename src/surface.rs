@@ -120,6 +120,8 @@ impl Surface {
             self.canvas = None;
         }
         if width != 0 && height != 0 {
+            // (Some systems would give smaller images without a word.)
+            TextureDescriptor::new(self.object.format(), width, height).target().check()?;
             self.object.configure(width, height, self.vsync)?;
         }
         // Only now: frames are described with the size their images have.

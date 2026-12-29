@@ -20,6 +20,20 @@ impl Library {
         0
     }
 
+    /// Adds to a float, unless the first try did: that found `old` where it expected `seen`.
+    ///
+    /// # Safety
+    ///
+    /// The place is one for an atomic `f32`. (All have 64 bits, as the arguments of a call have
+    /// the same type.)
+    pub unsafe extern "C" fn add_float(place: u64, value: u64, seen: u64, old: u64) -> u32 {
+        if old == seen {
+            return old as u32;
+        }
+        // SAFETY: the writer only uses this for atomic operations, whose places are checked.
+        unsafe { Memory::add_float(std::ptr::with_exposed_provenance_mut(place as usize), value as u32, old as u32) }
+    }
+
     pub extern "C" fn rem32(a: f32, b: f32) -> f32 {
         a % b
     }

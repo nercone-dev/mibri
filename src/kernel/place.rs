@@ -199,6 +199,11 @@ impl PlaceBase {
         };
         Builder::with(|b| {
             self.expect_usable(b);
+            // (A buffer has no type of its own: what is wider would reach what lies behind the element.)
+            let found = b.scalar(value);
+            if found != leaf.scalar {
+                b.error(format!("a {found:?} is written to a place for a {:?}", leaf.scalar));
+            }
             b.push(statement);
         });
     }
