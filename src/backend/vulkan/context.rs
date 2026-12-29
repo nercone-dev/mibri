@@ -105,6 +105,7 @@ impl Context {
     }
 
     /// Destroys a fence as soon as it is signalled, which may already be so.
+    #[cfg(feature = "surface")]
     pub fn destroy_later(&self, fence: vk::Fence) {
         let mut late = Lock::get(&self.late);
         late.push(fence);
