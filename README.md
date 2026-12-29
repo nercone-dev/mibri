@@ -1,7 +1,6 @@
 # Mibri
 
-A fast, high-performance, and versatile library for GPU-based image rendering and high-speed
-parallel computation.
+A library for efficiently executing various operations on CPUs and GPUs.
 
 A kernel or shader is a Rust function in your program. Mibri compiles it for the device it runs on:
 a CPU, or a GPU through Vulkan, CUDA, HIP (ROCm) or Metal. This happens while the program runs or,
