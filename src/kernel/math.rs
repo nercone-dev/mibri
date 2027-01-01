@@ -341,10 +341,24 @@ impl<T: Float> Expr<T> {
 
     /// The hyperbolic tangent.
     pub fn tanh(self) -> Self {
-        // Beyond this the result is 1 to the last place, and `cosh` would be
-        // infinite.
-        let size = self.abs().min(Self::number(40.0));
-        let result = (size.sinh() / size.cosh()).copysign(self);
+        let format = Format::of::<T>();
+        let (one, two) = (Self::number(1.0), Self::number(2.0));
+        let size = self.abs();
+        // Away from zero it is what 1 lacks, which is small: its error counts for
+        // little.
+        let large = one - two / ((size * two).exp() + one);
+        // Near zero it is the number less a small part of it, which is
+        // (x cosh x - sinh x) / cosh x, so that rounding the part hardly shows.
+        let mut factorial = 1.0;
+        let terms: Vec<f64> = (1..=format.sine)
+            .map(|n| {
+                factorial *= (2 * n * (2 * n + 1)) as f64;
+                (2 * n) as f64 / factorial
+            })
+            .collect();
+        let square = size * size;
+        let small = size - size * square * Self::series(square, terms.into_iter()) / size.cosh();
+        let result = size.lt(Self::number(0.5)).select(small, large).copysign(self);
         self.is_nan().select(self, result)
     }
 }

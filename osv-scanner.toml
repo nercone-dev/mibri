@@ -1,0 +1,9 @@
+# OSV-Scanner: read by the test-osv job of nercone-dev/workflows' test.yml.
+
+# ttf-parser is no longer maintained; no vulnerability is reported in it. It is
+# in Cargo.lock for the window of examples/window alone (winit, sctk-adwaita,
+# ab_glyph), which draws the title bar on Wayland. Mibri itself does not depend
+# on it.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+reason = "Unmaintained, not a vulnerability; only examples/window depends on it, through winit."
