@@ -124,7 +124,7 @@ crate of its own and give that crate `opt-level = 3`:
 opt-level = 3
 ```
 
-On x86-64, each kernel is compiled twice: for every processor, and for those with AVX2. The
+On x86 (with 64 and 32 bits), each kernel is compiled twice: for every processor, and for those with AVX2. The
 program chooses when it runs.
 
 ## Details

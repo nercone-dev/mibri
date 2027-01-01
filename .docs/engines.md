@@ -74,6 +74,49 @@ macros always fill an array first. One that was made with `ir::Builder` need not
 become an index: that is why every element has to hold one definite number, which a language of
 shaders does not promise by itself.
 
+## Machines
+
+The JIT (`src/compile/jit/`) goes through a kernel once for all processors. A `Machine` writes the
+instructions of one of them. To add a processor is to add a machine, and to name its architecture in
+`jit/mod.rs`, `tests/jit.rs`, `tests/random.rs` and, for how it renews its caches, in `jit/memory/`.
+
+| Machine | Integers of 64 bits | |
+|---|---|---|
+| `X86_64`, `AArch64`, `RISCV<true>` | In registers for integers | |
+| `X86_32` | In registers for floats (SSE) | Instructions take operands from the frame and numbers (`Machine::DIRECT`) |
+| `AArch32` | In registers for floats (VFP) | NEON computes with them where it exists, and never with floats: it takes subnormal ones for zero |
+| `RISCV<false>` | In pairs of registers | |
+
+Why integers of 64 bits are where they are: kernels have few of them, as indices and positions are
+`u32`. x86 has 7 registers for integers and ARM 14, some of which every step needs for itself, so
+pairs would leave nothing for the `u32`. Both can move 64 bits between the two kinds of registers.
+RISC-V with 32 bits cannot, and has 31.
+
+Considered and not chosen:
+
+- **Rewriting integers of 64 bits as two of 32 in `ir`**, before the machines. It needs operations
+  that the kernel language does not have (carries, the high half of a product), and hides from x86 and
+  NEON that they can add 64 bits at once.
+- **Keeping them on the stack always.** Simple, and hashes of 64 bits would mostly wait for memory.
+- **One machine for x86 with 32 and 64 bits.** The opcodes are the same and little else: registers,
+  calls, operands in memory, everything about 64 bits.
+
+What takes dozens of instructions calls a function of Rust (`Helper`), which computes with
+`ir::Arithmetic`, so it is right by definition: quotients of 64 bits on all machines of 32, their
+conversions from and to floats, quotients on ARM without divisions, and counting bits on RISC-V
+without Zbb. It takes its operands from the frame, and the machine saves what it may change.
+
+Easy to get wrong:
+
+- **RISC-V holds a `u32` with the sign of its bits** in 64-bit registers. An index has to lose it
+  before it becomes part of an address.
+- **RISC-V converts a NaN to the largest integer**, and divides by zero to -1.
+- **ARM shifts by the low byte of a register**: by 32 or more nothing is left, so distances are cut.
+- **Jumps with a condition reach 4 kibibytes on RISC-V.** A kernel that needs more is translated again
+  with longer ones.
+- **The caches of other processors.** On ARM and RISC-V, only the system can renew them for a program
+  (`cacheflush`, `riscv_flush_icache`). Neither is known here for systems other than Linux.
+
 ## What a backend promises
 
 - **Order.** Work happens in the order in which it was asked for. `Memory::read` and `write`

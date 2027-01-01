@@ -20,8 +20,9 @@ unsafe impl Sync for Product {}
 
 impl Product {
     /// The rows of a tile of `c`, and the elements of its rows: as many sums as
-    /// processors have registers for, beside what they are made of.
-    const HEIGHT: usize = 6;
+    /// processors have registers for, beside what they are made of. (Programs for x86
+    /// with 32 bits reach half as many.)
+    const HEIGHT: usize = if cfg!(target_arch = "x86") { 2 } else { 6 };
     const WIDTH: usize = 16;
     /// The products that each sum takes before the next tile, so that what they are
     /// read from stays near.
@@ -59,9 +60,9 @@ impl Product {
     /// Whether the processor has products and sums that are rounded once. Without
     /// them, they would be computed step by step.
     fn is_fused() -> bool {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         return std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         return cfg!(target_arch = "aarch64");
     }
 
@@ -113,15 +114,15 @@ impl Product {
     }
 
     fn tile(factors: &[[f32; Self::HEIGHT]], rows: &[[f32; Self::WIDTH]]) -> [[f32; Self::WIDTH]; Self::HEIGHT] {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         #[target_feature(enable = "avx2,fma")]
         fn tile(factors: &[[f32; Product::HEIGHT]], rows: &[[f32; Product::WIDTH]]) -> [[f32; Product::WIDTH]; Product::HEIGHT] {
             Product::sums(factors, rows)
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         // SAFETY: `is_fused` found both features.
         let sums = unsafe { tile(factors, rows) };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         let sums = Self::sums(factors, rows);
         sums
     }

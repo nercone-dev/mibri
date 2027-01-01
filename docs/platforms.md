@@ -19,10 +19,32 @@ used.
 | | `Precompiled` | `JIT` | `Interpreter` |
 |---|---|---|---|
 | Which kernels | Those that a build script [found](precompiling.md) | All others, where this is possible | What is left |
-| Where | Everywhere | x86-64 (with SSE4.1 and POPCNT, as all have since 2008) and AArch64, on systems that let programs make code, with the feature `jit` | Everywhere |
+| Where | Everywhere | The [processors below](#processors-with-the-jit), on systems that let programs make code, with the feature `jit` | Everywhere |
 | Speed | That of Rust that is written by hand | The same to a third of it: one number at a time, without vectors | A tenth to a hundredth |
 
 All of them give the same results.
+
+### Processors with the JIT
+
+| Processor | Needs | Systems |
+|---|---|---|
+| x86-64, and x86 with 32 bits | SSE4.1 and POPCNT: Intel's since 2008 (Atom since 2013), AMD's since 2011 | All |
+| AArch64 | Nothing more | All |
+| AArch32 | ARMv7-A with VFPv3, in a program for any 32-bit ARM | Linux and Android |
+| RISC-V with 64 and 32 bits | The extensions M, A, F and D, in the program's target (as in `riscv64gc`) | Linux and Android |
+
+More is used where a processor has it: NEON, divisions and the roundings of ARMv8 on AArch32, and Zba
+and Zbb on RISC-V. On other processors, kernels that were not compiled ahead are interpreted.
+
+Integers of 64 bits cost more where registers have 32: everything takes more instructions, and
+quotients, and conversions from and to floats, call a function. Kernels that do with `u32` are faster
+there. RISC-V with 32 bits has no atomic operations on 64 bits (`DeviceInfo::atomic64`).
+
+Kernels that are compiled ahead use what the target of the program has. On x86 there is a copy for
+AVX2 as well. Everywhere else, name what the processor has, as in
+`RUSTFLAGS="-C target-cpu=cortex-a72"` or `"-C target-feature=+v"`.
+
+### Where programs may make code
 
 Only the JIT makes code while the program runs. iOS, tvOS, watchOS and visionOS allow no program to
 do so, and hardened programs on other systems may not either: on macOS, a program with the hardened
@@ -44,7 +66,7 @@ And in what they can do:
 | | |
 |---|---|
 | `f64` | Not on Metal and WebGPU. On Vulkan where the device has it |
-| Atomic operations on 64 bits | Not on Metal and WebGPU. On Vulkan where the device has them |
+| Atomic operations on 64 bits | Not on Metal and WebGPU, and on processors not on RISC-V with 32 bits. On Vulkan where the device has them |
 | Buffers of one kernel | 30 on Metal, 8 or more on WebGPU, 65,536 elsewhere |
 | Arrays of one kernel | 64 KiB, and 8 KiB on WebGPU |
 
@@ -78,7 +100,9 @@ And in what they can do:
 | Backend | Hardware | System |
 |---|---|---|
 | CPU (all engines), Metal | Apple M5 | macOS 27 |
-| CPU (all engines) | Ryzen 9 5900XT | Fedora 45 |
+| CPU (all engines) | Ryzen 9 5900XT, in programs with 64 and with 32 bits | Fedora 45 |
+| CPU (all engines) | AArch32 and RISC-V with 64 bits, by QEMU only | Linux |
+| CPU (JIT and interpreter) | RISC-V with 32 bits, by QEMU only | Linux |
 | Vulkan | Radeon RX 9060 XT (RADV), and llvmpipe | Fedora 45, Mesa 26.3 |
 | HIP | Radeon RX 9060 XT | ROCm 7.2 |
 | WebGPU, and the CPU as WebAssembly | Apple M5 | macOS 27, Chromium 156; Firefox 162 without surfaces |

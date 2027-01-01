@@ -105,6 +105,39 @@ Keep work for a GPU short. One batch that takes more than about two seconds is t
 the driver of an RX 9060 XT, together with the work of other programs
 ([vulkan.md](vulkan.md#faults-of-drivers)).
 
+## Processors that are not there
+
+The machines of the JIT run on other processors through QEMU, and programs for x86 with 32 bits on
+every x86-64 with Linux. With musl, `rust-lld` links them on any system, without a C compiler:
+
+```bash
+CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" cargo test --release --no-run --target armv7-unknown-linux-musleabihf
+```
+
+The same works for `i686-unknown-linux-musl` and `riscv64gc-unknown-linux-musl`. Docker Desktop runs
+the programs in any container of Linux; elsewhere, use `qemu-arm` and `qemu-riscv64`.
+
+`MIBRI_ENGINE=jit` makes every kernel that the JIT refuses an error. `QEMU_CPU` chooses the processor.
+Run `operations`, `random` and `jit` with each of these, as the machines write other instructions for
+them:
+
+| Target | `QEMU_CPU` | |
+|---|---|---|
+| ARM | `max` | ARMv8: NEON, divisions, roundings |
+| | `cortex-a15` | NEON and divisions |
+| | `cortex-a8` | NEON alone |
+| | `cortex-a9,neon=off,vfp-d32=off` | Neither |
+| RISC-V | `max` | Zba and Zbb |
+| | `rv64,zba=off,zbb=off` | Neither |
+
+**RISC-V with 32 bits** has no standard library of Rust to download. Build it (`cargo +nightly -Zbuild-std`,
+target `riscv32gc-unknown-linux-musl`) against a musl and an LLVM libunwind that clang compiled for
+`--target=riscv32-linux-musl -march=rv32gc -mabi=ilp32d`, and run the programs with `qemu-riscv32`.
+
+QEMU shows whether results are right, and hardly how fast code is: it translates instructions of
+vectors and of floats to slower ones. It also forgives what processors do not, as caches that were not
+renewed.
+
 ## After a change to `ir::Loops` or `ir::Checks`
 
 These decide whether safe code can reach memory that is not its own. Tests alone have missed such

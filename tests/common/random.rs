@@ -4,7 +4,6 @@
 use mibri::ir::{AtomicOp, BinaryOp, Branch, Builder, Operation, Parameter, Repeat, Scalar, Statement, UnaryOp, Value};
 use mibri::{Buffer, Device, Invocation, Result};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A source of numbers that is the same on every machine (xorshift64*).
 #[derive(Clone)]
@@ -659,9 +658,10 @@ impl Comparison {
     pub fn check(device: &Device, reference: &Device, seeds: std::ops::Range<u64>) -> Vec<u64> {
         let mut abilities = Abilities::of(device);
         abilities.float64 &= reference.info().float64;
-        let (next, wrong) = (AtomicU64::new(seeds.start), Mutex::new(Vec::new()));
+        let (rest, wrong) = (Mutex::new(seeds), Mutex::new(Vec::new()));
+        let next = || rest.lock().expect("no thread panics here").next();
         let work = || {
-            while let Some(seed) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|seed| *seed < seeds.end) {
+            while let Some(seed) = next() {
                 let expected = Self::run(reference, seed, abilities, true).expect("the reference runs every kernel");
                 let problem = match Self::run(device, seed, abilities, false) {
                     Ok(results) if results == expected => continue,

@@ -6,11 +6,22 @@
 //! that every kind of processor has for itself.
 
 // Where no machine is written, nothing uses what the machines share.
-#![cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 
+#[cfg(target_arch = "arm")]
+mod aarch32;
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(any(target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "x86"))]
+mod helper;
 mod memory;
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+mod riscv;
+#[cfg(target_arch = "x86")]
+mod x86_32;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -25,8 +36,14 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 /// The machine of this processor.
+#[cfg(target_arch = "arm")]
+type Native = aarch32::AArch32;
 #[cfg(target_arch = "aarch64")]
 type Native = aarch64::AArch64;
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+type Native = riscv::RISCV<{ cfg!(target_arch = "riscv64") }>;
+#[cfg(target_arch = "x86")]
+type Native = x86_32::X86_32;
 #[cfg(target_arch = "x86_64")]
 type Native = x86_64::X86_64<{ cfg!(windows) }>;
 
@@ -52,6 +69,25 @@ struct Place {
     offset: i64,
 }
 
+/// Where a machine holds integers of 64 bits.
+// (Each machine has one of the three.)
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+enum Wides {
+    /// In registers for integers, which are as large.
+    Integers,
+    /// In registers for floats: those for integers have 32 bits.
+    Floats,
+    /// In two registers for integers of 32 bits that follow each other in number
+    /// and in [`Machine::INTEGERS`], where the first one has an even place. The
+    /// first has the low half, and its number stands for both.
+    ///
+    /// Values from the stack pass through the three pairs here. The second and the
+    /// third may share registers with [`Machine::INTEGER_SCRATCH`] except for its
+    /// first one: no step needs both.
+    Pairs([Register; 3]),
+}
+
 /// What a function keeps on the stack.
 #[derive(Clone, Debug)]
 struct Frame {
@@ -70,9 +106,10 @@ struct Frame {
 /// Writes the machine code of one kind of processor: a method for each step that
 /// [`Translator`] takes.
 ///
-/// Values are in registers as [`Arithmetic`] has them: integers and `bool` as the
-/// bits of the value with zeros above, in a register for integers, and floats in
-/// a register for floats. What a method computes has to be what [`Arithmetic`]
+/// Integers and `bool` are in registers for integers, and floats in registers for
+/// floats. What is above the bits of a small integer is for the machine to choose,
+/// as every method is told the type. Where integers of 64 bits are, says
+/// [`Machine::WIDES`]. What a method computes has to be what [`Arithmetic`]
 /// gives. The register that a method writes (`to`) is never one that it reads.
 ///
 /// The function that is written has the type [`RowFunction`]. It keeps the
@@ -86,6 +123,21 @@ trait Machine: Sized {
     /// The registers that values from the stack pass through.
     const INTEGER_SCRATCH: [Register; 4];
     const FLOAT_SCRATCH: [Register; 3];
+    const WIDES: Wides;
+    /// The integer that an address is.
+    const ADDRESS: Scalar;
+    /// Whether the processor changes integers of 64 bits in memory in one step.
+    const ATOMIC64: bool = true;
+    /// Whether instructions take operands from the frame, and integers that are
+    /// constants, as well as from registers. Then these are not loaded before they
+    /// are used.
+    const DIRECT: bool = false;
+
+    /// The register that stands for a slot of the frame in every method, if the
+    /// machine is [`Machine::DIRECT`] and has one for it.
+    fn direct(_slot: u32) -> Option<Register> {
+        None
+    }
 
     /// Whether this processor has every instruction that the machine writes.
     fn supported() -> Result<()>;
@@ -116,8 +168,9 @@ trait Machine: Sized {
     fn spill(&mut self, scalar: Scalar, slot: u32, from: Register);
     /// Loads a value from a slot of the frame.
     fn fill(&mut self, scalar: Scalar, to: Register, slot: u32);
-    /// `bits` bits of a slot of the arguments, from bit `shift` on, as an integer.
-    fn argument(&mut self, to: Register, slot: u32, shift: u32, bits: u32);
+    /// The integer or `bool` in a slot of the arguments, from bit `shift` on, which
+    /// is zero or 32.
+    fn argument(&mut self, scalar: Scalar, to: Register, slot: u32, shift: u32);
     /// What the function was called with, as a `u32`: `start`, `end`, `y`, `z`.
     fn input(&mut self, to: Register, input: u32);
 
@@ -134,16 +187,18 @@ trait Machine: Sized {
     /// Reads a scalar of a buffer once.
     fn load(&mut self, scalar: Scalar, to: Register, place: Place);
     fn store(&mut self, scalar: Scalar, place: Place, value: Register);
-    /// The address of a place, as an integer of 64 bits.
+    /// The address of a place, as a [`Machine::ADDRESS`].
     fn address(&mut self, to: Register, place: Place);
     /// The element `index` (a `u32`) of an array of the frame.
     fn load_element(&mut self, scalar: Scalar, to: Register, array: u32, index: Register);
     fn store_element(&mut self, scalar: Scalar, array: u32, index: Register, value: Register);
     /// Changes an integer of 32 or 64 bits at an address in one step that no
-    /// other thread sees half of, and gives the old value.
+    /// other thread sees half of, and gives the old value. The address is in the
+    /// first scratch register.
     fn atomic(&mut self, op: AtomicOp, scalar: Scalar, to: Register, address: Register, value: Register);
     /// Stores `new` at an address if the integer of 32 or 64 bits there is
-    /// `expected`, in one step, and gives the old value.
+    /// `expected`, in one step, and gives the old value. The address is in the first
+    /// scratch register.
     fn compare_exchange(&mut self, scalar: Scalar, to: Register, address: Register, expected: Register, new: Register);
 }
 
@@ -174,10 +229,10 @@ impl Variable {
         self.0 as usize
     }
 
-    /// The type of what it holds.
-    fn scalar(self, kernel: &Kernel) -> Scalar {
+    /// The type of what it holds on a machine.
+    fn scalar<M: Machine>(self, kernel: &Kernel) -> Scalar {
         let values = kernel.types.iter().chain(&kernel.locals);
-        values.copied().nth(self.index()).unwrap_or(Scalar::U64)
+        values.copied().nth(self.index()).unwrap_or(M::ADDRESS)
     }
 }
 
@@ -224,6 +279,8 @@ impl Life {
 /// their types, and that no access is checked any more.
 struct Lives<'a> {
     kernel: &'a Kernel,
+    /// [`Machine::ATOMIC64`].
+    atomic64: bool,
     /// The first slot of each parameter in the arguments.
     slots: Vec<u32>,
     /// The life of each [`Variable`] that the kernel uses.
@@ -256,11 +313,12 @@ struct Lives<'a> {
 }
 
 impl<'a> Lives<'a> {
-    fn new(kernel: &'a Kernel) -> Result<Self> {
+    fn new<M: Machine>(kernel: &'a Kernel) -> Result<Self> {
         let count = Variable::count(kernel)?;
         let locals = kernel.locals.len();
         let mut lives = Self {
             kernel,
+            atomic64: M::ATOMIC64,
             slots: kernel.slots().0,
             lives: vec![None; count],
             zeroed: vec![false; locals],
@@ -477,6 +535,11 @@ impl<'a> Lives<'a> {
         }
     }
 
+    /// Whether the machine changes values of a type in memory in one step.
+    fn is_atomic(&self, scalar: Scalar) -> bool {
+        scalar.bytes() == 4 || (scalar.bytes() == 8 && self.atomic64)
+    }
+
     fn operation(&mut self, operation: &Operation) -> Result<()> {
         let mut used = Ok(());
         operation.operands(|value| {
@@ -511,11 +574,11 @@ impl<'a> Lives<'a> {
             }
             Operation::Atomic { access, value, .. } => {
                 self.access(&access)?;
-                kernel.scalar(value).is_integer() && kernel.scalar(value).bytes() >= 4
+                kernel.scalar(value).is_integer() && self.is_atomic(kernel.scalar(value))
             }
             Operation::CompareExchange { access, new, .. } => {
                 self.access(&access)?;
-                kernel.scalar(new).bytes() >= 4
+                self.is_atomic(kernel.scalar(new))
             }
         };
         match exists {
@@ -525,12 +588,32 @@ impl<'a> Lives<'a> {
     }
 }
 
+/// What a machine has registers of, or pairs of them, for a type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Integer,
+    Float,
+    Pair,
+}
+
+impl Kind {
+    fn of<M: Machine>(scalar: Scalar) -> Self {
+        match (scalar.is_float(), scalar.bytes(), M::WIDES) {
+            (true, ..) | (false, 8, Wides::Floats) => Self::Float,
+            (false, 8, Wides::Pairs(_)) => Self::Pair,
+            (false, ..) => Self::Integer,
+        }
+    }
+}
+
 /// A variable that has a register.
 #[derive(Clone, Copy, Debug)]
 struct Holder {
     variable: usize,
-    /// The number of the register in the list of its kind.
+    /// The number of the register in the list of its kind, the first one of a pair.
     register: usize,
+    /// The registers that it takes, as bits from that of `register` on.
+    taken: u64,
     life: Life,
 }
 
@@ -545,6 +628,10 @@ struct Registers {
 }
 
 impl Registers {
+    /// What a variable takes: a register, or a pair.
+    const ONE: u64 = 0b1;
+    const PAIR: u64 = 0b11;
+
     fn new(all: &'static [Register]) -> Self {
         let all = &all[..all.len().min(u64::BITS as usize)];
         let free = u64::MAX.checked_shr(u64::BITS - all.len() as u32).unwrap_or(0);
@@ -556,18 +643,55 @@ impl Registers {
         let free = &mut self.free;
         self.holders.retain(|holder| {
             let stays = holder.life.end >= start;
-            *free |= (!stays as u64) << holder.register;
+            if !stays {
+                *free |= holder.taken << holder.register;
+            }
             stays
         });
     }
 
-    /// The free register that costs the least.
-    fn take(&mut self) -> Option<usize> {
-        let register = self.free.trailing_zeros();
-        let bit = 1u64.checked_shl(register)?;
-        self.free &= !bit;
-        self.used |= bit;
+    /// The free register that costs the least, or the first one of such a pair.
+    /// `taken` has a bit for one register, or two for a pair.
+    fn take(&mut self, taken: u64) -> Option<usize> {
+        // (Pairs begin at even places.)
+        let free = if taken == Self::ONE { self.free } else { self.free & self.free >> 1 & 0x5555_5555_5555_5555 };
+        let register = free.trailing_zeros();
+        let bits = taken.checked_shl(register)?;
+        self.free &= !bits;
+        self.used |= bits;
         Some(register as usize)
+    }
+
+    /// The place whose holders gain least from it, and what they gain together: a
+    /// register, or a pair, as `taken` says. Every place has a holder.
+    fn least(&self, taken: u64) -> Option<(usize, (u128, Reverse<u32>))> {
+        let width = taken.count_ones() as usize;
+        let mut worths = [(0u128, Reverse(0u32)); u64::BITS as usize];
+        for holder in &self.holders {
+            let last = holder.register + holder.taken.count_ones() as usize - 1;
+            let (gain, Reverse(end)) = holder.life.worth();
+            for (sum, Reverse(latest)) in &mut worths[holder.register / width..=last / width] {
+                *sum = sum.saturating_add(gain);
+                *latest = end.max(*latest);
+            }
+        }
+        let places = worths.into_iter().take(self.all.len() / width).enumerate();
+        places.min_by_key(|(_, worth)| *worth).map(|(place, worth)| (place * width, worth))
+    }
+
+    /// Takes a place from its holders, and gives them to `rest`. All of their
+    /// registers are free then.
+    fn evict(&mut self, register: usize, taken: u64, mut rest: impl FnMut(&Holder)) {
+        let (bits, free) = (taken << register, &mut self.free);
+        self.holders.retain(|holder| {
+            let held = holder.taken << holder.register;
+            let stays = held & bits == 0;
+            if !stays {
+                *free |= held;
+                rest(holder);
+            }
+            stays
+        });
     }
 
     /// The registers that ever held something.
@@ -599,9 +723,13 @@ impl Slots {
 
     /// The home of a variable without a register. A variable whose life began
     /// earlier needs a `new` slot: a free one may have been in use then.
-    fn rest(&mut self, life: &Life, new: bool) -> Home {
-        if let Some(home) = life.rest {
-            return home;
+    fn rest<M: Machine>(&mut self, life: &Life, new: bool) -> Home {
+        match life.rest {
+            // An instruction takes an address from a slot, but not through the
+            // arguments.
+            Some(Home::Argument(_)) if M::DIRECT => {}
+            Some(home) => return home,
+            None => {}
         }
         let free = if new { None } else { self.free.pop() };
         let slot = free.unwrap_or_else(|| {
@@ -635,20 +763,34 @@ impl Homes {
         for (variable, life) in order {
             registers.iter_mut().for_each(|registers| registers.expire(life.start));
             slots.expire(life.start);
-            let registers = &mut registers[Variable(variable as u32).scalar(kernel).is_float() as usize];
-            let home = match registers.take() {
-                Some(register) => {
-                    registers.holders.push(Holder { variable, register, life });
-                    Home::Register(registers.all[register])
-                }
-                None => match registers.holders.iter_mut().min_by_key(|holder| holder.life.worth()) {
-                    Some(holder) if holder.life.worth() < life.worth() => {
-                        homes[holder.variable] = Some(slots.rest(&holder.life, true));
-                        *holder = Holder { variable, life, ..*holder };
-                        Home::Register(registers.all[holder.register])
+            let scalar = Variable(variable as u32).scalar::<M>(kernel);
+            let (kind, taken) = match Kind::of::<M>(scalar) {
+                Kind::Integer => (0, Registers::ONE),
+                Kind::Float => (1, Registers::ONE),
+                Kind::Pair => (0, Registers::PAIR),
+            };
+            let registers = &mut registers[kind];
+            let number = M::DIRECT && !scalar.is_float() && scalar.bytes() <= 4;
+            let home = match life.rest {
+                // It is as good in the instructions that use it.
+                Some(home @ Home::Constant(_)) if number => home,
+                _ => {
+                    let mut register = registers.take(taken);
+                    if register.is_none()
+                        && let Some((place, worth)) = registers.least(taken)
+                        && worth < life.worth()
+                    {
+                        registers.evict(place, taken, |holder| homes[holder.variable] = Some(slots.rest::<M>(&holder.life, true)));
+                        register = registers.take(taken);
                     }
-                    _ => slots.rest(&life, false),
-                },
+                    match register {
+                        Some(register) => {
+                            registers.holders.push(Holder { variable, register, taken, life });
+                            Home::Register(registers.all[register])
+                        }
+                        None => slots.rest::<M>(&life, false),
+                    }
+                }
             };
             homes[variable] = Some(home);
         }
@@ -686,9 +828,8 @@ struct Translator<'a, M: Machine> {
     started: u32,
     /// The end of the function.
     exit: Label,
-    /// How many scratch registers for integers and for floats the statement in
-    /// work has taken.
-    scratch: [usize; 2],
+    /// How many scratch registers of each [`Kind`] the statement in work has taken.
+    scratch: [usize; 3],
 }
 
 impl<'a, M: Machine> Translator<'a, M> {
@@ -698,7 +839,7 @@ impl<'a, M: Machine> Translator<'a, M> {
         let mut machine = M::new(&homes.frame, far);
         let exit = machine.label();
         let (loops, inside) = (Vec::new(), Vec::new());
-        let mut translator = Self { kernel, homes, lives, machine, loops, inside, started: 0, exit, scratch: [0; 2] };
+        let mut translator = Self { kernel, homes, lives, machine, loops, inside, started: 0, exit, scratch: [0; 3] };
         translator.start();
         translator.block(&kernel.body);
         translator.machine.bind(exit);
@@ -711,7 +852,7 @@ impl<'a, M: Machine> Translator<'a, M> {
         self.bases(0);
         for (local, scalar) in self.kernel.locals.iter().enumerate() {
             if self.lives.zeroed[local] {
-                self.scratch = [0; 2];
+                self.scratch = [0; 3];
                 let zero = self.scratch(*scalar);
                 self.machine.constant(*scalar, zero, 0);
                 self.put(Variable::local(self.kernel, Local(local as u32)), *scalar, zero);
@@ -723,8 +864,11 @@ impl<'a, M: Machine> Translator<'a, M> {
     /// is number zero) that have registers.
     fn bases(&mut self, number: u32) {
         for (parameter, variable) in &self.lives.loads[number as usize] {
-            if let Home::Register(to) = self.home(*variable) {
-                self.machine.argument(to, self.lives.slots[*parameter as usize], 0, u64::BITS);
+            if let Home::Register(_) | Home::Slot(_) = self.home(*variable) {
+                self.scratch = [0; 3];
+                let to = self.target(*variable, M::ADDRESS);
+                self.machine.argument(M::ADDRESS, to, self.lives.slots[*parameter as usize], 0);
+                self.keep(*variable, M::ADDRESS, to);
             }
         }
     }
@@ -742,11 +886,13 @@ impl<'a, M: Machine> Translator<'a, M> {
 
     /// The next free scratch register for a type.
     fn scratch(&mut self, scalar: Scalar) -> Register {
-        let taken = &mut self.scratch[scalar.is_float() as usize];
+        let kind = Kind::of::<M>(scalar);
+        let taken = &mut self.scratch[kind as usize];
         *taken += 1;
-        match scalar.is_float() {
-            true => M::FLOAT_SCRATCH[*taken - 1],
-            false => M::INTEGER_SCRATCH[*taken - 1],
+        match (kind, M::WIDES) {
+            (Kind::Pair, Wides::Pairs(pairs)) => pairs[*taken - 1],
+            (Kind::Float, _) => M::FLOAT_SCRATCH[*taken - 1],
+            _ => M::INTEGER_SCRATCH[*taken - 1],
         }
     }
 
@@ -756,7 +902,7 @@ impl<'a, M: Machine> Translator<'a, M> {
             Home::Register(from) => self.machine.copy(scalar, to, from),
             Home::Slot(slot) => self.machine.fill(scalar, to, slot),
             Home::Constant(bits) => self.machine.constant(scalar, to, bits),
-            Home::Argument(slot) => self.machine.argument(to, slot, 0, u64::BITS),
+            Home::Argument(slot) => self.machine.argument(scalar, to, slot, 0),
         }
     }
 
@@ -769,11 +915,20 @@ impl<'a, M: Machine> Translator<'a, M> {
         }
     }
 
+    /// The register that a variable has, or that stands for its slot.
+    fn own(&self, variable: Variable) -> Option<Register> {
+        match self.home(variable) {
+            Home::Register(register) => Some(register),
+            Home::Slot(slot) => M::direct(slot),
+            _ => None,
+        }
+    }
+
     /// A register with a variable: its own, or a scratch register.
     fn read(&mut self, variable: Variable, scalar: Scalar) -> Register {
-        match self.home(variable) {
-            Home::Register(register) => register,
-            _ => {
+        match self.own(variable) {
+            Some(register) => register,
+            None => {
                 let register = self.scratch(scalar);
                 self.get(variable, scalar, register);
                 register
@@ -784,15 +939,15 @@ impl<'a, M: Machine> Translator<'a, M> {
     /// The register that a variable is computed in: its own, or a scratch
     /// register that [`Translator::keep`] stores.
     fn target(&mut self, variable: Variable, scalar: Scalar) -> Register {
-        match self.home(variable) {
-            Home::Register(register) => register,
-            _ => self.scratch(scalar),
+        match self.own(variable) {
+            Some(register) => register,
+            None => self.scratch(scalar),
         }
     }
 
     /// Stores what [`Translator::target`] gave a scratch register for.
     fn keep(&mut self, variable: Variable, scalar: Scalar, register: Register) {
-        if let Home::Slot(slot) = self.home(variable) {
+        if let (Home::Slot(slot), None) = (self.home(variable), self.own(variable)) {
             self.machine.spill(scalar, slot, register);
         }
     }
@@ -806,7 +961,7 @@ impl<'a, M: Machine> Translator<'a, M> {
             unreachable!("`Lives` saw that the parameter is a buffer")
         };
         let number = self.inside.last().copied().unwrap_or(0);
-        let base = self.read(self.lives.bases[&(number, access.buffer)], Scalar::U64);
+        let base = self.read(self.lives.bases[&(number, access.buffer)], M::ADDRESS);
         // The element is `index + displacement`: the constant part of the address
         // is one number.
         let offset = access.displacement as i64 * stride as i64 + access.offset as i64;
@@ -816,10 +971,10 @@ impl<'a, M: Machine> Translator<'a, M> {
     /// The address of a place in a scratch register, the only one that stays
     /// taken.
     fn address(&mut self, access: &Access) -> Register {
-        let address = self.scratch(Scalar::U64);
+        let address = self.scratch(M::ADDRESS);
         let place = self.place(access);
         self.machine.address(address, place);
-        self.scratch = [1, 0];
+        self.scratch = [1, 0, 0];
         address
     }
 
@@ -828,7 +983,7 @@ impl<'a, M: Machine> Translator<'a, M> {
     }
 
     fn statement(&mut self, statement: &Statement) {
-        self.scratch = [0; 2];
+        self.scratch = [0; 3];
         match statement {
             Statement::Compute(value, operation) => self.operation(*value, operation),
             Statement::StoreLocal(local, value) => {
@@ -890,13 +1045,13 @@ impl<'a, M: Machine> Translator<'a, M> {
         self.inside.pop();
 
         self.machine.bind(next);
-        self.scratch = [0; 2];
+        self.scratch = [0; 3];
         let register = self.read(variable, scalar);
         self.machine.increment(scalar, register);
         self.keep(variable, scalar, register);
 
         self.machine.bind(test);
-        self.scratch = [0; 2];
+        self.scratch = [0; 3];
         let (register, end) = (self.read(variable, scalar), self.value(end));
         self.machine.jump_while(scalar, register, end, top);
         self.machine.bind(done);
@@ -916,21 +1071,21 @@ impl<'a, M: Machine> Translator<'a, M> {
             }
             Operation::Parameter(parameter) if scalar.is_float() => {
                 let bits = self.scratch(scalar.unsigned());
-                self.machine.argument(bits, slot(parameter), 0, scalar.bits());
+                self.machine.argument(scalar.unsigned(), bits, slot(parameter), 0);
                 let to = self.target(variable, scalar);
                 self.machine.bitcast(scalar.unsigned(), scalar, to, bits);
                 to
             }
             Operation::Parameter(_) | Operation::Length(_) | Operation::Size(_) => {
-                let (slot, shift, bits) = match *operation {
-                    Operation::Parameter(parameter) => (slot(parameter), 0, scalar.bits()),
-                    Operation::Length(buffer) => (slot(buffer) + 1, 0, u32::BITS),
-                    Operation::Size(Axis::X) => (0, 0, u32::BITS),
-                    Operation::Size(Axis::Y) => (0, u32::BITS, u32::BITS),
-                    _ => (1, 0, u32::BITS),
+                let (slot, shift) = match *operation {
+                    Operation::Parameter(parameter) => (slot(parameter), 0),
+                    Operation::Length(buffer) => (slot(buffer) + 1, 0),
+                    Operation::Size(Axis::X) => (0, 0),
+                    Operation::Size(Axis::Y) => (0, u32::BITS),
+                    _ => (1, 0),
                 };
                 let to = self.target(variable, scalar);
-                self.machine.argument(to, slot, shift, bits);
+                self.machine.argument(scalar, to, slot, shift);
                 to
             }
             Operation::Bound(_) | Operation::Id(_) => {
@@ -995,7 +1150,7 @@ impl<'a, M: Machine> Translator<'a, M> {
                 self.machine.atomic(op, scalar, to, address, value);
                 to
             }
-            Operation::CompareExchange { access, expected, new } if scalar.is_float() => {
+            Operation::CompareExchange { access, expected, new } if Kind::of::<M>(scalar) != Kind::of::<M>(scalar.unsigned()) => {
                 // Bits are compared: the floats go through integers.
                 let (address, bits) = (self.address(&access), scalar.unsigned());
                 let (expected, new) = (self.value(expected), self.value(new));
@@ -1011,7 +1166,7 @@ impl<'a, M: Machine> Translator<'a, M> {
                 let address = self.address(&access);
                 let (expected, new) = (self.value(expected), self.value(new));
                 let to = self.target(variable, scalar);
-                self.machine.compare_exchange(scalar, to, address, expected, new);
+                self.machine.compare_exchange(scalar.unsigned(), to, address, expected, new);
                 to
             }
         };
@@ -1031,15 +1186,29 @@ pub struct Code {
 impl Code {
     /// The most bytes of stack that the values and arrays of a kernel may take.
     /// A kernel that needs more is refused. A machine adds what it saves for its
-    /// caller, which is less than 256 bytes.
+    /// caller and for itself, which is less than 512 bytes.
     pub const FRAME: u32 = 1 << 17;
 
     /// Translates a kernel for rows that was checked and whose checks are
     /// lowered.
     pub fn new(kernel: &Kernel) -> Result<Self> {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        ))]
         return Self::with::<Native>(kernel);
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )))]
         {
             let _ = kernel;
             Err(Error::Unavailable(format!("no machine code is made for {}", std::env::consts::ARCH)))
@@ -1051,7 +1220,7 @@ impl Code {
             return Lives::refuse("it is not for rows");
         }
         M::supported()?;
-        let lives = Lives::new(kernel)?;
+        let lives = Lives::new::<M>(kernel)?;
         let homes = Homes::new::<M>(kernel, &lives)?;
         // Short jumps are tried first: only very long kernels need others.
         let code = [false, true].into_iter().find_map(|far| Translator::<M>::translate(kernel, &lives, &homes, far));

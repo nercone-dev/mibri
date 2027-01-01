@@ -1,7 +1,10 @@
 //! The engine that makes machine code, against what `.docs/engines.md` says about
 //! kernels. Its operations are compared with their definition by
 //! `tests/operations.rs`, run with `MIBRI_BACKEND=cpu MIBRI_ENGINE=jit`.
-#![cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#![cfg(all(
+    feature = "jit",
+    any(target_arch = "aarch64", target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "x86", target_arch = "x86_64")
+))]
 
 mod common;
 
@@ -713,7 +716,8 @@ fn frames_have_a_bound() {
     let arrays = Target::processor().arrays;
     // Values without a register take 8 bytes each. Up to the bound the kernel is
     // translated, and beyond it refused.
-    let fits = (jit::Code::FRAME - arrays) / 8;
+    // (What the kernel needs beside them may take some of it where registers are few.)
+    let fits = (jit::Code::FRAME - arrays) / 8 - 8;
     let expected = |live: u32, i: u64| (0..live as u64).fold(0u64, |sum, x| sum.wrapping_mul(3).wrapping_add(Mix::of(x).wrapping_add(i)));
     let inputs: Vec<u64> = (0..2 * fits as u64).map(Mix::of).collect();
     let arguments = vec![Argument::words(&inputs), Argument::words(&[0; 3])];
@@ -796,7 +800,8 @@ fn kernels_may_be_longer_than_short_jumps_reach() {
     let arguments = vec![Argument::words(&inputs), Argument::words(&vec![0; inputs.len()])];
     let call = Call::new(record, arguments, inputs.len() as u32);
     let code = jit::Code::new(&call.kernel).expect("long kernels are translated");
-    // (Short jumps under a condition reach a mebibyte on AArch64.)
+    // (Short jumps under a condition reach a mebibyte on AArch64, and 4 kibibytes on
+    // RISC-V, where a mebibyte is what jumps without one reach.)
     assert!(code.memory().len() > 1 << 20, "the code has only {} bytes", code.memory().len());
     let results = call.buffers().remove(1);
     let expected = inputs.iter().map(|value| match value {
@@ -868,6 +873,10 @@ fn atomic_operations_lose_nothing_between_threads() -> mibri::Result<()> {
         let of = |scalar: Scalar| start.map(|bits| bits & scalar.mask());
         contend(&device, (op, Scalar::U32), &of(Scalar::U32), &start.map(|bits| bits as u32), |cell| *cell as u64)?;
         contend(&device, (op, Scalar::I32), &of(Scalar::I32), &start.map(|bits| bits as i32), |cell| *cell as u32 as u64)?;
+        // (RISC-V with 32 bits has no atomic operations of 64.)
+        if !device.info().atomic64 {
+            continue;
+        }
         contend(&device, (op, Scalar::U64), &start, &start, |cell| *cell)?;
         contend(&device, (op, Scalar::I64), &start, &start.map(|bits| bits as i64), |cell| *cell as u64)?;
     }
@@ -879,7 +888,7 @@ fn an_exchange_gives_every_value_to_one_invocation() -> mibri::Result<()> {
     struct Marker;
     const INVOCATIONS: u32 = 100_000;
     let device = Devices::processor(Engine::JIT);
-    for scalar in [Scalar::U32, Scalar::I64] {
+    for scalar in [Scalar::U32, Scalar::I64].into_iter().filter(|scalar| scalar.bytes() == 4 || device.info().atomic64) {
         let record = move || {
             let (cell, out) = (Record::buffer(scalar.bytes(), true), Record::buffer(8, true));
             let i = Record::id();
@@ -947,6 +956,14 @@ fn compare_exchange_counts_across_threads() -> mibri::Result<()> {
     device.run(invocation(Scalar::I32).write(&cell).body(increment(Scalar::I32)), INVOCATIONS)?;
     assert_eq!(cell.read()?, [(i32::MAX - 5).wrapping_add(INVOCATIONS as i32)]);
 
+    // Floats are compared by their bits: -0 is not +0.
+    let cell = device.buffer_from(&[-0.0f32])?;
+    device.run(invocation(Scalar::F32).write(&cell).body(increment(Scalar::F32)), INVOCATIONS)?;
+    assert_eq!(cell.read()?, [INVOCATIONS as f32]);
+
+    if !device.info().atomic64 {
+        return Ok(());
+    }
     let cell = device.buffer_from(&[u64::MAX - 5])?;
     device.run(invocation(Scalar::U64).write(&cell).body(increment(Scalar::U64)), INVOCATIONS)?;
     assert_eq!(cell.read()?, [INVOCATIONS as u64 - 6]);
@@ -954,11 +971,6 @@ fn compare_exchange_counts_across_threads() -> mibri::Result<()> {
     let cell = device.buffer_from(&[-7i64])?;
     device.run(invocation(Scalar::I64).write(&cell).body(increment(Scalar::I64)), INVOCATIONS)?;
     assert_eq!(cell.read()?, [INVOCATIONS as i64 - 7]);
-
-    // Floats are compared by their bits: -0 is not +0.
-    let cell = device.buffer_from(&[-0.0f32])?;
-    device.run(invocation(Scalar::F32).write(&cell).body(increment(Scalar::F32)), INVOCATIONS)?;
-    assert_eq!(cell.read()?, [INVOCATIONS as f32]);
 
     let cell = device.buffer_from(&[0.5f64])?;
     device.run(invocation(Scalar::F64).write(&cell).body(increment(Scalar::F64)), INVOCATIONS)?;
@@ -968,7 +980,8 @@ fn compare_exchange_counts_across_threads() -> mibri::Result<()> {
 
 #[test]
 fn compare_exchange_compares_bits_and_gives_the_old_value() {
-    for scalar in [Scalar::U32, Scalar::I32, Scalar::F32, Scalar::U64, Scalar::I64, Scalar::F64] {
+    let scalars = [Scalar::U32, Scalar::I32, Scalar::F32, Scalar::U64, Scalar::I64, Scalar::F64];
+    for scalar in scalars.into_iter().filter(|scalar| scalar.bytes() == 4 || Target::processor().atomic64) {
         // Zeros of both signs and two NaNs are equal or not as numbers, and
         // differ in their bits.
         let special: [u64; 5] = match scalar {
@@ -1221,6 +1234,7 @@ fn elements_are_reached_from_an_index_and_a_distance() {
         let distances: Vec<i32> = distances.into_iter().filter(|distance| stride < 65536 || distance.abs() <= 300).collect();
         let far = if stride < 65536 { FAR } else { 300 };
         let scalar = [Scalar::U8, Scalar::U16, Scalar::U32, Scalar::U64][bytes.trailing_zeros() as usize];
+        let atomic = bytes == 4 || bytes == 8 && Target::processor().atomic64;
         let length = far + INVOCATIONS;
         for distance in distances {
             let buffer = |writable: bool| Parameter::Buffer { stride, writable };
@@ -1232,7 +1246,7 @@ fn elements_are_reached_from_an_index_and_a_distance() {
             let loaded = hand.compute(&mut body, Operation::Load { access: access(0), scalar, volatile: false });
             body.push(Statement::Store { access: access(1), value: loaded });
             // Atomic operations take the same places.
-            if bytes >= 4 {
+            if atomic {
                 let old = hand.compute(&mut body, Operation::Atomic { op: AtomicOp::Add, access: access(2), value: loaded });
                 let sum = hand.binary(&mut body, BinaryOp::Add, old, loaded);
                 let one = hand.constant(&mut body, scalar, 1);
@@ -1261,7 +1275,7 @@ fn elements_are_reached_from_an_index_and_a_distance() {
                 let at = element as usize * stride as usize + offset as usize;
                 let bits = value(element);
                 expected_stored[at..at + bytes as usize].copy_from_slice(&bits.to_ne_bytes()[low..low + bytes as usize]);
-                if bytes >= 4 {
+                if atomic {
                     // Zero plus the value, which is what was expected there: so
                     // one more is stored.
                     let bits = Arithmetic::binary(BinaryOp::Add, scalar, bits, 1).expect("integers are added");

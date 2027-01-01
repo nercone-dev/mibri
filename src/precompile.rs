@@ -276,7 +276,7 @@ impl Precompiler {
 #[macro_export]
 macro_rules! precompiled {
     ($(#[$attribute:meta])* $visibility:vis static $name:ident) => {
-        #[allow(warnings, clippy::all, non_snake_case)]
+        #[allow(warnings, arithmetic_overflow, clippy::all, non_snake_case)]
         mod $name {
             include!(concat!(env!("OUT_DIR"), "/mibri/kernels.rs"));
         }

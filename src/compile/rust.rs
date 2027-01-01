@@ -5,7 +5,7 @@ use std::fmt::Write;
 /// Writes a kernel for rows as a Rust function, which the compiler of a program
 /// turns into machine code together with the program.
 ///
-/// The function has the type of [`crate::compile::RowFunction`]. On x86-64 it also
+/// The function has the type of [`crate::compile::RowFunction`]. On x86 it also
 /// has a copy for processors with AVX2, and chooses when it is called.
 pub struct Writer<'a> {
     kernel: &'a Kernel,
@@ -42,7 +42,7 @@ impl<'a> Writer<'a> {
         let _ = write!(
             self.out,
             "pub unsafe extern \"C\" fn {name}({parameters}) {{
-    #[cfg(target_arch = \"x86_64\")]
+    #[cfg(any(target_arch = \"x86\", target_arch = \"x86_64\"))]
     if std::arch::is_x86_feature_detected!(\"avx2\") {{
         #[target_feature(enable = \"avx2\")]
         unsafe fn wide({parameters}) {{

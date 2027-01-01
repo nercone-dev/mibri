@@ -1,4 +1,4 @@
-use super::{Frame, Label, Machine, Place, Register};
+use super::{Frame, Label, Machine, Place, Register, Wides};
 use crate::error::Result;
 use crate::ir::{AtomicOp, BinaryOp, Scalar, UnaryOp};
 
@@ -559,6 +559,8 @@ impl Machine for AArch64 {
     ];
     const INTEGER_SCRATCH: [Register; 4] = [Register(9), Register(10), Register(11), Register(12)];
     const FLOAT_SCRATCH: [Register; 3] = [Register(27), Register(28), Register(29)];
+    const WIDES: Wides = Wides::Integers;
+    const ADDRESS: Scalar = Scalar::U64;
 
     fn supported() -> Result<()> {
         // Every processor has what ARMv8.0-A has.
@@ -658,7 +660,7 @@ impl Machine for AArch64 {
         self.frame(true, scalar.is_float(), to, self.slots + 8 * slot);
     }
 
-    fn argument(&mut self, to: Register, slot: u32, shift: u32, bits: u32) {
+    fn argument(&mut self, scalar: Scalar, to: Register, slot: u32, shift: u32) {
         let load = Opcode::STORE_OFFSET | 3 << 30 | Opcode::LOAD;
         if slot < 4096 {
             self.two(load | slot << 10, to, Self::ARGUMENTS);
@@ -666,8 +668,8 @@ impl Machine for AArch64 {
             self.add(to, Self::ARGUMENTS, 8 * slot as i64);
             self.two(load, to, to);
         }
-        if bits < u64::BITS {
-            self.field(Opcode::UBFM, Opcode::WIDE, to, to, shift, shift + bits - 1);
+        if scalar.bits() < u64::BITS {
+            self.field(Opcode::UBFM, Opcode::WIDE, to, to, shift, shift + scalar.bits() - 1);
         }
     }
 

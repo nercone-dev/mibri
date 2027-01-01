@@ -101,8 +101,9 @@ first used, interpreted. What compiles best comes first, what works everywhere l
 
 - **Precompiled** kernels for processors are Rust source that the build script writes, so the
   compiler of the program compiles them, with all that it knows about the target.
-- **The JIT** is our own, for x86-64 and AArch64. Cranelift did this in version 2 and brought more
-  than half of all dependencies. A kernel is a small structured program of scalars, which needs
+- **The JIT** is our own, for x86, ARM and RISC-V, each with 32 and 64 bits
+  ([engines.md](engines.md#machines)). Cranelift did this in version 2 and brought more than half of
+  all dependencies. A kernel is a small structured program of scalars, which needs
   far less than a general compiler.
 - **The interpreter** computes with `ir::Arithmetic` itself, so it is the definition running.
 

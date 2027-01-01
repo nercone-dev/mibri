@@ -21,7 +21,10 @@ fn random_kernels_give_what_the_reference_gives() {
 
 /// The engine that makes machine code has to run every one of them, and not leave
 /// some to the interpreter.
-#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(all(
+    feature = "jit",
+    any(target_arch = "aarch64", target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "x86", target_arch = "x86_64")
+))]
 #[test]
 fn the_jit_runs_random_kernels() {
     let wrong = Comparison::check(&Devices::processor(mibri::Engine::JIT), &Devices::reference(), seeds());

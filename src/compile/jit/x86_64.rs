@@ -1,4 +1,4 @@
-use super::{Frame, Label, Machine, Place, Register};
+use super::{Frame, Label, Machine, Place, Register, Wides};
 use crate::error::{Error, Result};
 use crate::ir::{AtomicOp, BinaryOp, Scalar, UnaryOp};
 
@@ -612,6 +612,8 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
         &[Register(5), Register(6), Register(7), Register(8), Register(9), Register(10), Register(11), Register(12), Register(13), Register(14), Register(15)];
     const INTEGER_SCRATCH: [Register; 4] = [Register(8), Register(9), Register(10), Register(11)];
     const FLOAT_SCRATCH: [Register; 3] = [Register(2), Register(3), Register(4)];
+    const WIDES: Wides = Wides::Integers;
+    const ADDRESS: Scalar = Scalar::U64;
 
     fn supported() -> Result<()> {
         match std::arch::is_x86_feature_detected!("sse4.1") && std::arch::is_x86_feature_detected!("popcnt") {
@@ -719,7 +721,7 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
         self.frame(true, scalar.is_float(), to, self.slots + 8 * slot);
     }
 
-    fn argument(&mut self, to: Register, slot: u32, shift: u32, bits: u32) {
+    fn argument(&mut self, scalar: Scalar, to: Register, slot: u32, shift: u32) {
         let address = match i32::try_from(8 * slot as u64) {
             Ok(offset) => Address { base: Self::ARGUMENTS, index: None, offset },
             Err(_) => {
@@ -729,6 +731,7 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
         };
         self.memory(Opcode::MOV, true, to, address);
         // The bits are moved to the top, and from there to the bottom.
+        let bits = scalar.bits();
         if bits < u64::BITS {
             let above = u64::BITS - shift - bits;
             if above > 0 {

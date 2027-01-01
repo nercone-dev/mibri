@@ -113,7 +113,7 @@ A device takes the first of these engines that can run a kernel:
 | `Engine` | | CPU | GPUs |
 |---|---|---|---|
 | `Precompiled` | The kernel was compiled together with the program, by [a few lines of a build script](precompiling.md). This is recommended | Yes | Yes |
-| `JIT` | The kernel is compiled when it is first used | On x86-64 and AArch64, with the feature `jit`, on systems that let programs make code | Yes, by the driver |
+| `JIT` | The kernel is compiled when it is first used | On [x86, ARM and RISC-V](platforms.md#processors-with-the-jit), with the feature `jit`, on systems that let programs make code | Yes, by the driver |
 | `Interpreter` | The kernel is executed step by step | Everywhere | No |
 
 All engines are allowed by default. `DeviceOptions::engines` restricts them:
