@@ -1,247 +1,536 @@
-//! Records kernels.
-//!
-//! The kernel language runs a kernel's Rust function once, and each of its operations calls the
-//! builder of the thread (`current`), which adds a statement to the innermost open block. On the
-//! way it computes what is constant (`values`), and finds out how large indices can be, so that
-//! many need no check (`limits`).
-
-mod arguments;
-mod current;
-mod exits;
-mod lanes;
-mod limits;
-mod values;
-
-use super::*;
-use crate::system::{AtomicU64, FloatMode};
-use arguments::ArgumentTable;
+use super::{
+    Access, Arithmetic, Array, AtomicOp, BinaryOp, Block, Kernel, Local, Operation, Parameter, Scalar, Shape,
+    Statement, Tidy, UnaryOp, Value,
+};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
-/// Collects the statements of the kernel under construction. The kernel
-/// language ([`mod@crate::kernel`]) works on the builder of the current thread.
-#[derive(Debug)]
-pub struct Builder {
-    kernel: Kernel,
-    target: Target,
-    /// The blocks around the next statement, the outermost first.
-    open: Vec<OpenBlock>,
-    /// Blocks that were opened so far.
-    opened: u32,
-    /// The pure operation each value is the result of.
-    definitions: Vec<Option<Op>>,
-    /// Known maximums of values, from the bounds of loops.
-    limits: HashMap<ValueID, u32>,
-    /// Whether products and sums stay two operations.
-    precise: bool,
-    /// Whether sums of floats may be added up in any order.
-    any_order: bool,
-    /// Whether indices are compared to lengths.
-    checked: bool,
-    /// Where arguments come from, if not from the argument block.
-    table: Option<ArgumentTable>,
-    /// What `Global::size` gives inside of a shader that is a part of a kernel.
-    size: Option<[ValueID; 3]>,
-    errors: Vec<String>,
-    /// No other builder has the same.
-    serial: u64,
+/// A block that is being recorded.
+#[derive(Default)]
+struct Frame {
+    statements: Block,
+    /// Whether what follows can never run: the block was left.
+    dead: bool,
+    /// The values of pure operations of this block, so that each is computed once.
+    known: HashMap<Operation, Value>,
+    /// Loads whose place has not been stored to since: (buffer, index, offset) and
+    /// the value.
+    fresh: Vec<((u32, Value, u32), Value)>,
 }
 
-/// A block that is not complete.
-#[derive(Debug, Default)]
-struct OpenBlock {
-    /// No other block of the kernel has the same, and later ones have larger ones.
-    number: u32,
-    statements: Block,
+/// Records a kernel, and simplifies it on the way.
+///
+/// The kernel language works on the builder of the current thread
+/// ([`Builder::with`]), which exists while [`Builder::record`] runs.
+pub struct Builder {
+    kernel: Kernel,
+    /// The operation of each value; `None` for the counters of loops.
+    definitions: Vec<Option<Operation>>,
+    frames: Vec<Frame>,
+    /// How many scopes are open in which accesses are not checked.
+    unchecked: u32,
+    /// Whether the kernel is recorded as it is written ([`Builder::plainly`]).
+    plain: bool,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Builder>> = const { RefCell::new(None) };
+    /// Whether the kernels that this thread records are recorded plainly.
+    static PLAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Puts the builder of the kernel around this one back, also after a panic.
+struct Recording(Option<Builder>);
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+    }
 }
 
 impl Builder {
-    /// Runs `body`, which describes a kernel with the kernel language, and
-    /// gives the kernel, optimized, or what is wrong with it.
-    pub fn build(
-        name: &str,
-        stage: Stage,
-        workgroup: [u32; 3],
-        target: &Target,
-        body: impl FnOnce(),
-    ) -> Result<Kernel, String> {
-        if workgroup.contains(&0) {
-            return Err(format!("{name}: a workgroup size cannot be zero"));
-        }
-        // Constants are computed here, for every thread that uses the kernel later.
-        let _mode = FloatMode::usual();
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let builder = Self {
-            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
-            kernel: Kernel {
-                name: name.to_owned(),
-                stage,
-                workgroup,
-                parameters: Vec::new(),
-                argument_size: Kernel::HEADER,
-                values: Vec::new(),
-                locals: Vec::new(),
-                shared: Vec::new(),
-                tiles: Vec::new(),
-                interface: Interface::default(),
-                collective: false,
-                body: Vec::new(),
-            },
-            target: target.clone(),
-            open: vec![OpenBlock::default()],
-            opened: 0,
-            definitions: Vec::new(),
-            limits: HashMap::new(),
-            precise: false,
-            any_order: false,
-            checked: target.checked,
-            table: None,
-            size: None,
-            errors: Vec::new(),
+    fn new() -> Self {
+        let kernel = Kernel {
+            shape: Shape::Invocation,
+            parameters: Vec::new(),
+            types: Vec::new(),
+            locals: Vec::new(),
+            arrays: Vec::new(),
+            body: Block::new(),
+            trusted: false,
         };
-        let Some(mut builder) = builder.run(body) else {
-            return Err("the kernel's builder vanished while it was running".to_owned());
-        };
-        if builder.open.len() > 1 {
-            return Err(format!("{name}: a panic in a branch or loop was caught, which is not complete"));
+        Self { kernel, definitions: Vec::new(), frames: vec![Frame::default()], unchecked: 0, plain: PLAIN.get() }
+    }
+
+    /// Runs `record`, and gives the kernel that it described with the kernel
+    /// language.
+    pub fn record(record: impl FnOnce()) -> Kernel {
+        let recording = Recording(CURRENT.with(|current| current.borrow_mut().replace(Self::new())));
+        record();
+        let builder = CURRENT.with(|current| current.borrow_mut().take());
+        drop(recording);
+        builder.expect("a recording ends once").finish()
+    }
+
+    /// Runs `work`, and records the kernels that this thread meets in it as they
+    /// are written: nothing is folded, shared or left out. Such a kernel computes
+    /// the same as the simplified one, which is what tests compare.
+    pub fn plainly<R>(work: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PLAIN.set(self.0);
+            }
         }
-        builder.kernel.body = builder.close();
-        builder.kernel.argument_size = builder.kernel.argument_size.next_multiple_of(16);
-        if let Some(error) = builder.errors.first() {
-            return Err(format!("{name}: {error}"));
-        }
-        Validator::check(&builder.kernel)?;
-        Optimizer::run(&mut builder.kernel);
-        debug_assert_eq!(Validator::check(&builder.kernel), Ok(()));
-        Ok(builder.kernel)
+        let _restore = Restore(PLAIN.replace(true));
+        work()
     }
 
-    pub fn target(&self) -> &Target {
-        &self.target
+    /// Runs `work` with the builder of the kernel that this thread records.
+    ///
+    /// # Panics
+    ///
+    /// If no kernel is being recorded: values of kernels exist only then.
+    pub fn with<R>(work: impl FnOnce(&mut Self) -> R) -> R {
+        CURRENT.with(|current| {
+            let mut current = current.borrow_mut();
+            work(current.as_mut().expect("values of a kernel exist only while a kernel is recorded"))
+        })
     }
 
-    pub fn kernel(&self) -> &Kernel {
-        &self.kernel
+    fn frame(&mut self) -> &mut Frame {
+        self.frames.last_mut().expect("the body of a kernel stays open")
     }
 
-    pub fn interface(&mut self) -> &mut Interface {
-        &mut self.kernel.interface
+    /// Whether what is recorded now can never run.
+    pub fn is_dead(&self) -> bool {
+        self.frames.last().is_some_and(|frame| frame.dead)
     }
 
-    /// Reports a mistake in the kernel; building it fails with the first one.
-    pub fn error(&mut self, message: impl Into<String>) {
-        self.errors.push(message.into());
+    pub fn scalar(&self, value: Value) -> Scalar {
+        self.kernel.scalar(value)
     }
 
-    /// Tells this kernel from all others, also from the same one built again.
-    pub(crate) fn serial(&self) -> u64 {
-        self.serial
-    }
-
-    /// Reports the use of something that was made in the kernel `serial`, if
-    /// it is not this one. Its values mean something else here.
-    pub(crate) fn expect_own(&mut self, serial: u64) {
-        if serial != self.serial {
-            self.error("something of another kernel is used, which it was carried out of");
-        }
-    }
-
-    pub fn scalar(&self, value: ValueID) -> Scalar {
-        self.kernel.values.get(value.0 as usize).copied().unwrap_or(Scalar::U32)
-    }
-
-    pub fn constant_of(&self, value: ValueID) -> Option<Constant> {
-        match self.definition(value) {
-            Some(Op::Constant(constant)) => Some(constant),
+    /// The bits of a value that is a constant.
+    pub fn constant_of(&self, value: Value) -> Option<u64> {
+        match self.definitions.get(value.index()) {
+            Some(Some(Operation::Constant(_, bits))) => Some(*bits),
             _ => None,
         }
     }
 
-    fn definition(&self, value: ValueID) -> Option<Op> {
-        self.definitions.get(value.0 as usize).copied().flatten()
+    /// Adds a parameter, and gives its number.
+    pub fn parameter(&mut self, parameter: Parameter) -> u32 {
+        self.kernel.parameters.push(parameter);
+        self.kernel.parameters.len() as u32 - 1
     }
 
-    /// Whether accesses keep to their buffers and arrays by themselves.
-    pub fn is_checked(&self) -> bool {
-        self.checked
+    /// The value of an operation, which is added unless the block has it already.
+    pub fn compute(&mut self, operation: Operation) -> Value {
+        if self.is_dead() {
+            return Value::NONE;
+        }
+        let pure = operation.is_pure() && !self.plain;
+        if pure && let Some(value) = self.frames.iter().rev().find_map(|frame| frame.known.get(&operation)) {
+            return *value;
+        }
+        let scalar = self.kernel.result(&operation);
+        let value = self.kernel.value(scalar);
+        self.definitions.push(Some(operation));
+        let frame = self.frame();
+        frame.statements.push(Statement::Compute(value, operation));
+        if pure {
+            frame.known.insert(operation, value);
+        }
+        value
     }
 
-    /// Says whether the kernel only runs in whole workgroups.
-    pub fn set_collective(&mut self, collective: bool) {
-        self.kernel.collective = collective;
+    pub fn constant(&mut self, scalar: Scalar, bits: u64) -> Value {
+        self.compute(Operation::Constant(scalar, bits & scalar.mask()))
     }
 
-    pub fn push(&mut self, statement: Statement) {
-        if let Some(block) = self.open.last_mut() {
-            block.statements.push(statement);
+    /// Whether a result that was computed on this machine is the same on every
+    /// other one. Which NaN an operation gives depends on the processor, and a
+    /// kernel has to be the same wherever it is recorded: a build script may run
+    /// on another machine than the program.
+    fn is_portable(scalar: Scalar, bits: u64) -> bool {
+        match scalar {
+            Scalar::F32 => !f32::from_bits(bits as u32).is_nan(),
+            Scalar::F64 => !f64::from_bits(bits).is_nan(),
+            _ => true,
         }
     }
 
-    pub fn new_value(&mut self, scalar: Scalar) -> ValueID {
-        self.kernel.values.push(scalar);
-        self.definitions.push(None);
-        ValueID(self.kernel.values.len() as u32 - 1)
-    }
-
-    /// Adds an operation as it is.
-    pub fn emit(&mut self, scalar: Scalar, op: Op) -> ValueID {
-        let id = self.new_value(scalar);
-        if op.is_pure() {
-            self.definitions[id.0 as usize] = Some(op);
+    pub fn unary(&mut self, op: UnaryOp, a: Value) -> Value {
+        if self.plain {
+            return self.compute(Operation::Unary(op, a));
         }
-        self.push(Statement::Let(id, op));
-        id
-    }
-
-    pub fn local(&mut self, scalar: Scalar, length: Option<u32>) -> LocalID {
-        self.kernel.locals.push(Local { length, ..Local::variable(scalar) });
-        LocalID(self.kernel.locals.len() as u32 - 1)
-    }
-
-    /// Notes that a variable is assigned to: whether its sums have an order depends on where.
-    pub(crate) fn note_assignment(&mut self, id: LocalID) {
-        if self.any_order
-            && let Some(local) = self.kernel.locals.get_mut(id.0 as usize)
+        let scalar = self.scalar(a);
+        // The sign is a bit, whatever the number is.
+        let bitwise = matches!(op, UnaryOp::Neg | UnaryOp::Abs);
+        if let Some(bits) = self.constant_of(a)
+            && let Some(result) = Arithmetic::unary(op, scalar, bits)
+            && (bitwise || Self::is_portable(scalar, result))
         {
-            local.any_order = local.scalar.is_float() && local.length.is_none();
+            return self.constant(scalar, result);
+        }
+        self.compute(Operation::Unary(op, a))
+    }
+
+    pub fn binary(&mut self, op: BinaryOp, mut a: Value, mut b: Value) -> Value {
+        if self.plain {
+            return self.compute(Operation::Binary(op, a, b));
+        }
+        let scalar = self.scalar(a);
+        let (x, mut y) = (self.constant_of(a), self.constant_of(b));
+        if let (Some(x), Some(y)) = (x, y)
+            && let Some(result) = Arithmetic::binary(op, scalar, x, y)
+            && (op.is_comparison() || Self::is_portable(scalar, result))
+        {
+            let scalar = if op.is_comparison() { Scalar::Bool } else { scalar };
+            return self.constant(scalar, result);
+        }
+        // One order for both ways to write the same, with a constant last.
+        let commutes = matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Mul | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Eq | BinaryOp::Ne
+        );
+        if commutes && (x.is_some() || (y.is_none() && a.0 > b.0)) {
+            (a, b, y) = (b, a, x);
+        }
+        if let Some(y) = y {
+            let one = match scalar {
+                Scalar::F32 => 1f32.to_bits() as u64,
+                Scalar::F64 => 1f64.to_bits(),
+                _ => 1,
+            };
+            let exact = !scalar.is_float();
+            match op {
+                BinaryOp::Mul | BinaryOp::Div if y == one => return a,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr
+                    if exact && y == 0 =>
+                {
+                    return a;
+                }
+                BinaryOp::Mul | BinaryOp::And if exact && y == 0 => return b,
+                BinaryOp::And if y == scalar.mask() => return a,
+                _ => {}
+            }
+        }
+        self.compute(Operation::Binary(op, a, b))
+    }
+
+    pub fn select(&mut self, condition: Value, a: Value, b: Value) -> Value {
+        if self.plain {
+            return self.compute(Operation::Select(condition, a, b));
+        }
+        match self.constant_of(condition) {
+            Some(0) => b,
+            Some(_) => a,
+            None if a == b => a,
+            None => self.compute(Operation::Select(condition, a, b)),
         }
     }
 
-    pub fn shared(&mut self, scalar: Scalar, length: u32) -> SharedID {
-        self.kernel.shared.push(Shared { scalar, length });
-        SharedID(self.kernel.shared.len() as u32 - 1)
+    pub fn cast(&mut self, a: Value, to: Scalar) -> Value {
+        let from = self.scalar(a);
+        if from == to {
+            return a;
+        }
+        if self.plain {
+            return self.compute(Operation::Cast(a, to));
+        }
+        if let Some(bits) = self.constant_of(a)
+            && let Some(result) = Arithmetic::cast(from, to, bits)
+            && Self::is_portable(to, result)
+        {
+            return self.constant(to, result);
+        }
+        self.compute(Operation::Cast(a, to))
     }
 
-    pub fn tile(&mut self, tile: Tile) -> TileID {
-        self.kernel.tiles.push(tile);
-        TileID(self.kernel.tiles.len() as u32 - 1)
+    pub fn bitcast(&mut self, a: Value, to: Scalar) -> Value {
+        if self.scalar(a) == to {
+            return a;
+        }
+        match self.constant_of(a).filter(|_| !self.plain) {
+            Some(bits) => self.constant(to, bits),
+            None => self.compute(Operation::Bitcast(a, to)),
+        }
     }
 
-    /// Starts a block inside of the current one: what is added next belongs to it.
+    /// Opens or closes a scope in which accesses are not checked.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::kernel::Bounds::unchecked`], for what is recorded in the scope.
+    pub unsafe fn set_unchecked(&mut self, on: bool) {
+        self.kernel.trusted |= on;
+        self.unchecked = if on { self.unchecked + 1 } else { self.unchecked.saturating_sub(1) };
+    }
+
+    fn access(&self, buffer: u32, index: Value, offset: u32) -> Access {
+        Access { buffer, index, displacement: 0, offset, checked: self.unchecked == 0 }
+    }
+
+    pub fn load(&mut self, buffer: u32, index: Value, offset: u32, scalar: Scalar) -> Value {
+        let access = self.access(buffer, index, offset);
+        let value = self.compute(Operation::Load { access, scalar, volatile: false });
+        if !self.is_dead() {
+            self.frame().fresh.push(((buffer, index, offset), value));
+        }
+        value
+    }
+
+    /// Stores a value, unless it is the one that was just loaded from the place:
+    /// assigning to one field of an element writes the others back.
+    pub fn store(&mut self, buffer: u32, index: Value, offset: u32, value: Value) {
+        let access = self.access(buffer, index, offset);
+        let place = (buffer, index, offset);
+        let plain = self.plain;
+        let frame = self.frame();
+        if frame.dead || (frame.fresh.contains(&(place, value)) && !plain) {
+            return;
+        }
+        // Other fields of the same element lie elsewhere; everything else may be
+        // the same memory.
+        frame.fresh.retain(|(other, _)| other.0 == buffer && other.1 == index && other.2 != offset);
+        frame.statements.push(Statement::Store { access, value });
+    }
+
+    pub fn atomic(&mut self, op: AtomicOp, buffer: u32, index: Value, offset: u32, value: Value) -> Value {
+        let access = self.access(buffer, index, offset);
+        self.frame().fresh.clear();
+        self.compute(Operation::Atomic { op, access, value })
+    }
+
+    pub fn compare_exchange(&mut self, buffer: u32, index: Value, offset: u32, expected: Value, new: Value) -> Value {
+        let access = self.access(buffer, index, offset);
+        self.frame().fresh.clear();
+        self.compute(Operation::CompareExchange { access, expected, new })
+    }
+
+    pub fn local(&mut self, scalar: Scalar) -> Local {
+        self.kernel.locals.push(scalar);
+        Local(self.kernel.locals.len() as u32 - 1)
+    }
+
+    pub fn array(&mut self, scalar: Scalar, length: u32) -> Array {
+        self.kernel.arrays.push((scalar, length));
+        Array(self.kernel.arrays.len() as u32 - 1)
+    }
+
+    pub fn load_element(&mut self, array: Array, index: Value) -> Value {
+        self.compute(Operation::LoadElement { array, index, checked: self.unchecked == 0 })
+    }
+
+    pub fn store_element(&mut self, array: Array, index: Value, value: Value) {
+        self.push(Statement::StoreElement { array, index, value, checked: self.unchecked == 0 });
+    }
+
+    /// Adds a statement, unless it can never run.
+    pub fn push(&mut self, statement: Statement) {
+        let frame = self.frame();
+        if !frame.dead {
+            frame.fresh.clear();
+            frame.statements.push(statement);
+        }
+    }
+
+    /// Adds a `Break`, `Continue` or `Return`: what follows in this block never runs.
+    pub fn exit(&mut self, statement: Statement) {
+        self.push(statement);
+        self.frame().dead = true;
+    }
+
+    /// Starts a block.
     pub fn open(&mut self) {
-        if self.open.len() > self.target.deepest as usize {
-            self.error("branches and loops lie too deep inside of each other");
+        let dead = self.is_dead();
+        self.frames.push(Frame { dead, ..Frame::default() });
+    }
+
+    /// Ends a block, and gives its statements and whether its end can be reached.
+    pub fn close(&mut self) -> (Block, bool) {
+        assert!(self.frames.len() > 1, "a block is closed as often as opened");
+        let frame = self.frames.pop().expect("checked above");
+        (frame.statements, !frame.dead)
+    }
+
+    fn finish(mut self) -> Kernel {
+        assert!(self.frames.len() == 1, "every block of a kernel is closed");
+        self.kernel.body = self.frames.pop().expect("checked above").statements;
+        if !self.plain {
+            Tidy::run(&mut self.kernel);
         }
-        self.opened += 1;
-        self.open.push(OpenBlock { number: self.opened, statements: Block::new() });
+        self.kernel
+    }
+}
+
+/// An `if` whose two blocks are recorded one after the other.
+///
+/// What the blocks leave in variables, and what they give, are lists of values
+/// that [`Branch::finish`] merges.
+pub struct Branch {
+    condition: Value,
+    then: Option<(Block, bool, Vec<Value>)>,
+}
+
+impl Branch {
+    /// Pure statements up to this number are computed on both ways, and chosen from.
+    const SPECULATED: usize = 6;
+
+    /// Starts the block for a true condition.
+    pub fn new(builder: &mut Builder, condition: Value) -> Self {
+        builder.open();
+        Self { condition, then: None }
     }
 
-    /// Ends the innermost block and gives its statements.
-    pub fn close(&mut self) -> Block {
-        self.open.pop().unwrap_or_default().statements
+    /// Ends the first block, at whose end `values` hold, and starts the second.
+    pub fn otherwise(&mut self, builder: &mut Builder, values: Vec<Value>) {
+        let (block, live) = builder.close();
+        self.then = Some((block, live, values));
+        builder.open();
     }
 
-    /// The number of the block that statements are added to.
-    pub(crate) fn innermost(&self) -> u32 {
-        self.open.last().map_or(0, |block| block.number)
+    /// Ends the second block, at whose end `values` hold, and gives what holds
+    /// after the `if`.
+    pub fn finish(self, builder: &mut Builder, values: Vec<Value>) -> Vec<Value> {
+        let (mut otherwise, other_live) = builder.close();
+        let (mut then, then_live, then_values) = self.then.expect("an `if` has two blocks");
+        if builder.is_dead() {
+            return values;
+        }
+        match (then_live, other_live) {
+            (false, false) => {
+                builder.exit(Statement::If(self.condition, then, otherwise));
+                values
+            }
+            // What follows the `if` is only reached through the block that is not left,
+            // and uses its values: that block goes on after the `if`.
+            (true, false) => {
+                builder.push(Statement::If(self.condition, Block::new(), otherwise));
+                builder.frame().statements.extend(then);
+                then_values
+            }
+            (false, true) => {
+                builder.push(Statement::If(self.condition, then, Block::new()));
+                builder.frame().statements.extend(otherwise);
+                values
+            }
+            (true, true) if !builder.plain && Self::is_speculated(&then) && Self::is_speculated(&otherwise) => {
+                builder.frame().statements.extend(then.into_iter().chain(otherwise));
+                let merged = then_values.iter().zip(&values);
+                merged.map(|(a, b)| builder.select(self.condition, *a, *b)).collect()
+            }
+            (true, true) => {
+                let mut merged = Vec::with_capacity(values.len());
+                let mut loads = Vec::new();
+                for (a, b) in then_values.into_iter().zip(values) {
+                    if a == b {
+                        merged.push(a);
+                        continue;
+                    }
+                    let local = builder.local(builder.scalar(a));
+                    then.push(Statement::StoreLocal(local, a));
+                    otherwise.push(Statement::StoreLocal(local, b));
+                    loads.push((merged.len(), local));
+                    merged.push(Value::NONE);
+                }
+                builder.push(Statement::If(self.condition, then, otherwise));
+                for (at, local) in loads {
+                    merged[at] = builder.compute(Operation::LoadLocal(local));
+                }
+                merged
+            }
+        }
     }
 
-    /// Reports the use of a variable that was declared in `block`, if that is
-    /// not around the current statement. What it holds may never have been
-    /// written, which matters for handles.
-    pub(crate) fn expect_open(&mut self, block: u32) {
-        if self.open.binary_search_by_key(&block, |open| open.number).is_err() {
-            self.error("a variable is used outside of the block it was declared in");
+    fn is_speculated(block: &Block) -> bool {
+        let pure = |statement: &Statement| matches!(statement, Statement::Compute(_, operation) if operation.is_pure());
+        block.len() <= Self::SPECULATED && block.iter().all(pure)
+    }
+}
+
+/// A loop that is being recorded.
+///
+/// Variables that the body may change live in locals while it runs: they are loaded
+/// at its start and stored wherever it is left or repeated.
+pub struct Repeat {
+    locals: Vec<Local>,
+    /// What the variables hold at the start of the body.
+    tops: Vec<Value>,
+    /// The counter and the two ends of a `For`.
+    counted: Option<(Value, Value, Value)>,
+}
+
+impl Repeat {
+    /// Starts the body of a `Loop`. `variables` are changed to what they hold in it.
+    pub fn new(builder: &mut Builder, variables: &mut [Value]) -> Self {
+        let mut repeat = Self { locals: Vec::new(), tops: Vec::new(), counted: None };
+        repeat.start(builder, variables);
+        repeat
+    }
+
+    /// Starts the body of a `For` from `start` to below `end`.
+    pub fn counted(builder: &mut Builder, start: Value, end: Value, variables: &mut [Value]) -> Self {
+        let counter = if builder.is_dead() {
+            Value::NONE
+        } else {
+            builder.definitions.push(None);
+            builder.kernel.value(builder.scalar(start))
+        };
+        let mut repeat = Self { locals: Vec::new(), tops: Vec::new(), counted: Some((counter, start, end)) };
+        repeat.start(builder, variables);
+        repeat
+    }
+
+    fn start(&mut self, builder: &mut Builder, variables: &mut [Value]) {
+        if !builder.is_dead() {
+            for variable in variables.iter() {
+                let local = builder.local(builder.scalar(*variable));
+                builder.push(Statement::StoreLocal(local, *variable));
+                self.locals.push(local);
+            }
+        }
+        builder.open();
+        for (variable, local) in variables.iter_mut().zip(&self.locals) {
+            *variable = builder.compute(Operation::LoadLocal(*local));
+            self.tops.push(*variable);
+        }
+    }
+
+    /// The counter of a `For`.
+    pub fn counter(&self) -> Value {
+        self.counted.map_or(Value::NONE, |counted| counted.0)
+    }
+
+    fn keep(&self, builder: &mut Builder, variables: &[Value]) {
+        for ((variable, top), local) in variables.iter().zip(&self.tops).zip(&self.locals) {
+            if variable != top {
+                builder.push(Statement::StoreLocal(*local, *variable));
+            }
+        }
+    }
+
+    /// Leaves the body with a `Break` or `Continue`, with what `variables` hold now.
+    pub fn leave(&self, builder: &mut Builder, variables: &[Value], statement: Statement) {
+        self.keep(builder, variables);
+        builder.exit(statement);
+    }
+
+    /// Ends the body. `variables` are changed to what they hold after the loop.
+    pub fn finish(self, builder: &mut Builder, variables: &mut [Value]) {
+        self.keep(builder, variables);
+        let (body, _) = builder.close();
+        if builder.is_dead() {
+            return;
+        }
+        builder.push(match self.counted {
+            Some((counter, start, end)) => Statement::For { counter, start, end, body },
+            None => Statement::Loop(body),
+        });
+        for (variable, local) in variables.iter_mut().zip(&self.locals) {
+            *variable = builder.compute(Operation::LoadLocal(*local));
         }
     }
 }

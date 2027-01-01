@@ -1,236 +1,307 @@
-//! Buffers, and memory of the host that the device may use.
-
-use super::allocator::{Part, Purpose, Resident};
+use super::api::{self, Constant, StructureType};
 use super::context::Context;
-use crate::backend::Allocation;
-use crate::buffer::MemoryLocation;
 use crate::error::{Error, Result};
-use ash::vk;
-use std::any::Any;
-use std::ptr::NonNull;
-use std::sync::Arc;
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-pub(super) struct VulkanAllocation {
-    context: Arc<Context>,
-    pub(super) buffer: vk::Buffer,
-    memory: Memory,
-    address: u64,
-    mapped: Option<NonNull<u8>>,
-    location: MemoryLocation,
+/// Where memory lies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// On the device, where kernels are fastest. The host cannot reach it.
+    Device,
+    /// Where the host reads and writes it: for copies, and for arguments.
+    Host,
+}
+
+/// A piece of memory of the driver with one buffer over all of it, which is
+/// divided among those who ask.
+#[derive(Debug)]
+pub struct Block {
+    memory: api::DeviceMemory,
+    pub buffer: api::Buffer,
+    /// The address of the first byte for kernels.
+    pub address: u64,
+    /// The first byte for the host, if it can reach the block.
+    pointer: *mut u8,
     size: u64,
+    /// The ranges that nobody uses, in rising order: where each starts and ends.
+    free: Vec<(u64, u64)>,
+    /// Whether the block was made for one allocation alone.
+    single: bool,
 }
 
-/// Where the memory of a buffer comes from.
-enum Memory {
-    /// It has none yet.
-    None,
-    Own(Part),
-    /// Memory of the host, which belongs to someone else.
-    Host(vk::DeviceMemory),
+impl Block {
+    /// Takes `size` bytes out of the first free range that has them.
+    fn take(&mut self, size: u64) -> Option<u64> {
+        let range = self.free.iter_mut().find(|(start, end)| *end - *start >= size)?;
+        let offset = range.0;
+        range.0 += size;
+        self.free.retain(|(start, end)| start != end);
+        Some(offset)
+    }
+
+    /// Gives `size` bytes at `offset` back, and joins them with their neighbours.
+    fn give(&mut self, offset: u64, size: u64) {
+        let at = self.free.partition_point(|(start, _)| *start < offset);
+        self.free.insert(at, (offset, offset + size));
+        if at + 1 < self.free.len() && self.free[at].1 == self.free[at + 1].0 {
+            self.free[at].1 = self.free.remove(at + 1).1;
+        }
+        if at > 0 && self.free[at - 1].1 == self.free[at].0 {
+            self.free[at - 1].1 = self.free.remove(at).1;
+        }
+    }
+
+    fn is_unused(&self) -> bool {
+        self.free == [(0, self.size)]
+    }
 }
 
-// SAFETY: buffers and memory can be used from any thread; Mibri synchronizes
-// access to what is mapped.
-unsafe impl Send for VulkanAllocation {}
+/// Divides the memory of one place of a device.
+///
+/// Drivers allow only some thousands of allocations, so small ones share blocks.
+#[derive(Debug)]
+pub struct Allocator {
+    context: Arc<Context>,
+    place: Place,
+    /// A block that was freed leaves `None`, so that the numbers of the others
+    /// stay.
+    blocks: Mutex<Vec<Option<Block>>>,
+}
+
+// SAFETY: the pointers of the blocks lead to memory that the allocator owns, and
+// every use of a block is under the lock.
+unsafe impl Send for Allocator {}
 // SAFETY: as above.
-unsafe impl Sync for VulkanAllocation {}
+unsafe impl Sync for Allocator {}
 
-impl VulkanAllocation {
-    /// What the size of a buffer is a multiple of.
-    pub(super) const WORDS: u64 = 16;
-    pub(super) const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
-        vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
-            | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
-            | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
-            | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw()
-            | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
-    );
+impl Allocator {
+    /// What every allocation starts at a multiple of, and is a multiple of: enough
+    /// for every scalar, and for the commands that fill and copy.
+    pub const ALIGN: u64 = 64;
 
-    pub(super) fn new(context: &Arc<Context>, size: u64, location: MemoryLocation) -> Result<Self> {
-        let purpose = match location {
-            // (Drivers may list memory that only the device reaches first, also where there is just one.)
-            MemoryLocation::Device if context.abilities.info.unified_memory => Purpose::Shared,
-            MemoryLocation::Device => Purpose::Device,
-            // (Memory of the host if there is none left.)
-            MemoryLocation::DeviceWrite => Purpose::Upload,
-            MemoryLocation::HostWrite | MemoryLocation::HostRead => Purpose::Download,
-        };
-        // Kernels read small elements as part of whole words.
-        let bytes = size.max(1).next_multiple_of(Self::WORDS);
-        let info = Self::info(context, bytes);
-        // SAFETY: the structure lives until after the call.
-        let buffer = unsafe { context.device.create_buffer(&info, None) }.map_err(Context::error)?;
-        let mut allocation = Self::without_memory(context, buffer, size, location);
-        // SAFETY: the buffer is alive.
-        let mut requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
-        // Kernels are told that addresses are multiples of this, which not every driver
-        // asks for by itself.
-        requirements.alignment = requirements.alignment.max(Self::WORDS);
-        let part = context.allocate(requirements, purpose, Resident::Buffer(buffer))?;
-        // Memory of a discrete GPU may be mapped, but reading it is slow.
-        let coherent = part.properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-        if coherent && (location != MemoryLocation::Device || context.abilities.info.unified_memory) {
-            allocation.mapped = part.mapped;
-        }
-        let (memory, offset) = (part.memory, part.offset);
-        allocation.memory = Memory::Own(part);
-        // SAFETY: the memory was allocated for this buffer.
-        unsafe { allocation.bind(memory, offset) }?;
-        Ok(allocation)
+    /// The size of a block that allocations share.
+    pub const BLOCK: u64 = 16 << 20;
+
+    /// Allocations above this get a block of their own.
+    pub const SHARED: u64 = Self::BLOCK / 4;
+
+    pub fn new(context: Arc<Context>, place: Place) -> Self {
+        Self { context, place, blocks: Mutex::new(Vec::new()) }
     }
 
-    /// Makes a buffer of memory of the host.
-    ///
-    /// # Safety
-    ///
-    /// The memory must stay valid until the allocation is dropped.
-    pub(super) unsafe fn import(context: &Arc<Context>, pointer: NonNull<u8>, size: u64) -> Result<Self> {
-        let alignment = context.abilities.import_alignment;
-        if alignment == 0 {
-            return Err(Error::Unavailable("Vulkan cannot import memory of the host on this device".to_owned()));
-        }
-        if size > context.abilities.info.max_allocation {
-            return Err(Error::OutOfMemory { bytes: size });
-        }
-        if !(pointer.as_ptr() as u64).is_multiple_of(alignment) || !size.is_multiple_of(alignment) || size == 0 {
-            return Err(Error::Invalid(format!(
-                "imported memory must start and end at a multiple of {alignment} bytes"
-            )));
-        }
-        let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-        // SAFETY: the structures live until after each call, and the caller
-        // keeps the memory.
-        unsafe {
-            let importable = Self::importable_types(context, pointer, kind)?;
-            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
-            let info = Self::info(context, size).push_next(&mut external);
-            let buffer = context.device.create_buffer(&info, None).map_err(Context::error)?;
-            let mut allocation = Self::without_memory(context, buffer, size, MemoryLocation::HostRead);
-            allocation.mapped = Some(pointer);
-            let requirements = context.device.get_buffer_memory_requirements(buffer);
-            if requirements.size > size {
-                return Err(Error::Unavailable(format!("the device needs {} bytes for {size}", requirements.size)));
+    fn blocks(&self) -> MutexGuard<'_, Vec<Option<Block>>> {
+        self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// At least `bytes` bytes. What is in them is not defined.
+    pub fn allocate(self: &Arc<Self>, bytes: u64) -> Result<Allocation> {
+        let too_large = || Error::OutOfMemory(format!("the device has no {bytes} bytes"));
+        let size = bytes.max(1).checked_next_multiple_of(Self::ALIGN).ok_or_else(too_large)?;
+        let mut blocks = self.blocks();
+        let shared = size <= Self::SHARED;
+        if shared {
+            let fitting = blocks.iter_mut().enumerate().filter_map(|(number, block)| Some((number, block.as_mut()?)));
+            let found = fitting
+                .filter(|(_, block)| !block.single)
+                .find_map(|(number, block)| Some((number, block.take(size)?)));
+            if let Some((number, offset)) = found {
+                return Ok(self.allocation(&blocks, number, offset, size));
             }
-            let ty = Self::coherent_type(context, requirements.memory_type_bits & importable)
-                .ok_or_else(|| Error::Unavailable("the device cannot reach this memory".to_owned()))?;
-            let mut import =
-                vk::ImportMemoryHostPointerInfoEXT::default().handle_type(kind).host_pointer(pointer.as_ptr().cast());
-            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let info = vk::MemoryAllocateInfo::default()
-                .allocation_size(size)
-                .memory_type_index(ty)
-                .push_next(&mut import)
-                .push_next(&mut flags);
-            let memory = context.import(&info)?;
-            allocation.memory = Memory::Host(memory);
-            allocation.bind(memory, 0)?;
-            Ok(allocation)
+        }
+        if blocks.iter().flatten().count() as u64 >= self.context.description.allocations as u64 {
+            return Err(Error::OutOfMemory("the driver allows no more allocations".to_owned()));
+        }
+        // A device that is nearly full has room for this, but not for a block.
+        let block = match shared {
+            true => self.block(Self::BLOCK, false).or_else(|_| self.block(size, false)),
+            false => self.block(size, true),
+        };
+        let mut block = block?;
+        let offset = block.take(size).ok_or_else(too_large)?;
+        let number = blocks.iter().position(Option::is_none).unwrap_or(blocks.len());
+        if number == blocks.len() {
+            blocks.push(None);
+        }
+        blocks[number] = Some(block);
+        Ok(self.allocation(&blocks, number, offset, size))
+    }
+
+    fn allocation(self: &Arc<Self>, blocks: &[Option<Block>], number: usize, offset: u64, size: u64) -> Allocation {
+        let block = blocks[number].as_ref().expect("the block was just used");
+        // SAFETY: the range lies inside of the block, which the host reaches from
+        // `pointer` on if that is not null.
+        let pointer = if block.pointer.is_null() { null_mut() } else { unsafe { block.pointer.add(offset as usize) } };
+        Allocation {
+            allocator: self.clone(),
+            block: number,
+            buffer: block.buffer,
+            offset,
+            size,
+            address: block.address + offset,
+            pointer,
         }
     }
 
-    /// The types of memory that this memory of the host can be imported as, a bit for each.
-    ///
-    /// # Safety
-    ///
-    /// The memory is valid, and the device has the extension for this kind of handle.
-    unsafe fn importable_types(
-        context: &Context,
-        pointer: NonNull<u8>,
-        kind: vk::ExternalMemoryHandleTypeFlags,
-    ) -> Result<u32> {
-        let device = &context.device;
-        let functions = ash::ext::external_memory_host::Device::new(&context.instance.instance, device);
-        let query = functions.fp().get_memory_host_pointer_properties_ext;
-        let mut properties = vk::MemoryHostPointerPropertiesEXT::default();
-        // SAFETY: the structure lives until after the call, and the caller vouches for the rest.
-        let result = unsafe { query(device.handle(), kind, pointer.as_ptr().cast(), &mut properties) };
-        result.result().map_err(Context::error)?;
-        Ok(properties.memory_type_bits)
+    /// The types of memory that suit the place, the best first.
+    fn types(&self, allowed: u32) -> Vec<u32> {
+        let memories = &self.context.description.memories;
+        let (local, visible) = (Constant::MEMORY_PROPERTY_DEVICE_LOCAL, Constant::MEMORY_PROPERTY_HOST_VISIBLE);
+        let coherent = visible | Constant::MEMORY_PROPERTY_HOST_COHERENT;
+        // What the host reads should be memory that its caches work for.
+        let wanted: &[api::Flags] = match self.place {
+            Place::Device => &[local, 0],
+            Place::Host => &[coherent | Constant::MEMORY_PROPERTY_HOST_CACHED, coherent],
+        };
+        let mut types = Vec::new();
+        for flags in wanted {
+            for number in 0..memories.memory_type_count.min(32) {
+                let has = memories.memory_types[number as usize].property_flags & flags == *flags;
+                if has && allowed & 1 << number != 0 && !types.contains(&number) {
+                    types.push(number);
+                }
+            }
+        }
+        types
     }
 
-    /// The first of these types of memory that the host and the device see alike.
-    fn coherent_type(context: &Context, types: u32) -> Option<u32> {
-        // SAFETY: the device is one of the instance.
-        let known = unsafe { context.instance.instance.get_physical_device_memory_properties(context.physical) };
-        let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        (0..known.memory_type_count)
-            .find(|i| types & (1 << i) != 0 && known.memory_types[*i as usize].property_flags.contains(coherent))
+    /// A new block of `size` bytes.
+    fn block(&self, size: u64, single: bool) -> Result<Block> {
+        let (device, functions) = (self.context.device, &self.context.functions);
+        let info = api::BufferCreateInfo {
+            structure: StructureType::BUFFER_CREATE_INFO,
+            next: null(),
+            flags: 0,
+            size,
+            usage: Constant::BUFFER_USAGE_STORAGE_BUFFER
+                | Constant::BUFFER_USAGE_SHADER_DEVICE_ADDRESS
+                | Constant::BUFFER_USAGE_TRANSFER_SRC
+                | Constant::BUFFER_USAGE_TRANSFER_DST,
+            sharing_mode: Constant::SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            queue_family_indices: null(),
+        };
+        let mut block =
+            Block { memory: 0, buffer: 0, address: 0, pointer: null_mut(), size, free: vec![(0, size)], single };
+        // SAFETY: the structure lives until the call returns.
+        unsafe { (functions.create_buffer)(device, &info, null(), &mut block.buffer) }.check("vkCreateBuffer")?;
+        let filled = self.back(&mut block);
+        if filled.is_err() {
+            self.destroy(&block);
+        }
+        filled.map(|()| block)
     }
 
-    fn info(context: &Context, size: u64) -> vk::BufferCreateInfo<'_> {
-        let (sharing, families) = context.families.sharing();
-        vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(Self::USAGE)
-            .sharing_mode(sharing)
-            .queue_family_indices(families)
-    }
-
-    /// Takes a new buffer, which is destroyed with this.
-    fn without_memory(context: &Arc<Context>, buffer: vk::Buffer, size: u64, location: MemoryLocation) -> Self {
-        Self { context: context.clone(), buffer, memory: Memory::None, address: 0, mapped: None, location, size }
-    }
-
-    /// Gives the buffer its memory, and with it an address.
-    ///
-    /// # Safety
-    ///
-    /// The memory suits the buffer, which has none yet.
-    unsafe fn bind(&mut self, memory: vk::DeviceMemory, offset: u64) -> Result<()> {
-        let device = &self.context.device;
-        let info = vk::BufferDeviceAddressInfo::default().buffer(self.buffer);
-        // SAFETY: the structure lives until after the call, and the caller vouches for the rest.
-        unsafe {
-            device.bind_buffer_memory(self.buffer, memory, offset).map_err(Context::error)?;
-            self.address = device.get_buffer_device_address(&info);
+    /// Gives the buffer of a new block its memory, and finds its addresses.
+    fn back(&self, block: &mut Block) -> Result<()> {
+        let (device, functions) = (self.context.device, &self.context.functions);
+        let mut requirements = api::MemoryRequirements::default();
+        // SAFETY: the buffer is one of the device.
+        unsafe { (functions.get_buffer_memory_requirements)(device, block.buffer, &mut requirements) };
+        let flags = api::MemoryAllocateFlagsInfo {
+            structure: StructureType::MEMORY_ALLOCATE_FLAGS_INFO,
+            next: null(),
+            flags: Constant::MEMORY_ALLOCATE_DEVICE_ADDRESS,
+            device_mask: 0,
+        };
+        let mut failure = Error::OutOfMemory("the device has no memory that suits".to_owned());
+        for memory_type in self.types(requirements.memory_type_bits) {
+            let info = api::MemoryAllocateInfo {
+                structure: StructureType::MEMORY_ALLOCATE_INFO,
+                next: (&raw const flags).cast(),
+                allocation_size: requirements.size,
+                memory_type_index: memory_type,
+            };
+            // SAFETY: the structures live until the call returns.
+            match unsafe { (functions.allocate_memory)(device, &info, null(), &mut block.memory) }
+                .check("vkAllocateMemory")
+            {
+                Ok(()) => break,
+                Err(error) => failure = error,
+            }
+        }
+        if block.memory == 0 {
+            return Err(failure);
+        }
+        // SAFETY: the memory is new, of a type that the buffer takes, and as
+        // large as the buffer needs.
+        unsafe { (functions.bind_buffer_memory)(device, block.buffer, block.memory, 0) }.check("vkBindBufferMemory")?;
+        let info = api::BufferDeviceAddressInfo {
+            structure: StructureType::BUFFER_DEVICE_ADDRESS_INFO,
+            next: null(),
+            buffer: block.buffer,
+        };
+        // SAFETY: the buffer was made for addresses, and has its memory.
+        block.address = unsafe { (functions.get_buffer_device_address)(device, &info) };
+        if self.place == Place::Host {
+            let mut pointer = null_mut();
+            // SAFETY: the memory is of a type that the host can map, and is mapped
+            // once, as a whole, until it is freed.
+            unsafe { (functions.map_memory)(device, block.memory, 0, requirements.size, 0, &mut pointer) }
+                .check("vkMapMemory")?;
+            block.pointer = pointer.cast();
         }
         Ok(())
     }
-}
 
-impl Drop for VulkanAllocation {
-    fn drop(&mut self) {
-        // SAFETY: running work keeps its memory, so nothing uses it.
+    fn destroy(&self, block: &Block) {
+        // SAFETY: nothing uses the block any more: whatever work did holds an
+        // allocation of it. (Handles that are zero name nothing, which is allowed.)
         unsafe {
-            self.context.device.destroy_buffer(self.buffer, None);
-            match std::mem::replace(&mut self.memory, Memory::None) {
-                Memory::None => {}
-                Memory::Own(part) => self.context.free(part),
-                Memory::Host(memory) => self.context.release(memory),
-            }
+            (self.context.functions.destroy_buffer)(self.context.device, block.buffer, null());
+            (self.context.functions.free_memory)(self.context.device, block.memory, null());
+        }
+    }
+
+    /// Takes a range back. A block that nobody uses any more is freed. One of
+    /// those that are shared is kept: who allocates and frees in turns would wait
+    /// for the driver each time.
+    fn release(&self, number: usize, offset: u64, size: u64) {
+        let mut blocks = self.blocks();
+        let Some(block) = blocks[number].as_mut() else { return };
+        block.give(offset, size);
+        let unused = blocks.iter().flatten().filter(|block| !block.single && block.is_unused()).count();
+        let block = blocks[number].as_ref().filter(|block| block.is_unused() && (block.single || unused > 1));
+        if let Some(block) = block {
+            self.destroy(block);
+            blocks[number] = None;
         }
     }
 }
 
-impl Allocation for VulkanAllocation {
-    fn address(&self) -> u64 {
-        self.address
-    }
-
-    fn size(&self) -> u64 {
-        self.size
-    }
-
-    fn mapped(&self) -> Option<NonNull<u8>> {
-        self.mapped
-    }
-
-    fn location(&self) -> MemoryLocation {
-        self.location
-    }
-
-    fn is_slow_to_read(&self) -> bool {
-        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
-        match &self.memory {
-            // (Where there is no such memory, that for results is as slow, and nothing gained.)
-            Memory::Own(part) => self.location != MemoryLocation::HostRead && !part.properties.contains(cached),
-            // (It is the host's own.)
-            Memory::None | Memory::Host(_) => false,
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        // (Every allocation holds the allocator, so all of them are gone.)
+        for block in self.blocks().iter().flatten() {
+            self.destroy(block);
         }
     }
+}
 
-    fn as_any(&self) -> &dyn Any {
-        self
+/// A range of a block, which goes back to the allocator when this is dropped.
+#[derive(Debug)]
+pub struct Allocation {
+    allocator: Arc<Allocator>,
+    /// The number of the block.
+    block: usize,
+    /// The buffer of the block, and where the range starts in it.
+    pub buffer: api::Buffer,
+    pub offset: u64,
+    pub size: u64,
+    /// The address of the first byte for kernels.
+    pub address: u64,
+    /// The first byte for the host, or null where the host cannot reach.
+    pub pointer: *mut u8,
+}
+
+// SAFETY: the pointer leads to memory that the allocation alone owns until it is
+// dropped; who reads and writes through it says how that is in order.
+unsafe impl Send for Allocation {}
+// SAFETY: as above.
+unsafe impl Sync for Allocation {}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.allocator.release(self.block, self.offset, self.size);
     }
 }

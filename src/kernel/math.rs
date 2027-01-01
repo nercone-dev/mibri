@@ -1,151 +1,401 @@
-//! Functions of floats.
+//! Functions of floats, written in the kernel language itself: every device
+//! computes them with the same operations, and gives the same bits.
+//!
+//! Each brings its argument into a small range and sums a series there. In the
+//! usual ranges the results are within a few units in the last place of the exact
+//! value; what each function does beyond is said with it.
 
-mod angle;
-mod exponential;
-mod remainder;
+use super::{Expr, Float, Integer, Primitive};
+use crate::ir::Scalar;
 
-use super::{Expr, Float, IntoValue, Language, Real};
-use crate::ir::{BinaryOp, Builder, CompareOp, UnaryOp};
-use mibri_macros::function;
+/// The numbers of a float type that the functions need.
+struct Format {
+    /// The bits of the fraction, and the exponent of 1.0 as it is stored.
+    fraction: u32,
+    bias: i32,
+    /// The terms that series are summed to, so that what is left out is below the
+    /// last place: for `exp`, the logarithm, `sin` and `cos`, and `atan`.
+    exponential: u32,
+    logarithm: u32,
+    sine: u32,
+    arc: u32,
+    /// ln 2 in two parts: the first has zeros at its end, so that a whole number
+    /// times it is exact.
+    ln2: [f64; 2],
+    /// π/2 in three parts of the same kind.
+    half_pi: [f64; 3],
+    /// Beyond these, `exp` is infinite or zero.
+    exp_limits: [f64; 2],
+}
 
-/// Functions that exist for `f16` and `f32` on every target.
-impl<T: Real> Expr<T> {
-    /// Computes in `f32`: with the target's operation, or with Mibri's own.
-    fn real(self, op: UnaryOp, own: impl FnOnce(Expr<f32>) -> Expr<f32>) -> Self {
-        let x = self.cast::<f32>();
-        let result = if Builder::with(|b| b.target().own_math) { own(x) } else { x.unary(op) };
-        result.cast::<T>()
-    }
+impl Format {
+    const SINGLE: Self = Self {
+        fraction: 23,
+        bias: 127,
+        exponential: 7,
+        logarithm: 5,
+        sine: 5,
+        arc: 5,
+        ln2: [0.693359375, -0.00021219444],
+        half_pi: [1.5703125, 0.0004837512969970703, 7.549789954891882e-08],
+        exp_limits: [88.8, -104.0],
+    };
+    const DOUBLE: Self = Self {
+        fraction: 52,
+        bias: 1023,
+        exponential: 13,
+        logarithm: 11,
+        sine: 9,
+        arc: 11,
+        ln2: [0.6931471803691238, 1.9082149292705877e-10],
+        half_pi: [1.5707963267341256, 6.077100506303966e-11, 2.0222662487111665e-21],
+        exp_limits: [709.8, -745.2],
+    };
 
-    /// e to the power of `self`.
-    pub fn exp(self) -> Self {
-        self.real(UnaryOp::Exp, Math::exp)
-    }
-
-    /// 2 to the power of `self`.
-    pub fn exp2(self) -> Self {
-        self.real(UnaryOp::Exp2, Math::exp2)
-    }
-
-    /// The natural logarithm. NaN for numbers below zero.
-    pub fn ln(self) -> Self {
-        self.real(UnaryOp::Ln, Math::ln)
-    }
-
-    /// The logarithm to the base 2. NaN for numbers below zero.
-    pub fn log2(self) -> Self {
-        self.real(UnaryOp::Log2, Math::log2)
-    }
-
-    /// The logarithm to the base 10. NaN for numbers below zero.
-    pub fn log10(self) -> Self {
-        (self.cast::<f32>().ln() * std::f32::consts::LOG10_E).cast::<T>()
-    }
-
-    /// The sine of an angle in radians, for angles of some turns.
-    pub fn sin(self) -> Self {
-        self.real(UnaryOp::Sin, Math::sin)
-    }
-
-    /// The cosine of an angle in radians, for angles of some turns.
-    pub fn cos(self) -> Self {
-        self.real(UnaryOp::Cos, Math::cos)
-    }
-
-    /// The tangent of an angle in radians, for angles of some turns.
-    pub fn tan(self) -> Self {
-        self.sin() / self.cos()
-    }
-
-    /// The hyperbolic tangent.
-    pub fn tanh(self) -> Self {
-        self.real(UnaryOp::Tanh, Math::tanh)
-    }
-
-    /// `1 / self.sqrt()`, which targets compute faster than its parts.
-    pub fn recip_sqrt(self) -> Self {
-        self.unary(UnaryOp::Rsqrt)
-    }
-
-    /// `self^exponent`, as Rust's `powf` defines the special cases.
-    pub fn powf(self, exponent: impl IntoValue<T>) -> Self {
-        Math::powf(self.cast::<f32>(), exponent.into_value().cast::<f32>()).cast::<T>()
-    }
-
-    /// The angle of the point `(x, self)`.
-    pub fn atan2(self, x: impl IntoValue<T>) -> Self {
-        let (y, x) = (self.cast::<f32>(), x.into_value().cast::<f32>());
-        let own = Builder::with(|b| b.target().own_math);
-        let result = if own { Math::atan2(y, x) } else { y.binary(BinaryOp::Atan2, x) };
-        result.cast::<T>()
-    }
-
-    /// The angle in radians whose tangent this is, from -pi/2 to pi/2.
-    pub fn atan(self) -> Self {
-        self.atan2(T::from_f64(1.0))
-    }
-
-    /// Beyond -1 and 1 the angle there, unlike in Rust.
-    pub fn asin(self) -> Self {
-        let x = self.cast::<f32>();
-        x.atan2(((1.0 - x) * (1.0 + x)).max(0.0).sqrt()).cast::<T>()
-    }
-
-    /// Beyond -1 and 1 the angle there, unlike in Rust.
-    pub fn acos(self) -> Self {
-        let x = self.cast::<f32>();
-        ((1.0 - x) * (1.0 + x)).max(0.0).sqrt().atan2(x).cast::<T>()
+    fn of<T: Float>() -> &'static Self {
+        match T::SCALAR {
+            Scalar::F32 => &Self::SINGLE,
+            _ => &Self::DOUBLE,
+        }
     }
 }
 
 impl<T: Float> Expr<T> {
-    /// `self * (1 - t) + other * t`. For finite numbers that is exactly one of them where `t`
-    /// is 0 or 1; an infinity gives NaN there. In between it is rounded, also if both are the
-    /// same.
-    pub fn mix(self, other: impl IntoValue<T>, t: impl IntoValue<T>) -> Self {
-        let t = t.into_value();
-        self * (T::from_f64(1.0).constant() - t) + other.into_value() * t
+    fn number(value: f64) -> Self {
+        Self::new(T::from_f64(value))
     }
 
-    /// 0 below `low`, 1 above `high`, smooth in between.
-    pub fn smoothstep(self, low: impl IntoValue<T>, high: impl IntoValue<T>) -> Self {
-        let low = low.into_value();
-        let t = ((self - low) / (high.into_value() - low)).clamp(T::from_f64(0.0), T::from_f64(1.0));
-        t * t * (T::from_f64(3.0).constant() - t * T::from_f64(2.0))
+    /// A whole number as a float.
+    fn whole(value: Expr<i32>) -> Self {
+        value.cast()
     }
 
-    /// 0 below `edge`, 1 from it on.
-    pub fn step(self, edge: impl IntoValue<T>) -> Self {
-        let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
-        self.compare(CompareOp::Ge, edge).select::<T>(one, zero.constant())
+    /// `first + x * (second + x * (...))`.
+    fn series(x: Self, terms: impl DoubleEndedIterator<Item = f64>) -> Self {
+        let mut terms = terms.rev();
+        let last = Self::number(terms.next().expect("a series has terms"));
+        terms.fold(last, |sum, term| sum * x + T::from_f64(term))
+    }
+
+    /// The value times a power of two. Powers beyond the range of the type are
+    /// reached in two steps, so that the result is infinite, tiny or zero as it
+    /// should be.
+    fn scaled(self, power: Expr<i32>) -> Self {
+        let format = Format::of::<T>();
+        // Each step is a power that the type has; further out the result is
+        // infinite or zero anyway.
+        let power = power.clamp(-2 * (format.bias - 1), 2 * format.bias);
+        let half = power >> 1;
+        let two = |power: Expr<i32>| {
+            let exponent: Expr<T::Unsigned> = (power + format.bias).cast();
+            let fraction: Expr<T::Unsigned> = Expr::new(Primitive::from_bits(format.fraction as u64));
+            Self::from_bits(exponent << fraction)
+        };
+        self * two(half) * two(power - half)
+    }
+
+    /// The fraction of a positive number in [√½, √2), and the power of two that
+    /// it is to be scaled with.
+    fn parts(self) -> (Self, Expr<i32>) {
+        let format = Format::of::<T>();
+        // Numbers below the least one with a whole fraction are scaled up first.
+        let tiny = self.lt(Self::number(1.0).scaled(Expr::new(1 - format.bias)));
+        let lift = format.fraction as i32 + 1;
+        let x = tiny.select(self.scaled(Expr::new(lift)), self);
+        let shift: Expr<T::Unsigned> = Expr::new(Primitive::from_bits(format.fraction as u64));
+        let one: Expr<T::Unsigned> = Expr::new(Primitive::from_bits(1));
+        let stored: Expr<i32> = (x.to_bits() >> shift).cast();
+        let mask = (one << shift) - one;
+        let bias: Expr<T::Unsigned> = Expr::new(Primitive::from_bits(format.bias as u64));
+        let fraction = Self::from_bits((x.to_bits() & mask) | (bias << shift));
+        let power = stored - format.bias - tiny.select(Expr::new(lift), Expr::new(0));
+        let high = fraction.gt(Self::number(std::f64::consts::SQRT_2));
+        (high.select(fraction * Self::number(0.5), fraction), power + high.select(Expr::new(1), Expr::new(0)))
+    }
+
+    /// e to the power of a number of small size, less 1: `x + x²/2 + x³/6 + ...`.
+    fn exp_tail(self) -> Self {
+        let format = Format::of::<T>();
+        let mut factorial = 1.0;
+        let terms: Vec<f64> = (1..=format.exponential)
+            .map(|n| {
+                factorial *= n as f64;
+                1.0 / factorial
+            })
+            .collect();
+        self * Self::series(self, terms.into_iter())
+    }
+
+    /// The logarithm to base e of a fraction in [√½, √2), as a sum that is small
+    /// where the fraction is near 1: `2 (s + s³/3 + s⁵/5 + ...)` with
+    /// `s = (m - 1) / (m + 1)`.
+    fn ln_fraction(self) -> Self {
+        let format = Format::of::<T>();
+        let s = (self - Self::number(1.0)) / (self + Self::number(1.0));
+        let terms = (0..format.logarithm).map(|n| 2.0 / (2 * n + 1) as f64);
+        s * Self::series(s * s, terms)
+    }
+
+    /// What `ln` and its kin give for arguments that have no logarithm.
+    fn ln_edges(self, result: Self) -> Self {
+        let zero = Self::number(0.0);
+        // Infinity and NaN give themselves.
+        let result = self.is_finite().select(result, self + self);
+        let result = self.eq(zero).select(Self::number(f64::NEG_INFINITY), result);
+        self.lt(zero).select(Self::number(f64::NAN), result)
+    }
+
+    /// e to the power of the number.
+    pub fn exp(self) -> Self {
+        let format = Format::of::<T>();
+        let count = (self * Self::number(std::f64::consts::LOG2_E)).round_ties_even();
+        let rest = self - count * Self::number(format.ln2[0]) - count * Self::number(format.ln2[1]);
+        let result = (Self::number(1.0) + rest.exp_tail()).scaled(count.cast());
+        let result = self.gt(Self::number(format.exp_limits[0])).select(Self::number(f64::INFINITY), result);
+        let result = self.lt(Self::number(format.exp_limits[1])).select(Self::number(0.0), result);
+        self.is_nan().select(self, result)
+    }
+
+    /// 2 to the power of the number. Whole numbers give exact powers.
+    pub fn exp2(self) -> Self {
+        let format = Format::of::<T>();
+        let limit = (format.bias * 2 + format.fraction as i32) as f64;
+        let x = self.clamp(Self::number(-limit), Self::number(limit));
+        let count = x.round_ties_even();
+        let rest = (x - count) * Self::number(std::f64::consts::LN_2);
+        let result = (Self::number(1.0) + rest.exp_tail()).scaled(count.cast());
+        self.is_nan().select(self, result)
+    }
+
+    /// The logarithm to base e. Zero gives minus infinity, and numbers below zero
+    /// give NaN.
+    pub fn ln(self) -> Self {
+        let format = Format::of::<T>();
+        let (fraction, power) = self.parts();
+        let power = Self::whole(power);
+        let sum = fraction.ln_fraction() + power * Self::number(format.ln2[1]);
+        self.ln_edges(power * Self::number(format.ln2[0]) + sum)
+    }
+
+    /// The logarithm to base 2. Powers of two give whole numbers.
+    pub fn log2(self) -> Self {
+        let (fraction, power) = self.parts();
+        self.ln_edges(Self::whole(power) + fraction.ln_fraction() * Self::number(std::f64::consts::LOG2_E))
+    }
+
+    /// The logarithm to base 10.
+    pub fn log10(self) -> Self {
+        self.ln() * Self::number(std::f64::consts::LOG10_E)
+    }
+
+    /// The number to a power. A base below zero has a power only for whole
+    /// exponents. Results near 1 are within a few units in the last place; the
+    /// error grows with the size of the exponent of the result, up to some dozens
+    /// of units at the ends of the range.
+    pub fn powf(self, exponent: impl Into<Self>) -> Self {
+        let exponent = exponent.into();
+        let (zero, one) = (Self::number(0.0), Self::number(1.0));
+        let whole = exponent.trunc().eq(exponent);
+        let half = exponent * Self::number(0.5);
+        let odd = whole & half.trunc().ne(half);
+        let size = (exponent * self.abs().log2()).exp2();
+        let negative = self.lt(zero);
+        let result = (negative & odd).select(-size, size);
+        let result = (negative & !whole).select(Self::number(f64::NAN), result);
+        // Anything to the power of zero is 1, and so is 1 to any power.
+        (exponent.eq(zero) | self.eq(one)).select(one, result)
+    }
+
+    /// The number to a whole power that is known when the kernel is recorded.
+    pub fn powi(self, exponent: i32) -> Self {
+        let mut result = Self::number(1.0);
+        let (mut square, mut left) = (self, exponent.unsigned_abs());
+        while left != 0 {
+            if left & 1 == 1 {
+                result *= square;
+            }
+            square = square * square;
+            left >>= 1;
+        }
+        if exponent < 0 { result.recip() } else { result }
+    }
+
+    /// The sine and the cosine of an angle in a quarter turn around zero, and the
+    /// quarter turns that were taken off (modulo four).
+    fn quarter(self) -> (Self, Self, Expr<i32>) {
+        let format = Format::of::<T>();
+        let count = (self * Self::number(std::f64::consts::FRAC_2_PI)).round_ties_even();
+        let rest = format.half_pi.iter().fold(self, |rest, part| rest - count * Self::number(*part));
+        let square = rest * rest;
+        // sin x = x (1 - x²/3! + x⁴/5! - ...), and cos x = 1 - x²/2! + x⁴/4! - ...
+        let terms = |first: u32| {
+            (0..format.sine).map(move |n| {
+                let factorial: f64 = (1..=first + 2 * n).map(f64::from).product();
+                if n % 2 == 0 { 1.0 / factorial } else { -1.0 / factorial }
+            })
+        };
+        let sine = rest * Self::series(square, terms(1));
+        let cosine = Self::series(square, terms(0));
+        (sine, cosine, count.cast::<i32>() & 3)
+    }
+
+    /// The sine of an angle in radians. Angles of more than some thousand turns
+    /// lose digits, and beyond a billion turns nothing is left: bring large
+    /// angles into a few turns first.
+    pub fn sin(self) -> Self {
+        let (sine, cosine, quarter) = self.quarter();
+        let value = (quarter & 1).eq(0).select(sine, cosine);
+        let result = (quarter & 2).eq(0).select(value, -value);
+        // A zero keeps its sign.
+        let result = self.eq(Self::number(0.0)).select(self, result);
+        self.is_finite().select(result, Self::number(f64::NAN))
+    }
+
+    /// The cosine of an angle in radians. See [`Expr::sin`] for large angles.
+    pub fn cos(self) -> Self {
+        let (sine, cosine, quarter) = self.quarter();
+        let value = (quarter & 1).eq(0).select(cosine, sine);
+        let result = ((quarter + 1) & 2).eq(0).select(value, -value);
+        self.is_finite().select(result, Self::number(f64::NAN))
+    }
+
+    /// The tangent of an angle in radians. See [`Expr::sin`] for large angles.
+    pub fn tan(self) -> Self {
+        let (sine, cosine, quarter) = self.quarter();
+        let result = (quarter & 1).eq(0).select(sine / cosine, -cosine / sine);
+        let result = self.eq(Self::number(0.0)).select(self, result);
+        self.is_finite().select(result, Self::number(f64::NAN))
+    }
+
+    /// The angle in radians whose tangent the number is: between -π/2 and π/2.
+    pub fn atan(self) -> Self {
+        let format = Format::of::<T>();
+        let (one, size) = (Self::number(1.0), self.abs());
+        // Above 1, the angle of the inverse is what is missing to a quarter turn.
+        let inverted = size.gt(one);
+        let t = inverted.select(one / size, size);
+        // The nearest of 0, π/8 and π/4 is taken off, which leaves a small angle.
+        // (The tangents of π/16, 3π/16 and π/8, written out: what the host
+        // computes for them could differ from machine to machine.)
+        let (low, high) = (Self::number(0.198_912_367_379_658), Self::number(0.668_178_637_919_298_9));
+        let eighth = Self::number(std::f64::consts::FRAC_PI_8);
+        let (middle, upper) = (t.gt(low), t.gt(high));
+        let tangent = Self::number(0.414_213_562_373_095_05);
+        let center = upper.select(one, middle.select(tangent, Self::number(0.0)));
+        let base = upper.select(eighth + eighth, middle.select(eighth, Self::number(0.0)));
+        let u = (t - center) / (one + t * center);
+        let terms = (0..format.arc).map(|n| if n % 2 == 0 { 1.0 } else { -1.0 } / (2 * n + 1) as f64);
+        let angle = base + u * Self::series(u * u, terms);
+        let angle = inverted.select(Self::number(std::f64::consts::FRAC_PI_2) - angle, angle);
+        self.is_nan().select(self, angle.copysign(self))
+    }
+
+    /// The angle in radians of the point (`x`, `self`): between -π and π.
+    pub fn atan2(self, x: impl Into<Self>) -> Self {
+        let x = x.into();
+        let (zero, pi) = (Self::number(0.0), Self::number(std::f64::consts::PI));
+        let both_infinite = !self.is_finite() & !x.is_finite() & !self.is_nan() & !x.is_nan();
+        let ratio = both_infinite.select(Self::number(1.0), self.abs() / x.abs());
+        let angle = self.eq(zero).select(zero, ratio.atan());
+        // The sign bit of `x` decides, so that -0 counts as below zero.
+        let left = Self::number(1.0).copysign(x).lt(zero);
+        let angle = left.select(pi - angle, angle).copysign(self);
+        (self.is_nan() | x.is_nan()).select(self + x, angle)
+    }
+
+    /// The angle in radians whose sine the number is: between -π/2 and π/2.
+    pub fn asin(self) -> Self {
+        let one = Self::number(1.0);
+        self.atan2(((one - self) * (one + self)).sqrt())
+    }
+
+    /// The angle in radians whose cosine the number is: between 0 and π.
+    pub fn acos(self) -> Self {
+        let one = Self::number(1.0);
+        ((one - self) * (one + self)).sqrt().atan2(self)
+    }
+
+    /// The hyperbolic sine.
+    pub fn sinh(self) -> Self {
+        let format = Format::of::<T>();
+        let size = self.abs();
+        let grown = size.exp();
+        let large = (grown - grown.recip()) * Self::number(0.5);
+        // Near zero the two parts above take each other's digits away.
+        let mut factorial = 1.0;
+        let terms: Vec<f64> = (0..format.sine)
+            .map(|n| {
+                factorial *= if n == 0 { 1.0 } else { (2 * n * (2 * n + 1)) as f64 };
+                1.0 / factorial
+            })
+            .collect();
+        let small = size * Self::series(size * size, terms.into_iter());
+        size.lt(Self::number(0.5)).select(small, large).copysign(self)
+    }
+
+    /// The hyperbolic cosine.
+    pub fn cosh(self) -> Self {
+        let grown = self.abs().exp();
+        (grown + grown.recip()) * Self::number(0.5)
+    }
+
+    /// The hyperbolic tangent.
+    pub fn tanh(self) -> Self {
+        // Beyond this the result is 1 to the last place, and `cosh` would be
+        // infinite.
+        let size = self.abs().min(Self::number(40.0));
+        let result = (size.sinh() / size.cosh()).copysign(self);
+        self.is_nan().select(self, result)
     }
 }
 
-/// Mibri's own approximations of the elementary functions, for targets whose
-/// functions are missing or too coarse. Relative errors are a few units in the
-/// last place, except near the zeros of the sine and cosine, where the
-/// absolute error is about 1e-7.
-#[derive(Debug)]
-pub struct Math;
+/// Floats of 16 bits (IEEE 754 binary16), which buffers hold as `u16`: a form to
+/// store numbers in, as the weights of a model. Kernels compute with `f32`.
+impl Expr<f32> {
+    /// The number that 16 bits stand for. Every one is an `f32`.
+    pub fn from_half(bits: impl Into<Expr<u16>>) -> Self {
+        let bits = bits.into().cast::<u32>();
+        // The fraction and the exponent at their places in an `f32`, whose exponents
+        // count from another number.
+        let moved = ((bits & 0x7fff) << 13) + ((127 - 15) << 23);
+        let exponent = bits & 0x7c00;
+        let endless = Self::from_bits(moved + ((128 - 16) << 23));
+        // Below the least exponent the leading one is missing: it is added, and taken
+        // off as a number.
+        let small = Self::from_bits(moved + (1 << 23)) - Self::from_bits((127 - 14) << 23);
+        let size = exponent.eq(0x7c00).select(endless, exponent.eq(0).select(small, Self::from_bits(moved)));
+        Self::from_bits(size.to_bits() | ((bits & 0x8000) << 16))
+    }
 
-impl Math {
-    /// What was lost when `a * b` was rounded to `product`. The factors are below
-    /// 2^100.
-    #[function]
-    fn product_error(a: f32, b: f32, product: f32) -> f32 {
-        if host!(Builder::with(|b| b.target().exact_fma)) {
-            return a.mul_add(b, -product);
+    /// The nearest float of 16 bits, and the even one of two that are as near.
+    /// Numbers that are too large become infinite, and a NaN stays one.
+    pub fn to_half(self) -> Expr<u16> {
+        let bits = self.to_bits();
+        let (sign, size) = ((bits >> 16) & 0x8000, bits & 0x7fff_ffff);
+        // Adding a half leaves the wanted digits, rounded, at the end of the sum.
+        let half = 126u32 << 23;
+        let small = (Self::from_bits(size) + Self::from_bits(half)).to_bits() - half;
+        // A carry out of the fraction goes to the exponent, as it should.
+        let usual = (size - ((127 - 15) << 23) + 0xfff + ((size >> 13) & 1)) >> 13;
+        let endless = size.gt(255 << 23).select(0x7e00u32, 0x7c00u32);
+        let rounded = size.ge((127 + 16) << 23).select(endless, size.lt((127 - 14) << 23).select(small, usual));
+        (rounded | sign).cast()
+    }
+}
+
+impl<T: Integer> Expr<T> {
+    /// The number to a whole power that is known when the kernel is recorded;
+    /// wraps as products do.
+    pub fn pow(self, exponent: u32) -> Self {
+        let mut result = Self::new(T::from_f64(1.0));
+        let (mut square, mut left) = (self, exponent);
+        while left != 0 {
+            if left & 1 == 1 {
+                result *= square;
+            }
+            square = square * square;
+            left >>= 1;
         }
-        // Without a sum that is rounded once: the products of halves of the
-        // mantissas are exact (Dekker).
-        Language::precise(|| {
-            let split = |x: Expr<f32>| {
-                let large = x * 4097.0;
-                let high = large - (large - x);
-                (high, x - high)
-            };
-            let ((a_high, a_low), (b_high, b_low)) = (split(a), split(b));
-            (((a_high * b_high - product) + a_high * b_low) + a_low * b_high) + a_low * b_low
-        })
+        result
     }
 }

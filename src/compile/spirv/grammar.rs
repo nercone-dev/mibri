@@ -1,184 +1,84 @@
 //! The numbers of SPIR-V that Mibri writes, as its specification has them:
 //! <https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html>, and for
-//! `GlslStd450Op` its extended instructions for GLSL. They were taken from
-//! Khronos' grammar by a program, and so should others.
+//! [`Library`] its extended instructions for GLSL.
 
-/// The first word of a module.
-pub struct Module;
+/// The first words of a module.
+#[derive(Debug)]
+pub struct Header;
 
-impl Module {
-    pub const MAGIC_NUMBER: u32 = 0x07230203;
+impl Header {
+    pub const MAGIC: u32 = 0x0723_0203;
+    /// SPIR-V 1.5, which Vulkan 1.2 takes. It has addresses of buffers and what
+    /// controls floats without extensions.
+    pub const VERSION: u32 = 0x0001_0500;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum AddressingModel {
-    PhysicalStorageBuffer64 = 5348,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum BuiltIn {
-    Position = 0,
-    FragCoord = 15,
-    FrontFacing = 17,
-    FragDepth = 22,
-    NumWorkgroups = 24,
-    WorkgroupId = 26,
-    LocalInvocationId = 27,
-    SubgroupSize = 36,
-    NumSubgroups = 38,
-    SubgroupId = 40,
-    SubgroupLocalInvocationId = 41,
-    VertexIndex = 42,
-    InstanceIndex = 43,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u32)]
 pub enum Capability {
     Shader = 1,
-    Float16 = 9,
     Float64 = 10,
     Int64 = 11,
     Int64Atomics = 12,
     Int16 = 22,
     Int8 = 39,
-    ImageQuery = 50,
-    StorageImageReadWithoutFormat = 55,
-    StorageImageWriteWithoutFormat = 56,
-    GroupNonUniform = 61,
-    GroupNonUniformVote = 62,
-    GroupNonUniformArithmetic = 63,
-    GroupNonUniformShuffle = 65,
     StorageBuffer16BitAccess = 4433,
     StorageBuffer8BitAccess = 4448,
-    DenormPreserve = 4464,
     SignedZeroInfNanPreserve = 4466,
+    DenormPreserve = 4464,
     RoundingModeRTE = 4467,
-    ShaderNonUniform = 5301,
-    RuntimeDescriptorArray = 5302,
-    SampledImageArrayNonUniformIndexing = 5307,
-    StorageImageArrayNonUniformIndexing = 5309,
-    VulkanMemoryModel = 5345,
-    VulkanMemoryModelDeviceScope = 5346,
     PhysicalStorageBufferAddresses = 5347,
-    DemoteToHelperInvocation = 5379,
-    DotProductInput4x8BitPacked = 6018,
-    DotProduct = 6019,
-    CooperativeMatrixKHR = 6022,
-    FMAKHR = 6030,
-    AtomicFloat32AddEXT = 6033,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum CooperativeMatrixLayout {
-    RowMajorKHR = 0,
-    ColumnMajorKHR = 1,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum CooperativeMatrixUse {
-    MatrixAKHR = 0,
-    MatrixBKHR = 1,
-    MatrixAccumulatorKHR = 2,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum Decoration {
-    Block = 2,
-    ArrayStride = 6,
-    BuiltIn = 11,
-    Flat = 14,
-    Invariant = 18,
-    NonWritable = 24,
-    Location = 30,
-    Component = 31,
-    Binding = 33,
-    DescriptorSet = 34,
-    Offset = 35,
-    NoContraction = 42,
-    NonUniform = 5300,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum Dim {
-    Dim2D = 1,
-    Dim3D = 2,
-    DimCube = 3,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u32)]
 pub enum ExecutionMode {
-    OriginUpperLeft = 7,
-    DepthReplacing = 12,
     LocalSize = 17,
     DenormPreserve = 4459,
     SignedZeroInfNanPreserve = 4461,
     RoundingModeRTE = 4462,
-    MaximallyReconvergesKHR = 6023,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u32)]
-pub enum ExecutionModel {
-    Vertex = 0,
-    Fragment = 4,
-    GLCompute = 5,
+pub enum StorageClass {
+    Input = 1,
+    Function = 7,
+    PushConstant = 9,
+    PhysicalStorageBuffer = 5349,
 }
 
-/// Instructions of the set `GLSL.std.450`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u32)]
-pub enum GlslStd450Op {
-    RoundEven = 2,
-    Trunc = 3,
-    FAbs = 4,
-    Floor = 8,
-    Ceil = 9,
-    Sqrt = 31,
-    InverseSqrt = 32,
-    UMin = 38,
-    Fma = 50,
-    PackHalf2x16 = 58,
-    UnpackHalf2x16 = 62,
-    FindILsb = 73,
-    FindUMsb = 75,
-    NMin = 79,
-    NMax = 80,
+pub enum Decoration {
+    Block = 2,
+    BuiltIn = 11,
+    Offset = 35,
+    NoContraction = 42,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum GroupOperation {
-    Reduce = 0,
-    InclusiveScan = 1,
-    ExclusiveScan = 2,
-}
+/// Single numbers that instructions take as words.
+#[derive(Debug)]
+pub struct Word;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum ImageFormat {
-    Unknown = 0,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum MemoryModel {
-    GLSL450 = 1,
-    Vulkan = 3,
+impl Word {
+    pub const ADDRESSING_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
+    pub const MEMORY_MODEL_GLSL_450: u32 = 1;
+    pub const EXECUTION_MODEL_COMPUTE: u32 = 5;
+    pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+    /// The scope of atomic operations: every invocation of the device.
+    pub const SCOPE_DEVICE: u32 = 1;
+    /// Memory semantics that ask for no order.
+    pub const SEMANTICS_NONE: u32 = 0;
+    pub const ACCESS_VOLATILE: u32 = 0x1;
+    pub const ACCESS_ALIGNED: u32 = 0x2;
+    pub const CONTROL_NONE: u32 = 0;
 }
 
 /// Instructions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u32)]
 pub enum Op {
-    Extension = 10,
     ExtInstImport = 11,
     ExtInst = 12,
     MemoryModel = 14,
@@ -190,11 +90,7 @@ pub enum Op {
     TypeInt = 21,
     TypeFloat = 22,
     TypeVector = 23,
-    TypeImage = 25,
-    TypeSampler = 26,
-    TypeSampledImage = 27,
     TypeArray = 28,
-    TypeRuntimeArray = 29,
     TypeStruct = 30,
     TypePointer = 32,
     TypeFunction = 33,
@@ -210,17 +106,7 @@ pub enum Op {
     AccessChain = 65,
     Decorate = 71,
     MemberDecorate = 72,
-    CompositeConstruct = 80,
     CompositeExtract = 81,
-    SampledImage = 86,
-    ImageSampleImplicitLod = 87,
-    ImageSampleExplicitLod = 88,
-    ImageFetch = 95,
-    ImageRead = 98,
-    ImageWrite = 99,
-    ImageQuerySizeLod = 103,
-    ImageQuerySize = 104,
-    ImageQueryLevels = 106,
     ConvertFToU = 109,
     ConvertFToS = 110,
     ConvertSToF = 111,
@@ -242,8 +128,6 @@ pub enum Op {
     SDiv = 135,
     FDiv = 136,
     UMod = 137,
-    UMulExtended = 151,
-    SMulExtended = 152,
     LogicalEqual = 164,
     LogicalNotEqual = 165,
     LogicalOr = 166,
@@ -252,15 +136,12 @@ pub enum Op {
     Select = 169,
     IEqual = 170,
     INotEqual = 171,
-    UGreaterThan = 172,
-    SGreaterThan = 173,
-    UGreaterThanEqual = 174,
-    SGreaterThanEqual = 175,
     ULessThan = 176,
     SLessThan = 177,
     ULessThanEqual = 178,
     SLessThanEqual = 179,
     FOrdEqual = 180,
+    FUnordEqual = 181,
     FUnordNotEqual = 183,
     FOrdLessThan = 184,
     FOrdGreaterThan = 186,
@@ -273,19 +154,10 @@ pub enum Op {
     BitwiseXor = 198,
     BitwiseAnd = 199,
     Not = 200,
-    BitFieldSExtract = 202,
-    BitFieldUExtract = 203,
-    BitReverse = 204,
     BitCount = 205,
-    DPdx = 207,
-    DPdy = 208,
-    ControlBarrier = 224,
-    AtomicLoad = 227,
-    AtomicStore = 228,
     AtomicExchange = 229,
     AtomicCompareExchange = 230,
     AtomicIAdd = 234,
-    AtomicISub = 235,
     AtomicSMin = 236,
     AtomicUMin = 237,
     AtomicSMax = 238,
@@ -300,82 +172,23 @@ pub enum Op {
     BranchConditional = 250,
     Return = 253,
     Unreachable = 255,
-    GroupNonUniformAll = 334,
-    GroupNonUniformAny = 335,
-    GroupNonUniformShuffle = 345,
-    GroupNonUniformIAdd = 349,
-    GroupNonUniformFAdd = 350,
-    GroupNonUniformIMul = 351,
-    GroupNonUniformFMul = 352,
-    GroupNonUniformSMin = 353,
-    GroupNonUniformUMin = 354,
-    GroupNonUniformFMin = 355,
-    GroupNonUniformSMax = 356,
-    GroupNonUniformUMax = 357,
-    GroupNonUniformFMax = 358,
-    GroupNonUniformBitwiseAnd = 359,
-    GroupNonUniformBitwiseOr = 360,
-    GroupNonUniformBitwiseXor = 361,
-    FmaKHR = 4427,
-    SDot = 4450,
-    UDot = 4451,
-    TypeCooperativeMatrixKHR = 4456,
-    CooperativeMatrixLoadKHR = 4457,
-    CooperativeMatrixStoreKHR = 4458,
-    CooperativeMatrixMulAddKHR = 4459,
-    DemoteToHelperInvocation = 5380,
-    AtomicFAddEXT = 6035,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Instructions of the set `GLSL.std.450`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u32)]
-pub enum PackedVectorFormat {
-    PackedVectorFormat4x8Bit = 0,
+pub enum Library {
+    RoundEven = 2,
+    Trunc = 3,
+    FAbs = 4,
+    Floor = 8,
+    Ceil = 9,
+    Sqrt = 31,
+    UMin = 38,
+    FindILsb = 73,
+    FindUMsb = 75,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum Scope {
-    Device = 1,
-    Workgroup = 2,
-    Subgroup = 3,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
-pub enum StorageClass {
-    UniformConstant = 0,
-    Input = 1,
-    Output = 3,
-    Workgroup = 4,
-    Function = 7,
-    PushConstant = 9,
-    PhysicalStorageBuffer = 5349,
-}
-
-/// Bits that are combined.
-pub struct MemorySemantics;
-
-impl MemorySemantics {
-    pub const ACQUIRE_RELEASE: u32 = 0x8;
-    pub const UNIFORM_MEMORY: u32 = 0x40;
-    pub const WORKGROUP_MEMORY: u32 = 0x100;
-    pub const IMAGE_MEMORY: u32 = 0x800;
-    pub const MAKE_AVAILABLE: u32 = 0x2000;
-    pub const MAKE_VISIBLE: u32 = 0x4000;
-}
-
-/// Bits that are combined.
-pub struct MemoryAccess;
-
-impl MemoryAccess {
-    pub const ALIGNED: u32 = 0x2;
-    pub const NON_PRIVATE_POINTER: u32 = 0x20;
-}
-
-/// Bits that are combined.
-pub struct ImageOperands;
-
-impl ImageOperands {
-    pub const LOD: u32 = 0x2;
+impl Library {
+    pub const NAME: &'static str = "GLSL.std.450";
 }

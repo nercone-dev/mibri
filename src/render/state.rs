@@ -1,159 +1,80 @@
-//! How triangles are drawn.
+use crate::device::Constant;
+use crate::ir::Digest;
 
-/// How triangles become pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct DrawState {
-    /// How a new colour meets the old one.
-    pub blend: Blend,
-    /// How the depth is tested. `None` tests and writes no depth.
-    pub depth: Option<DepthTest>,
-    /// Which triangles are left out.
-    pub cull: Cull,
-    /// How vertices make triangles.
-    pub topology: Topology,
-}
-
-impl DrawState {
-    /// The same with another way to blend.
-    pub const fn blend(self, blend: Blend) -> Self {
-        Self { blend, ..self }
-    }
-
-    /// Keeps the nearest pixel.
-    pub const fn depth(self) -> Self {
-        Self { depth: Some(DepthTest { compare: DepthCompare::Less, write: true }), ..self }
-    }
-
-    /// The same without the triangles of one side.
-    pub const fn cull(self, cull: Cull) -> Self {
-        Self { cull, ..self }
-    }
-
-    /// The same with another way to make triangles.
-    pub const fn topology(self, topology: Topology) -> Self {
-        Self { topology, ..self }
-    }
-}
-
-/// How vertices make triangles.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Topology {
-    /// Three vertices for each triangle.
-    #[default]
-    Triangles,
-    /// Each vertex after the second makes a triangle with the two before.
-    TriangleStrip,
-}
-
-/// Which triangles are left out, by the order of their vertices on the target.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// Which triangles are left out by the side that they show.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub enum Cull {
-    /// No triangles.
     #[default]
     None,
-    /// Those whose vertices go around clockwise.
-    Clockwise,
-    /// Those whose vertices go around counter-clockwise.
+    /// Those that show their front.
+    Front,
+    /// Those that show their back.
+    Back,
+}
+
+/// The direction in which the vertices of a triangle go around it on the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum Winding {
+    #[default]
     CounterClockwise,
+    Clockwise,
 }
 
-/// How a pass tests the depth of pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DepthTest {
-    /// What the new depth must be, compared to the old one.
-    pub compare: DepthCompare,
-    /// Whether a pixel that passes replaces the depth.
-    pub write: bool,
+/// How the colour of a fragment becomes the colour of its pixel.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum Blend {
+    /// It takes the place of the pixel.
+    #[default]
+    None,
+    /// It lies over the pixel ([`crate::image::Color::over`]): both have their
+    /// colour multiplied by how opaque they are.
+    Over,
+    /// It is added to the pixel.
+    Add,
 }
 
-impl DepthTest {
-    /// Compares in this way, and writes the depth of pixels that pass if `write` says so.
-    pub const fn new(compare: DepthCompare, write: bool) -> Self {
-        Self { compare, write }
+impl Constant for Blend {
+    fn digest(&self, digest: &mut Digest) {
+        digest.write_u8(*self as u8);
     }
 }
 
-/// How the depth of a new pixel has to compare to the old one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum DepthCompare {
-    /// Every pixel passes.
-    Always,
-    /// The new depth is less.
-    Less,
-    /// The new depth is less or the same.
-    LessOrEqual,
-    /// The new depth is the same.
-    Equal,
-    /// The new depth is greater or the same.
-    GreaterOrEqual,
-    /// The new depth is greater.
-    Greater,
+/// How triangles are drawn. New fields may be added: take what you do not set from
+/// `..State::default()`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct State {
+    pub cull: Cull,
+    /// The winding of triangles that show their front.
+    pub front: Winding,
+    pub blend: Blend,
+    /// Whether a fragment is only drawn where it is nearer than the depth of its
+    /// pixel. Without a picture of depths, nothing is tested or written.
+    pub depth_test: bool,
+    /// Whether the depth of a fragment that is drawn becomes that of its pixel.
+    pub depth_write: bool,
 }
 
-/// How a new colour meets the one that is there. Colours have premultiplied
-/// alpha.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Blend {
-    /// The new colour replaces the old one.
-    #[default]
-    Replace,
-    /// `new + old * (1 - new.a)`
-    Over,
-    /// `new + old`
-    Add,
-    /// `new * old`
-    Multiply,
-    /// `new * source + old * target`, for each channel. The two factors give all
-    /// operators of Porter and Duff, `screen` (`One`, `OneMinusSourceColor`) and
-    /// more.
-    Factors {
-        /// What the new colour is multiplied with.
-        source: BlendFactor,
-        /// What the old colour is multiplied with.
-        target: BlendFactor,
-    },
-}
-
-impl Blend {
-    /// The factors of the new and of the old colour. `None` if the new one just
-    /// replaces the old one.
-    pub const fn factors(self) -> Option<(BlendFactor, BlendFactor)> {
-        match self {
-            Self::Replace => None,
-            Self::Over => Some((BlendFactor::One, BlendFactor::OneMinusSourceAlpha)),
-            Self::Add => Some((BlendFactor::One, BlendFactor::One)),
-            Self::Multiply => Some((BlendFactor::TargetColor, BlendFactor::Zero)),
-            Self::Factors { source, target } => Some((source, target)),
+impl Default for State {
+    /// Every triangle, nearer ones in front, without blending.
+    fn default() -> Self {
+        Self {
+            cull: Cull::None,
+            front: Winding::CounterClockwise,
+            blend: Blend::None,
+            depth_test: true,
+            depth_write: true,
         }
     }
 }
 
-/// What a colour is multiplied with when it is blended. "Source" is the new
-/// colour, "target" the one that is there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum BlendFactor {
-    /// 0
-    Zero,
-    /// 1
-    One,
-    /// Each channel with the same channel, also alpha with alpha.
-    SourceColor,
-    /// One less the same channel.
-    OneMinusSourceColor,
-    /// The alpha of the new colour.
-    SourceAlpha,
-    /// One less the alpha of the new colour.
-    OneMinusSourceAlpha,
-    /// Each channel with the same channel of the old colour.
-    TargetColor,
-    /// One less the same channel of the old colour.
-    OneMinusTargetColor,
-    /// The alpha of the old colour.
-    TargetAlpha,
-    /// One less the alpha of the old colour.
-    OneMinusTargetAlpha,
+impl State {
+    /// Whether triangles that go clockwise and counter-clockwise are drawn.
+    pub fn faces(&self) -> [bool; 2] {
+        let front = [self.front == Winding::Clockwise, self.front == Winding::CounterClockwise];
+        match self.cull {
+            Cull::None => [true, true],
+            Cull::Front => front.map(|front| !front),
+            Cull::Back => front,
+        }
+    }
 }

@@ -1,119 +1,84 @@
-//! What a pass draws to.
+use crate::error::{Error, Result};
+use crate::image::{Color, Image, Rgba8};
+use crate::kernel::{Expr, Float4, KernelType, Vector4};
 
-use crate::texture::Texture;
+/// A type of pixels that triangles are drawn into.
+pub trait Pixel: KernelType {
+    /// A pixel as red, green, blue and how opaque it is, where 0 is nothing and 1
+    /// is all.
+    fn to_color(pixel: Self::Value) -> Vector4<Expr<f32>>;
 
-/// What a pass draws to.
-#[derive(Clone, Default, Debug)]
-pub struct Targets<'a> {
-    pub(super) colors: Vec<ColorTarget<'a>>,
-    pub(super) depth: Option<(&'a Texture, Load<f32>)>,
-    pub(super) depth_store: Store,
-    /// `resolve` was called before there was a colour target.
-    pub(super) misplaced: bool,
+    /// The pixel that holds such a colour.
+    fn from_color(color: Vector4<Expr<f32>>) -> Self::Value;
 }
 
-impl<'a> Targets<'a> {
-    /// One texture.
-    pub fn new(texture: &'a Texture, load: Load<[f32; 4]>) -> Self {
-        Self::default().color(ColorTarget::new(texture, load))
+impl Pixel for Rgba8 {
+    fn to_color(pixel: Vector4<Expr<u8>>) -> Vector4<Expr<f32>> {
+        Color::to_float(pixel)
     }
 
-    /// Adds a target for the next colour the fragment shader gives.
-    pub fn color(mut self, target: ColorTarget<'a>) -> Self {
-        self.colors.push(target);
-        self
+    /// Rounded; what is beyond 0 and 1 becomes 0 and 255.
+    fn from_color(color: Vector4<Expr<f32>>) -> Vector4<Expr<u8>> {
+        Color::to_bytes(color)
+    }
+}
+
+impl Pixel for Float4 {
+    fn to_color(pixel: Vector4<Expr<f32>>) -> Vector4<Expr<f32>> {
+        pixel
     }
 
-    /// Sets the texture that holds the depth of each pixel.
-    pub fn depth(mut self, texture: &'a Texture, load: Load<f32>) -> Self {
-        self.depth = Some((texture, load));
-        self
+    fn from_color(color: Vector4<Expr<f32>>) -> Vector4<Expr<f32>> {
+        color
     }
+}
 
-    /// Says that nobody needs the depths after the pass, which is so for most.
-    pub fn discard_depth(mut self) -> Self {
-        self.depth_store = Store::Discard;
-        self
-    }
+/// What triangles are drawn into: a picture of colours, and one of depths for
+/// triangles that hide each other.
+///
+/// A depth is a number from 0 (nearest) to 1.
+#[derive(Clone, Debug)]
+pub struct Target<P> {
+    color: Image<P>,
+    depth: Option<Image<f32>>,
+}
 
-    /// Averages the samples of the last colour target into `texture`.
-    pub fn resolve(mut self, texture: &'a Texture) -> Self {
-        match self.colors.last_mut() {
-            Some(target) => target.resolve = Some(texture),
-            None => self.misplaced = true,
+impl<P: Pixel> Target<P> {
+    /// The most pixels along each side.
+    pub const LIMIT: u32 = 1 << 16;
+
+    /// A target without depths. It shares the memory of the picture.
+    pub fn new(color: &Image<P>) -> Result<Self> {
+        if color.width().max(color.height()) > Self::LIMIT {
+            let (width, height) = (color.width(), color.height());
+            return Err(Error::Invalid(format!(
+                "triangles are drawn into at most {0} by {0} pixels, not {width} by {height}",
+                Self::LIMIT
+            )));
         }
-        self
+        Ok(Self { color: color.clone(), depth: None })
     }
 
-    pub(crate) fn textures(&self) -> impl Iterator<Item = &'a Texture> + '_ {
-        let colors = self.colors.iter().flat_map(|c| std::iter::once(c.texture).chain(c.resolve));
-        colors.chain(self.depth.map(|(texture, _)| texture))
-    }
-}
-
-/// A level and layer of a texture that a pass draws to.
-#[derive(Clone, Copy, Debug)]
-pub struct ColorTarget<'a> {
-    /// The texture.
-    pub texture: &'a Texture,
-    /// The mip level.
-    pub level: u32,
-    /// The layer, or the side of a cube.
-    pub layer: u32,
-    /// What it holds when the pass starts.
-    pub load: Load<[f32; 4]>,
-    /// Gets the average of each pixel's samples after the pass.
-    pub resolve: Option<&'a Texture>,
-    /// What becomes of the texture itself after the pass.
-    pub store: Store,
-}
-
-impl<'a> ColorTarget<'a> {
-    /// The first level and layer of a texture.
-    pub const fn new(texture: &'a Texture, load: Load<[f32; 4]>) -> Self {
-        Self { texture, level: 0, layer: 0, load, resolve: None, store: Store::Keep }
+    /// A target with a depth for each pixel.
+    pub fn with_depth(color: &Image<P>, depth: &Image<f32>) -> Result<Self> {
+        if color.size() != depth.size() {
+            let (color, depth) = (color.size(), depth.size());
+            return Err(Error::Invalid(format!("the colours are {color:?} pixels, and the depths {depth:?}")));
+        }
+        Ok(Self { depth: Some(depth.clone()), ..Self::new(color)? })
     }
 
-    /// Another mip level.
-    pub const fn level(self, level: u32) -> Self {
-        Self { level, ..self }
+    pub fn color(&self) -> &Image<P> {
+        &self.color
     }
 
-    /// Another layer, or side of a cube.
-    pub const fn layer(self, layer: u32) -> Self {
-        Self { layer, ..self }
+    pub fn depth(&self) -> Option<&Image<f32>> {
+        self.depth.as_ref()
     }
 
-    /// Averages the samples of each pixel into `texture` after the pass.
-    pub const fn resolve(self, texture: &'a Texture) -> Self {
-        Self { resolve: Some(texture), ..self }
+    /// Sets every pixel to `color`, and every depth to `depth`: 1 is the farthest.
+    pub fn clear(&self, color: P, depth: f32) -> Result<()> {
+        self.color.pixels().fill(color)?;
+        self.depth.iter().try_for_each(|depths| depths.pixels().fill(depth))
     }
-
-    /// Says that nobody needs the texture itself after the pass, as when its samples were
-    /// averaged into another one.
-    pub const fn discard(self) -> Self {
-        Self { store: Store::Discard, ..self }
-    }
-}
-
-/// What a target holds when a pass starts.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum Load<T> {
-    /// This colour or depth in every pixel.
-    Clear(T),
-    /// What it held before.
-    Keep,
-}
-
-/// What becomes of a target after a pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Store {
-    /// It holds what was drawn.
-    #[default]
-    Keep,
-    /// Nobody needs it any more, and what it holds is undefined. GPUs that draw in tiles, as those of
-    /// Apple and of phones do, then never write it to memory.
-    Discard,
 }

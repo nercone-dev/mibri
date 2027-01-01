@@ -1,6 +1,6 @@
 [package]
-name = "benchmark"
-description = "Measures what the devices of a machine reach with Mibri"
+name = "mibri-benchmark"
+description = "Measures the devices and engines of this machine, with kernels that are compiled ahead."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 mibri = { path = "../.." }
 
-# To find the kernels no driver is needed.
 [build-dependencies]
 mibri = { path = "../..", default-features = false }
 

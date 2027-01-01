@@ -1,138 +1,132 @@
-//! NVIDIA's GPUs, through nothing but their driver. What it has in common with HIP is in `stream`.
+//! CUDA, on NVIDIA's GPUs, with nothing but their driver. What it has in common
+//! with HIP is in [`super::stream`].
+//!
+//! A device needs a compute capability of 7.0 or more (Volta, 2017).
 
-use super::stream::{ModuleCode, StreamBackend, StreamCompiler, StreamDriver};
-use super::{Backend, Supply};
-use crate::compile::ptx::PTXWriter;
-use crate::device::{BackendKind, DeviceInfo, DeviceKind, DeviceOptions};
+use super::stream::{Driver, Names, StreamBackend, Vendor};
+use crate::compile::Format;
+use crate::compile::ptx::Writer;
+use crate::device::{BackendKind, DeviceInfo, DeviceOptions};
 use crate::error::{Error, Result};
-use crate::ir::{Kernel, Target};
-use crate::precompile::{Format, Profile};
-use std::ffi::{CStr, c_int, c_void};
+use crate::ir::Kernel;
+use crate::system::Library;
+use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-pub struct CUDABackend;
+/// What is CUDA's own.
+pub struct CUDABackend {
+    attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
+    retain_context: unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int,
+    enter_context: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
 
 impl CUDABackend {
     #[cfg(not(windows))]
-    const DRIVERS: [&'static CStr; 2] = [c"libcuda.so.1", c"libcuda.so"];
+    const LIBRARIES: [&'static str; 2] = ["libcuda.so.1", "libcuda.so"];
     #[cfg(windows)]
-    const DRIVERS: [&'static CStr; 1] = [c"nvcuda.dll"];
+    const LIBRARIES: [&'static str; 1] = ["nvcuda.dll"];
 
-    // Numbers of `CUdevice_attribute`.
-    const MAX_INVOCATIONS: c_int = 1;
-    const MAX_WORKGROUP: [c_int; 3] = [2, 3, 4];
-    const MAX_GROUPS: [c_int; 3] = [5, 6, 7];
-    const SHARED_MEMORY: c_int = 8;
-    const WARP_SIZE: c_int = 10;
-    const INTEGRATED: c_int = 18;
-    const CAPABILITY_MAJOR: c_int = 75;
-    const CAPABILITY_MINOR: c_int = 76;
+    const NAMES: Names = Names {
+        initialize: c"cuInit",
+        error_string: c"cuGetErrorString",
+        device_count: c"cuDeviceGetCount",
+        device: c"cuDeviceGet",
+        device_name: c"cuDeviceGetName",
+        device_memory: c"cuDeviceTotalMem_v2",
+        load_module: c"cuModuleLoadDataEx",
+        unload_module: c"cuModuleUnload",
+        module_function: c"cuModuleGetFunction",
+        function_attribute: c"cuFuncGetAttribute",
+        launch: c"cuLaunchKernel",
+        allocate: c"cuMemAlloc_v2",
+        free: c"cuMemFree_v2",
+        allocate_host: c"cuMemHostAlloc",
+        free_host: c"cuMemFreeHost",
+        create_stream: c"cuStreamCreate",
+        destroy_stream: c"cuStreamDestroy_v2",
+        query_stream: c"cuStreamQuery",
+        fill: c"cuMemsetD32Async",
+        copy_to_device: c"cuMemcpyHtoDAsync_v2",
+        copy_to_host: c"cuMemcpyDtoHAsync_v2",
+    };
 
+    /// The number of the attribute of a device that holds the major number of its
+    /// compute capability, and the least that kernels are written for.
+    const CAPABILITY: c_int = 75;
+    const LEAST_CAPABILITY: c_int = 7;
+
+    fn driver() -> Result<&'static Driver> {
+        static DRIVER: OnceLock<Result<Driver>> = OnceLock::new();
+        let vendor = |library: &Library| -> Result<Box<dyn Vendor>> {
+            // SAFETY: the types follow `cuda.h`.
+            Ok(Box::new(unsafe {
+                Self {
+                    attribute: library.function(c"cuDeviceGetAttribute")?,
+                    retain_context: library.function(c"cuDevicePrimaryCtxRetain")?,
+                    enter_context: library.function(c"cuCtxSetCurrent")?,
+                }
+            }))
+        };
+        // SAFETY: the types follow `cuda.h`.
+        let load = || unsafe { Driver::load(BackendKind::CUDA, &Self::LIBRARIES, &Self::NAMES, vendor) };
+        DRIVER.get_or_init(load).as_ref().map_err(Clone::clone)
+    }
+
+    /// The devices of this machine that kernels can run on. None where the driver is
+    /// missing.
     pub fn list() -> Vec<DeviceInfo> {
-        let Ok(driver) = Self::driver() else { return Vec::new() };
-        (0..driver.device_count()).filter_map(|index| Self::describe(driver, index).ok()).collect()
+        Self::driver().map(Driver::list).unwrap_or_default()
     }
 
-    pub fn open(index: usize, options: &DeviceOptions, checked: bool) -> Result<Arc<dyn Backend>> {
-        let driver = Self::driver()?;
-        if index >= driver.device_count() {
-            return Err(Error::Unavailable(format!("no CUDA device {index}")));
-        }
-        let info = Self::describe(driver, index)?;
-        let Profile { target, format, .. } = Self::profile(driver, index)?;
-        let target = Target { checked, max_groups: Self::attributes(driver, index, Self::MAX_GROUPS)?, ..target };
-        let compiler = CUDACompiler { supply: Supply::new(format, options) };
-        let max_workgroup = Self::attributes(driver, index, Self::MAX_WORKGROUP)?;
-        let context = Self::context(driver, index)?;
-        Ok(Arc::new(StreamBackend::new(driver, context, Box::new(compiler), info, target, max_workgroup)))
-    }
-
-    fn driver() -> Result<&'static StreamDriver> {
-        static DRIVER: OnceLock<Result<StreamDriver>> = OnceLock::new();
-        DRIVER.get_or_init(|| StreamDriver::load(BackendKind::CUDA, &Self::DRIVERS)).as_ref().map_err(Clone::clone)
-    }
-
-    fn attribute(driver: &StreamDriver, index: usize, attribute: c_int) -> Result<u32> {
-        let (mut value, device) = (0, driver.device(index)?);
-        // SAFETY: the declaration follows `cuda.h`, and one number is written.
-        unsafe {
-            let function: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int =
-                driver.library.get(c"cuDeviceGetAttribute").map_err(Error::Unavailable)?;
-            driver.check(function(&mut value, attribute, device))?;
-        }
-        Ok(value.max(0) as u32)
-    }
-
-    fn attributes(driver: &StreamDriver, index: usize, attributes: [c_int; 3]) -> Result<[u32; 3]> {
-        let [x, y, z] = attributes.map(|attribute| Self::attribute(driver, index, attribute));
-        Ok([x?, y?, z?])
-    }
-
-    /// What kernels are made for.
-    fn profile(driver: &StreamDriver, index: usize) -> Result<Profile> {
-        let major = Self::attribute(driver, index, Self::CAPABILITY_MAJOR)?;
-        let minor = Self::attribute(driver, index, Self::CAPABILITY_MINOR)?;
-        Profile::cuda(major * 10 + minor)
-    }
-
-    fn describe(driver: &StreamDriver, index: usize) -> Result<DeviceInfo> {
-        Self::profile(driver, index)?;
-        let lanes = Self::attribute(driver, index, Self::WARP_SIZE)?;
-        if lanes != PTXWriter::LANES {
-            return Err(Error::Unavailable(format!("warps of {lanes} lanes are not supported")));
-        }
-        let integrated = Self::attribute(driver, index, Self::INTEGRATED)? != 0;
-        let memory = driver.device_memory(index)?;
-        Ok(DeviceInfo {
-            backend: BackendKind::CUDA,
-            index,
-            name: driver.device_name(index)?,
-            kind: if integrated { DeviceKind::Integrated } else { DeviceKind::Discrete },
-            memory,
-            unified_memory: false,
-            subgroup_size: lanes,
-            max_workgroup_invocations: Self::attribute(driver, index, Self::MAX_INVOCATIONS)?,
-            max_shared_memory: Self::attribute(driver, index, Self::SHARED_MEMORY)?,
-            max_allocation: memory,
-            float64: true,
-            float16: true,
-            atomic64: true,
-            float32_filter: true,
-            indirect_draws: false,
-        })
-    }
-
-    /// The primary context of a device. The driver has one for the process and gives the same
-    /// each time. It is never released, so it stays until the process ends.
-    fn context(driver: &StreamDriver, index: usize) -> Result<*mut c_void> {
-        let (mut context, device) = (null_mut(), driver.device(index)?);
-        // SAFETY: the declaration follows `cuda.h`, and one pointer is written.
-        unsafe {
-            let function: unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int =
-                driver.library.get(c"cuDevicePrimaryCtxRetain").map_err(Error::Unavailable)?;
-            driver.check(function(&mut context, device))?;
-        }
-        Ok(context)
+    /// Opens a device that [`CUDABackend::list`] gave.
+    pub fn open(info: &DeviceInfo, options: DeviceOptions) -> Result<StreamBackend> {
+        StreamBackend::open(Self::driver()?, info, options)
     }
 }
 
-/// Translates kernels to PTX, which the driver compiles.
-struct CUDACompiler {
-    supply: Supply,
-}
+impl Vendor for CUDABackend {
+    fn format(&self) -> Format {
+        Format::PTX
+    }
 
-impl StreamCompiler for CUDACompiler {
-    fn compile(&self, kernel: &Kernel, _fresh: bool) -> Result<ModuleCode> {
-        let bytes = self.supply.code(kernel)?.into_bytes();
-        Ok(ModuleCode { bytes, kept: false })
+    fn parameter(&self) -> usize {
+        Writer::PARAMETER
     }
 
     fn entry(&self) -> &'static str {
-        PTXWriter::ENTRY
+        Writer::ENTRY
     }
 
-    fn format(&self) -> &Format {
-        self.supply.format()
+    fn supports(&self, device: c_int) -> bool {
+        let mut capability = 0;
+        // SAFETY: writes one number.
+        let code = unsafe { (self.attribute)(&mut capability, Self::CAPABILITY, device) };
+        code == 0 && capability >= Self::LEAST_CAPABILITY
+    }
+
+    /// The primary context of the device, which other users of CUDA in the process
+    /// have, too. It is never given back: making it takes long, and a program that
+    /// opened a device once may do so again.
+    fn context(&self, driver: &Driver, device: c_int) -> Result<*mut c_void> {
+        let mut context = null_mut();
+        // SAFETY: writes one pointer.
+        driver.check(unsafe { (self.retain_context)(&mut context, device) }, "making a context")?;
+        Ok(context)
+    }
+
+    unsafe fn enter(&self, _: c_int, context: *mut c_void) -> c_int {
+        // SAFETY: as the caller says; the context is never given back.
+        unsafe { (self.enter_context)(context) }
+    }
+
+    fn write(&self, kernel: &Kernel) -> Result<String> {
+        Writer::write(kernel)
+    }
+
+    /// The driver compiles the text itself. It has to end with zero.
+    fn assemble(&self, text: String) -> Result<Vec<u8>> {
+        let text = CString::new(text).map_err(|_| Error::Compile("the text of the kernel has a zero".to_owned()))?;
+        Ok(text.into_bytes_with_nul())
     }
 }

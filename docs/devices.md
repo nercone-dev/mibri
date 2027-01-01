@@ -1,13 +1,12 @@
-# Devices
+# Devices, buffers and pictures
 
-A `Device` is a CPU or GPU that is open for work. This page is about choosing one, its options, and
-what can go wrong. [buffers.md](buffers.md) is about its memory, and [commands.md](commands.md)
-about running kernels on it.
+A `Device` is a CPU or GPU that is open for work. This page is about choosing one, the memory on
+it, how its kernels are compiled, and what can go wrong.
 
-## Opening the best device
+## Opening a device
 
-`Device::new` opens the best device of the machine, and prefers a GPU to the CPU. The CPU is always
-available. `Device::info` tells which device you got and what it can do.
+`Device::new` opens the best device of the machine: a GPU if there is one, else the CPU. The CPU
+is always there.
 
 ```rust
 use mibri::Device;
@@ -19,59 +18,92 @@ println!("{}: {}", device.info().backend, device.info().name);
 # }
 ```
 
-`Device::new` skips a device that does not open. It also skips a GPU that could not run any kernel
-with the [engines](#engines-how-kernels-run) you allow.
-
 The person who runs the program can choose the backend with the environment variable
-`MIBRI_BACKEND`, whose value is `metal`, `vulkan`, `cuda`, `hip` or `cpu`. An empty value counts as
-none.
+`MIBRI_BACKEND`, whose value is `metal`, `vulkan`, `cuda`, `hip` or `cpu`.
 
-## Choosing a device yourself
-
-`Device::list` describes every device without opening it, and `Device::open` opens one of them:
+To choose yourself, list the devices and open one:
 
 ```rust
 use mibri::{Device, DeviceOptions};
 
 # fn main() -> mibri::Result<()> {
-let all = Device::list();
-for info in &all {
+for info in Device::list() {
     println!("{}: {} ({} MiB)", info.backend, info.name, info.memory >> 20);
 }
-let largest = all.iter().max_by_key(|info| info.memory).expect("no device");
-let device = Device::open(largest, DeviceOptions { threads: Some(4), ..DeviceOptions::default() })?;
+let processor = Device::cpu()?;
+let four = Device::open(&processor.info().clone(), DeviceOptions { threads: Some(4), ..DeviceOptions::default() })?;
 # Ok(())
 # }
 ```
 
-The same graphics card can appear more than once, through different backends.
+`Device::list` loads the driver of every backend, which can take a tenth of a second.
+`Device::new`, `Device::with_backend` and `Device::list_of` load only what they need.
 
-`Device::list` loads the driver of every backend. This can take a tenth of a second and tens of
-megabytes that stay with the program; ROCm takes the most. These functions load fewer drivers:
+A `Device` is a handle. Clones share the device, and threads can use it at the same time.
 
-| Function | Drivers it loads |
+## Work is done in order
+
+`Device::run` starts a kernel and returns; on a GPU the work may still be running then. Everything
+that a device is asked for happens in the order in which it was asked. Whatever reads results
+(`Buffer::read`) waits for the work before it, and `Device::wait` waits for all of it.
+
+## Buffers
+
+A `Buffer<T>` holds elements in the memory of a device.
+
+```rust
+use mibri::Device;
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let zeros = device.buffer::<f32>(1000)?; // elements that are zero
+let numbers = device.buffer_from(&[1u32, 2, 3, 4])?;
+numbers.slice(1..3).write(&[20, 30])?;
+assert_eq!(numbers.read()?, [1, 20, 30, 4]);
+# Ok(())
+# }
+```
+
+A buffer is a handle too: clones and slices share the memory, which is freed when the last of
+them is gone and no work uses it any more. A kernel takes a slice like a whole buffer.
+
+Kernels count with `u32`, so a buffer that a kernel takes has at most 2^32 - 1 elements.
+
+## Pictures
+
+An `Image<T>` is a buffer with a width and a height: its pixels lie in rows from the top. Kernels
+take it as `&Image<T>` or `&mut Image<T>`:
+
+```rust
+use mibri::prelude::*;
+
+#[kernel]
+fn darken(source: &Image<Rgba8>, target: &mut Image<Rgba8>) {
+    let id = Grid::id();
+    let pixel = source.get(id.x, id.y);
+    target.set(id.x, id.y, Vector4::of(pixel.x / 2, pixel.y / 2, pixel.z / 2, pixel.w));
+}
+
+# fn main() -> mibri::Result<()> {
+let device = Device::new()?;
+let source = Image::from_pixels(&device, 2, 1, &[Rgba8::new(200, 100, 50, 255), Rgba8::new(0, 0, 0, 255)])?;
+let target = Image::new(&device, 2, 1)?;
+device.run(darken(&source, &target), target.size())?;
+assert_eq!(target.read()?[0], Rgba8::new(100, 50, 25, 255));
+# Ok(())
+# }
+```
+
+| In a kernel | |
 |---|---|
-| `Device::new`, `Device::with_options` | One backend after the other, until a device opens |
-| `Device::with_backend` | Those of one backend, whose first device it opens |
-| `Device::list_of` | Those of one backend, whose devices it lists |
+| `image.get(x, y)` | The pixel, or zero outside of the picture |
+| `image.nearest(x, y)` | The pixel, or the nearest one if the position (an `i32`) is outside |
+| `image.sample(position)` | The colour at a place between pixels, mixed from the four around it |
+| `image.set(x, y, pixel)` | Writes a pixel; outside nothing happens |
+| `image.width()`, `image.height()`, `image.pixels()` | The size, and the pixels as a buffer |
 
-## Options
-
-`Device::with_options` and `Device::open` take `DeviceOptions`. Write down what you change, and take
-the rest from `..DeviceOptions::default()`.
-
-| Option | Default | |
-|---|---|---|
-| `engines` | All | [How kernels may run](#engines-how-kernels-run) |
-| `precompiled` | None | [Kernels that were compiled with the program](precompiling.md) |
-| `threads` | One for each core | Threads of the CPU backend |
-| `cpu_subgroup_size` | 8, or 32 where kernels are interpreted | Lanes of a subgroup on the CPU backend: a power of two from 4 to 32 |
-| `kept_memory` | 64 MiB | [Memory kept for algorithms and draws](buffers.md#when-memory-is-freed) |
-| `memory_block` | 256 MiB | [Largest block of memory that Mibri divides](buffers.md#memory-blocks-with-vulkan), with Vulkan |
-| `raster_memory` | 32 MiB | Memory for the triangles of a draw on devices without rendering hardware. A draw with more triangles takes several steps |
-| `kept_programs` | 4096 | [Compiled kernels that are kept](#how-many-kernels-are-kept) |
-| `program_cache` | None | [A directory for compiled kernels](#keeping-compiled-kernels-for-the-next-run), with HIP |
-| `validation` | Off | Vulkan's validation layer, if it is installed. It is slow, and for finding mistakes in Mibri itself |
+`Color` has what kernels need for colours: bytes and floats, sRGB, luma, and one colour over
+another.
 
 ## Engines: how kernels run
 
@@ -79,7 +111,7 @@ A device takes the first of these engines that can run a kernel:
 
 | `Engine` | | CPU | GPUs |
 |---|---|---|---|
-| `Precompiled` | The kernel was compiled together with the program. This is recommended, and takes [a few lines of a build script](precompiling.md) | Yes | Yes |
+| `Precompiled` | The kernel was compiled together with the program, by [a few lines of a build script](precompiling.md). This is recommended | Yes | Yes |
 | `JIT` | The kernel is compiled when it is first used | On x86-64 and AArch64, with the feature `jit`, on systems that let programs make code | Yes, by the driver |
 | `Interpreter` | The kernel is executed step by step | Everywhere | No |
 
@@ -100,77 +132,40 @@ let strict = Device::with_options(DeviceOptions { engines, ..DeviceOptions::defa
 # }
 ```
 
-A kernel that no allowed engine can run is an `Error::Compile`.
+All engines give the same results.
 
-With `jit: false`, the driver of a GPU gets only kernels that were compiled with the program. Metal
-differs in two details:
+## Threads for your own work
 
-- The driver still compiles one small kernel of Mibri's own, for `Commands::fill` with values whose
-  bytes differ.
-- The driver also does copies that do not begin and end at a multiple of four bytes. On macOS, Apple
-  only promises that multiples of four work. The other copies were correct on every GPU that was
-  tried.
+The CPU backend divides its work among threads with a `Pool`, which programs can use for work
+that is no kernel:
 
-## How many kernels are kept
+```rust
+use mibri::Pool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-A device keeps the kernels it compiled, up to `DeviceOptions::kept_programs`, and as many pairs of
-shaders. (On GPUs, kernels with small workgroups that also run with `Dispatch::Indirect` are
-compiled in two ways, and as many of each are kept.) Beyond that, it drops the one that has been
-unused the longest, and compiles it again if it is needed. Only programs that keep making new
-kernels get there, for example with a `#[constant]` that takes many values.
-
-## Keeping compiled kernels for the next run
-
-HIP takes a good part of a second to compile a kernel, each time the program runs. With a directory
-in `DeviceOptions::program_cache` this happens only once:
-
-```rust,no_run
-use mibri::{Device, DeviceOptions, FileCache};
-
-# fn main() -> mibri::Result<()> {
-let info = Device::list().remove(0);
-let cache = FileCache::open("/home/me/.cache/my-program")?;
-let device = Device::open(&info, DeviceOptions { program_cache: Some(cache), ..DeviceOptions::default() })?;
-# Ok(())
-# }
+let pool = Pool::with_all_cores();
+let sum = AtomicU64::new(0);
+pool.run(1000, |i| {
+    sum.fetch_add(i as u64, Ordering::Relaxed);
+});
+assert_eq!(sum.into_inner(), 499_500);
 ```
-
-**The device runs what is in these files. Choose a directory that only people you trust can write
-to.**
-
-- Mibri writes no files unless you set this option.
-- A kernel is taken from the directory only if its source, the options and the version of ROCm are
-  the same.
-- Mibri never removes files. You can delete them at any time.
-- The other backends ignore the option. Their drivers compile fast, or keep what they compile
-  themselves.
-- Kernels that were [compiled with the program](precompiling.md) need no cache.
-
-## Sharing and closing a device
-
-A `Device` is a handle. Clones share the same device, and several threads can use it at the same
-time. It closes when the last handle, buffer and texture is gone, after its work is done.
-
-A `Device` in a `static` is never dropped, and some drivers crash when a process exits while work is
-still running. So call `Device::wait` before the program ends, and `DeviceQueue::wait` for each
-queue that you opened.
 
 ## Errors
 
 Functions return `mibri::Error` when something is wrong with the arguments, the kernel or the
-device. These variants need a decision by the program:
+device:
 
-| Error | What to do |
+| Error | |
 |---|---|
-| `OutOfMemory` | Free something, or work with less. Mibri has already given back [what it kept](buffers.md#when-memory-is-freed). The error also comes when a device has no room for one more texture or sampler |
-| `DeviceLost` | Nothing works with this device any more. With Vulkan, open it again and make the buffers and textures anew. CUDA, HIP and Metal refuse everything until the process ends: continue with another backend, or start the program again |
-| `Unavailable` | The backend or device does not exist on this machine, or lacks what you asked for. Choose another one |
-| `Compile` | No allowed engine could compile the kernel. If all engines were allowed, this is a bug of Mibri or of the driver |
-| `File` | A file or directory that you named could not be read or written |
-| `Timeout` | `Fence::wait_timeout` took longer than allowed. The work goes on |
+| `Invalid` | What was asked for means nothing: an argument of another device, a size that does not fit |
+| `Unavailable` | The backend or device does not exist on this machine, or lacks what was asked for (`f64` on Apple's GPUs) |
+| `Compile` | No engine that is allowed could compile the kernel. The message says why each did not |
+| `OutOfMemory` | The device or the host has no room |
+| `DeviceLost` | The device failed, and does nothing any more |
+| `File` | A file could not be read or written |
 
-Work can also fail after it was submitted. [commands.md](commands.md#when-work-fails) says who gets
-that error.
+Work on a GPU can also fail after it was started. The next call that waits for it gets the error.
 
-Mistakes in Rust code that no input can cause, such as a slice outside of a buffer, panic, as they
-do for Rust's own slices.
+Mistakes in Rust code that no input can cause, as a slice outside of a buffer, panic, as they do
+for Rust's own slices.

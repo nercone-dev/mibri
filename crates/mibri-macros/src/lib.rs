@@ -1,70 +1,42 @@
-//! The macros of [Mibri](https://github.com/nercone-dev/mibri). Use them
-//! through the `mibri` crate, which exports them.
-//!
-//! `entry` and `function` write the functions, `parameter` and `types` what their signatures
-//! become, and `body` translates what is inside of them. `derive` makes structures known to
-//! kernels. All that is written names nothing but `::mibri::support`.
+//! The macros of Mibri. See the documentation of `mibri` for how to use them.
 
-mod arguments;
 mod body;
-mod derive;
-mod entry;
-mod function;
-mod parameter;
-mod types;
+mod item;
+mod tokens;
 
-use arguments::{KernelArguments, NoArguments};
-use derive::Structure;
-use entry::{Entry, Stage};
-use function::Function;
+use item::{Function, Structure};
 use proc_macro::TokenStream;
-use syn::{DeriveInput, Error, ImplItemFn, ItemFn, parse_macro_input};
+use tokens::Error;
 
-/// Makes a compute kernel of a function.
-///
-/// `#[kernel]`, `#[kernel(workgroup = 64)]` or `#[kernel(workgroup = [8, 8])]`.
-/// The size may use the function's `#[constant]` parameters.
+/// Turns a function into a kernel: calling it gives an `Invocation`, the kernel
+/// with its arguments, which a device runs.
 #[proc_macro_attribute]
-pub fn kernel(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let arguments = parse_macro_input!(attributes as KernelArguments);
-    let function = parse_macro_input!(item as ItemFn);
-    Entry { stage: Stage::Compute, arguments, function }.expand().unwrap_or_else(Error::into_compile_error).into()
+pub fn kernel(attribute: TokenStream, item: TokenStream) -> TokenStream {
+    let function = Function::parse(item).and_then(Function::kernel);
+    Macros::finish(attribute, "#[kernel]", function)
 }
 
-/// Makes a vertex shader of a function that gives a clip-space position
-/// (`Float4`), or a tuple of one and a value for the fragment shader.
+/// Turns a function into one that kernels and other functions call.
 #[proc_macro_attribute]
-pub fn vertex(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let NoArguments = parse_macro_input!(attributes as NoArguments);
-    let function = parse_macro_input!(item as ItemFn);
-    let entry = Entry { stage: Stage::Vertex, arguments: KernelArguments::default(), function };
-    entry.expand().unwrap_or_else(Error::into_compile_error).into()
+pub fn function(attribute: TokenStream, item: TokenStream) -> TokenStream {
+    let function = Function::parse(item).and_then(Function::function);
+    Macros::finish(attribute, "#[function]", function)
 }
 
-/// Makes a fragment shader of a function that gives a colour (`Float4`), or a
-/// tuple of one per target. A parameter marked `#[input]` is what the vertex
-/// shader gave, interpolated.
-#[proc_macro_attribute]
-pub fn fragment(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let NoArguments = parse_macro_input!(attributes as NoArguments);
-    let function = parse_macro_input!(item as ItemFn);
-    let entry = Entry { stage: Stage::Fragment, arguments: KernelArguments::default(), function };
-    entry.expand().unwrap_or_else(Error::into_compile_error).into()
-}
-
-/// Makes a function that kernels, shaders and other such functions can call.
-#[proc_macro_attribute]
-pub fn function(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let NoArguments = parse_macro_input!(attributes as NoArguments);
-    let function = parse_macro_input!(item as ImplItemFn);
-    Function(function).expand().unwrap_or_else(Error::into_compile_error).into()
-}
-
-/// Lets kernels compute with a structure. It must be `#[repr(C)]`, its fields
-/// must have kernel types, and it must have no padding.
+/// Makes a structure a type that buffers hold and kernels compute with.
 #[proc_macro_derive(KernelType)]
 pub fn kernel_type(item: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(item as DeriveInput);
-    let structure = Structure::new(input);
-    structure.map(|structure| structure.expand()).unwrap_or_else(Error::into_compile_error).into()
+    Structure::parse(item).map(Structure::derive).unwrap_or_else(Error::into_tokens)
+}
+
+struct Macros;
+
+impl Macros {
+    /// The code that a macro made, or the mistake that it found.
+    fn finish(attribute: TokenStream, name: &str, code: tokens::Result<TokenStream>) -> TokenStream {
+        if let Some(argument) = attribute.into_iter().next() {
+            return Error::new(argument.span(), format!("{name} takes no arguments")).into_tokens();
+        }
+        code.unwrap_or_else(Error::into_tokens)
+    }
 }

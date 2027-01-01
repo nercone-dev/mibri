@@ -1,42 +1,82 @@
-//! Measures what each device of this machine reaches.
+//! Measures the devices and engines of this machine.
 //!
 //! ```bash
-//! cargo run --release -p benchmark
+//! cargo run --release -p mibri-benchmark
 //! ```
-//!
-//! The build script compiles the kernels for processors. `precompiled`, `jit` or
-//! `interpreter` as an argument measures only this engine.
 
-mod benchmark;
+mod kernels;
 
-use benchmark::Benchmark;
-use mibri::{BackendKind, Device, DeviceOptions, Engine, Engines, Error, Result};
+use kernels::Work;
+use mibri::{BackendKind, Device, DeviceOptions, Engine, Engines, Result};
+use std::time::Instant;
 
 mibri::precompiled!(static KERNELS);
 
-fn main() -> Result<()> {
-    Benchmark::check_arguments()?;
-    let wanted = std::env::var("MIBRI_BACKEND").ok().filter(|name| !name.is_empty());
-    let mut is_measured = false;
-    let asked = Engine::ALL.into_iter().find(|engine| Benchmark::is_asked(&engine.to_string().to_lowercase()));
-    let engines = asked.map_or(Engines::ALL, Engines::only);
-    for info in Device::list() {
-        if wanted.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&info.backend.to_string())) {
-            continue;
+/// The least time of some runs, in milliseconds, and what the last run gave.
+fn measure(mut work: impl FnMut() -> Result<f64>) -> Result<(f64, f64)> {
+    let mut best = f64::INFINITY;
+    let mut result = 0.0;
+    let started = Instant::now();
+    for _ in 0..20 {
+        let start = Instant::now();
+        result = work()?;
+        best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+        if started.elapsed().as_secs_f64() > 0.7 {
+            break;
         }
-        // (The build script only compiles for processors, and nothing else interprets.)
-        if info.backend != BackendKind::CPU && asked.is_some_and(|engine| engine != Engine::JIT) {
-            continue;
-        }
-        let options = DeviceOptions { precompiled: vec![&KERNELS], engines, ..DeviceOptions::default() };
-        let device = Device::open(&info, options.clone())?;
-        let alone = match info.backend {
-            BackendKind::CPU => Device::open(&info, DeviceOptions { threads: Some(1), ..options })?,
-            _ => device.clone(),
-        };
-        is_measured = true;
-        println!("{}: {}, subgroups of {}", info.backend, info.name, device.info().subgroup_size);
-        Benchmark { device, alone, is_rehearsal: false }.run()?;
     }
-    if is_measured { Ok(()) } else { Err(Error::Unavailable("no device was found for these arguments".to_owned())) }
+    Ok((best, result))
+}
+
+/// Opens a device, and runs a small kernel for the first time: what a program
+/// waits for when it starts. Gives both times in milliseconds.
+fn start(open: impl FnOnce() -> Result<Device>) -> Result<(Device, f64, f64)> {
+    let begin = Instant::now();
+    let device = open()?;
+    let opened = begin.elapsed();
+    let begin = Instant::now();
+    let _ = Work::Saxpy.run(&device, 16)?;
+    Ok((device, opened.as_secs_f64() * 1000.0, begin.elapsed().as_secs_f64() * 1000.0))
+}
+
+fn main() -> Result<()> {
+    let mut devices = Vec::new();
+    println!("The start: opening the device, and the first small kernel");
+    let mut add = |name: String, open: &dyn Fn() -> Result<Device>| match start(open) {
+        Ok((device, opened, first)) => {
+            println!("  {opened:9.3} ms {first:9.3} ms  {name}");
+            devices.push((name, device));
+        }
+        Err(error) => println!("          -            -     {name}: {error}"),
+    };
+    // One thread shows what the code of a kernel is worth next to plain Rust.
+    let single = DeviceOptions { precompiled: vec![&KERNELS], threads: Some(1), ..DeviceOptions::default() };
+    add("cpu, Precompiled, one thread".to_owned(), &|| Device::with_backend(BackendKind::CPU, single.clone()));
+    for engine in [Engine::Precompiled, Engine::JIT, Engine::Interpreter] {
+        let options =
+            DeviceOptions { engines: Engines::only(engine), precompiled: vec![&KERNELS], ..DeviceOptions::default() };
+        add(format!("cpu, {engine:?}"), &|| Device::with_backend(BackendKind::CPU, options.clone()));
+    }
+    for info in Device::list().into_iter().filter(|info| info.backend != BackendKind::CPU) {
+        add(format!("{}, {}", info.backend, info.name), &|| Device::open(&info, DeviceOptions::default()));
+    }
+
+    for work in Work::all() {
+        println!("\n{work:?}, {}", work.size());
+        let mut plain = work.plain();
+        let (time, expected) = measure(|| Ok(plain()))?;
+        println!("  {time:9.3} ms  plain Rust on one thread");
+        for (name, device) in &devices {
+            let outcome = work.run(device, work.size()).and_then(measure);
+            match outcome {
+                Ok((time, result)) => {
+                    let same = result == expected;
+                    let note = if same { "" } else { "  (another result than plain Rust!)" };
+                    println!("  {:9.3} ms  {name}{note}", time);
+                }
+                Err(error) => println!("          -     {name}: {error}"),
+            }
+        }
+    }
+    Ok(())
 }

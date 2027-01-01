@@ -1,22 +1,172 @@
-//! What systems and processors do in different ways, and the memory and locks of the host.
+//! What systems do in different ways.
 
-mod atomic;
-mod float;
-#[allow(dead_code)] // (Some helpers are only for some backends, and not every build has those.)
-mod host;
-#[allow(dead_code)]
-#[cfg(any(unix, windows))]
-mod library;
-mod lock;
-mod memory;
+use crate::error::{Error, Result};
+use loader::Loader;
+use std::ffi::{CStr, CString, c_void};
 
-pub(crate) use atomic::AtomicU64;
-pub(crate) use float::FloatMode;
-pub(crate) use host::{AlignedMemory, HostMemory};
-#[allow(unused_imports)]
-#[cfg(any(unix, windows))]
-pub(crate) use library::Library;
-pub(crate) use lock::Lock;
-pub use memory::MemoryStatus;
-#[cfg(target_vendor = "apple")]
-pub(crate) use memory::System;
+/// A library of a driver, which is loaded while the program runs: nothing links
+/// against one, so that a program also starts where it is missing.
+#[derive(Debug)]
+pub struct Library {
+    handle: *mut c_void,
+}
+
+// SAFETY: the handle only names the library; the functions of the system that take
+// it can be called from every thread.
+unsafe impl Send for Library {}
+// SAFETY: as above.
+unsafe impl Sync for Library {}
+
+/// The functions of the system that load libraries.
+#[cfg(unix)]
+mod loader {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    pub struct Loader;
+
+    impl Loader {
+        /// Symbols are looked up when they are used, and stay out of the way of
+        /// other libraries (`RTLD_LAZY | RTLD_LOCAL`; the second one is zero except on
+        /// systems of Apple).
+        const FLAGS: c_int = if cfg!(target_vendor = "apple") { 1 | 4 } else { 1 };
+
+        pub fn open(name: &CStr) -> *mut c_void {
+            // SAFETY: the name ends with zero. Loading a library runs its
+            // initializers, which is what its user asked for.
+            unsafe { dlopen(name.as_ptr(), Self::FLAGS) }
+        }
+
+        /// # Safety
+        ///
+        /// `handle` is of a library that is open.
+        pub unsafe fn symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+            // SAFETY: the caller's promise, and the name ends with zero.
+            unsafe { dlsym(handle, name.as_ptr()) }
+        }
+
+        /// # Safety
+        ///
+        /// `handle` is of a library that is open, and not used afterwards.
+        pub unsafe fn close(handle: *mut c_void) {
+            // SAFETY: the caller's promise.
+            unsafe { dlclose(handle) };
+        }
+    }
+}
+
+#[cfg(windows)]
+mod loader {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "system" {
+        fn LoadLibraryExA(name: *const c_char, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(handle: *mut c_void) -> c_int;
+    }
+
+    pub struct Loader;
+
+    impl Loader {
+        /// `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: the directories of the system and of
+        /// the program, and not the one that it was started in, where anybody may
+        /// have put a library of this name.
+        const FLAGS: u32 = 0x1000;
+
+        pub fn open(name: &CStr) -> *mut c_void {
+            // SAFETY: the name ends with zero, and the second argument is reserved
+            // as null. Loading a library runs its initializers, which is what its
+            // user asked for.
+            unsafe { LoadLibraryExA(name.as_ptr(), std::ptr::null_mut(), Self::FLAGS) }
+        }
+
+        /// # Safety
+        ///
+        /// `handle` is of a library that is open.
+        pub unsafe fn symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+            // SAFETY: the caller's promise, and the name ends with zero.
+            unsafe { GetProcAddress(handle, name.as_ptr()) }
+        }
+
+        /// # Safety
+        ///
+        /// `handle` is of a library that is open, and not used afterwards.
+        pub unsafe fn close(handle: *mut c_void) {
+            // SAFETY: the caller's promise.
+            unsafe { FreeLibrary(handle) };
+        }
+    }
+}
+
+/// Systems without libraries that are loaded, as WebAssembly.
+#[cfg(not(any(unix, windows)))]
+mod loader {
+    use std::ffi::{CStr, c_void};
+    use std::ptr::null_mut;
+
+    pub struct Loader;
+
+    impl Loader {
+        pub fn open(_: &CStr) -> *mut c_void {
+            null_mut()
+        }
+
+        /// # Safety
+        ///
+        /// None: there is no library.
+        pub unsafe fn symbol(_: *mut c_void, _: &CStr) -> *mut c_void {
+            null_mut()
+        }
+
+        /// # Safety
+        ///
+        /// None: there is no library.
+        pub unsafe fn close(_: *mut c_void) {}
+    }
+}
+
+impl Library {
+    /// Opens the first of `names` that the system finds.
+    pub fn open(names: &[&str]) -> Result<Self> {
+        let names_with_end = names.iter().filter_map(|name| CString::new(*name).ok());
+        let handle = names_with_end.map(|name| Loader::open(&name)).find(|handle| !handle.is_null());
+        let missing = || Error::Unavailable(format!("none of these libraries is installed: {}", names.join(", ")));
+        handle.map(|handle| Self { handle }).ok_or_else(missing)
+    }
+
+    /// The address of a symbol.
+    pub fn symbol(&self, name: &CStr) -> Result<*mut c_void> {
+        // SAFETY: the library is open as long as this exists.
+        let address = unsafe { Loader::symbol(self.handle, name) };
+        match address.is_null() {
+            true => Err(Error::Unavailable(format!("the library has no `{}`", name.to_string_lossy()))),
+            false => Ok(address),
+        }
+    }
+
+    /// A function of the library.
+    ///
+    /// # Safety
+    ///
+    /// `F` is a function pointer type, and the symbol is a function of that type.
+    pub unsafe fn function<F: Copy>(&self, name: &CStr) -> Result<F> {
+        assert!(size_of::<F>() == size_of::<*mut c_void>(), "a function is taken as a function pointer");
+        let address = self.symbol(name)?;
+        // SAFETY: the caller says that the symbol has this type, which has the size
+        // of an address.
+        Ok(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&address) })
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: opened once, and closed once. Whoever holds functions of the
+        // library holds the library.
+        unsafe { Loader::close(self.handle) };
+    }
+}

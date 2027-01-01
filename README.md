@@ -1,17 +1,16 @@
 # Mibri
 
-A library for efficiently executing various operations on CPUs and GPUs.
+A library for running parallel work efficiently on the cores of CPUs and on GPUs.
 
-A kernel or shader is a Rust function in your program. Mibri compiles it for the device it runs on:
-a CPU, or a GPU through Vulkan, CUDA, HIP (ROCm) or Metal. This happens while the program runs or,
-with a build script, together with your program.
+A kernel is a Rust function in your program. Mibri runs it once for each position of a grid, on
+all cores of the CPU or on a GPU through Metal, Vulkan, CUDA or HIP (ROCm).
 
 ```rust
 use mibri::prelude::*;
 
 #[kernel]
 fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
-    let i = Global::id().x;
+    let i = Grid::id().x;
     y[i] = a * x[i] + y[i];
 }
 
@@ -26,26 +25,20 @@ fn main() -> mibri::Result<()> {
 }
 ```
 
-- **One source for every device.** Kernels, shaders, buffers, textures and queues work the same on
-  every backend. Devices without rendering hardware of their own (CPU, CUDA and HIP) draw with a
-  rasterizer that is written as Mibri kernels.
-- **Nothing to install for building.** You need no SDK and no shader compiler. Mibri looks for
-  drivers at run time, and a program that finds none runs on the CPU.
-- **Kernels can be compiled ahead.** With [a few lines of a build
-  script](https://github.com/nercone-dev/mibri/blob/main/docs/precompiling.md) they become machine
-  code, SPIR-V, PTX or Metal libraries inside your program. This is recommended, above all for CPUs.
-  Other kernels are compiled while the program runs, or interpreted on the CPU where a system does
-  not allow that.
-- **Safe by default.** Indices stay inside buffers, buffers live as long as work uses them, and
-  commands wait for the ones they depend on.
-- **Fast.** Kernels are compiled for the constants and types they are used with. Portable code can
-  use matrix units (Apple GPUs, Vulkan cooperative matrices, AMD WMMA, NVIDIA MMA), subgroups, half
-  floats, packed dot products and 64-bit atomics.
-- **Reusable plans.** Record a sequence of kernels, copies and render passes once, and [run it
-  again](https://github.com/nercone-dev/mibri/blob/main/docs/commands.md#reusable-plans) for each
-  new input.
-- **Algorithms included.** Reductions, running sums, sorting, matrix products, run-length coding,
-  luma conversion and alpha compositing.
+- **One source for every device.** Kernels, buffers and pictures work the same on every backend,
+  and give the same results: arithmetic is defined to the bit, also for `sin` and its kin.
+- **No dependencies, and nothing to install for building.** Mibri looks for drivers when the
+  program runs, and a program that finds none runs on the CPU.
+- **Three ways to run a kernel**, of which a device takes the first that works: compiled together
+  with your program by [a few lines of a build
+  script](https://github.com/nercone-dev/mibri/blob/main/docs/precompiling.md) (recommended),
+  compiled when it is first used, or interpreted where a system lets no program make code.
+- **As fast as code written by hand.** On a processor, a kernel that is compiled with the program
+  is a loop that the compiler makes vectors of, on every core.
+- **Safe by default.** Indices stay inside of buffers, and buffers live as long as work uses them.
+- **General.** A kernel is a sequential program with loops, branches, arrays, structures and atomic
+  operations. Reductions, sorting, matrix products and a rasterizer are built from kernels, and
+  so can be what your program needs.
 
 ## Getting started
 
@@ -56,9 +49,8 @@ cargo add mibri
 Mibri needs Rust 1.98 or newer.
 
 - [docs/](https://github.com/nercone-dev/mibri/blob/main/docs/README.md) explains how to use Mibri.
-  
-- [examples/](https://github.com/nercone-dev/mibri/tree/main/examples) has a window with a triangle,
-  and a benchmark of your devices whose kernels are compiled ahead.
+- [examples/](https://github.com/nercone-dev/mibri/tree/main/examples) has a benchmark of your
+  devices whose kernels are compiled ahead, and a turning triangle in a window.
 - [.docs/](https://github.com/nercone-dev/mibri/blob/main/.docs/architecture.md) explains how Mibri
   works inside, and why.
 
@@ -66,11 +58,11 @@ Mibri needs Rust 1.98 or newer.
 
 | Backend | Runs on | Needs at run time |
 |---|---|---|
-| CPU | Everything that Rust's standard library runs on, including 32-bit processors, watches and WebAssembly | Nothing |
-| Metal | macOS, iOS, tvOS, visionOS, Mac Catalyst | Nothing |
-| Vulkan | Linux, Windows, Android, BSDs and other Unix systems | A driver for Vulkan 1.3, or for 1.2 with some extensions |
+| CPU | Everything that Rust's standard library runs on | Nothing |
+| Metal | macOS, iOS, tvOS, visionOS | Nothing |
+| Vulkan | Linux, Windows, Android, BSDs | A driver for Vulkan 1.2 or newer |
 | CUDA | Linux, Windows (64 bits) | NVIDIA's driver |
-| HIP | Linux, Windows (64 bits) | ROCm's HIP runtime with HIPRTC |
+| HIP | Linux, Windows (64 bits) | ROCm's HIP runtime |
 
 [docs/platforms.md](https://github.com/nercone-dev/mibri/blob/main/docs/platforms.md) lists the
 exact requirements, the hardware that was tested, and the differences between backends.
@@ -81,9 +73,8 @@ All features are on by default.
 
 | Feature | |
 |---|---|
-| `cpu`, `vulkan`, `cuda`, `hip`, `metal` | One backend each |
-| `surface` | Showing pictures in windows |
-| `jit` | Compiling kernels for CPUs while the program runs. This brings in Cranelift and its crates |
+| `metal`, `vulkan`, `cuda`, `hip` | One backend each. The CPU is always there |
+| `jit` | Compiling kernels for CPUs while the program runs |
 
 ## License
 

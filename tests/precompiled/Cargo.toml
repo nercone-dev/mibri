@@ -1,0 +1,17 @@
+[package]
+name = "mibri-precompiled-tests"
+description = "Tests of kernels that a build script compiles with the program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mibri = { path = "../.." }
+
+[build-dependencies]
+mibri = { path = "../.." }
+
+[lints]
+workspace = true

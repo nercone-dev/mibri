@@ -1,209 +1,232 @@
-//! Slices of memory, and what indexes them.
-
-use super::place::PlaceBase;
-use super::{Element, Expr, Flow, IntoValue, KernelType, PlaceRoot, Variable};
-use crate::ir::{Access, Address, BinaryOp, Builder, CompareOp, LocalID, Root, Scalar, SharedID, ValueID};
+use super::{AtomicInteger, Expr, KernelType, Layout, Lift, Merge, Number};
+use crate::ir::{AtomicOp, BinaryOp, Builder, Operation, Parameter, Repeat, Statement, Value};
 use std::marker::PhantomData;
 
-/// Consecutive elements inside a kernel: a buffer, a part of one, an array
-/// shared by a workgroup or an array of the invocation.
+/// A buffer that a kernel reads: a parameter `&[T]`.
 ///
-/// An index beyond the end of a buffer reads as zero and writes nothing; in
-/// shared and private arrays it means the last element. A device created
-/// without checks leaves both undefined.
+/// Reading outside of it gives zero.
 pub struct View<T> {
-    root: ViewRoot,
-    /// Elements skipped, for a part of a buffer.
-    start: Option<ValueID>,
-    length: ValueID,
-    /// The kernel it belongs to, see [`Builder::serial`].
-    kernel: u64,
-    of: PhantomData<fn() -> T>,
+    buffer: u32,
+    marker: PhantomData<fn() -> T>,
 }
 
-impl<T> std::fmt::Debug for View<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("View").field("root", &self.root).field("length", &self.length).finish_non_exhaustive()
+/// A buffer that a kernel reads and writes: a parameter `&mut [T]`.
+///
+/// Reading outside of it gives zero, and writing there does nothing. All
+/// invocations share the buffer: what one writes while another reads or writes the
+/// same element is undefined, except with the atomic operations.
+pub struct ViewMut<T> {
+    buffer: u32,
+    marker: PhantomData<fn() -> T>,
+}
+
+/// What both kinds of view do with their parameter.
+struct Element;
+
+impl Element {
+    fn parameter<T: KernelType>(writable: bool) -> u32 {
+        let stride = Layout::stride::<T>();
+        Builder::with(|builder| builder.parameter(Parameter::Buffer { stride, writable }))
+    }
+
+    fn len(buffer: u32) -> Expr<u32> {
+        Expr::from_value(Builder::with(|builder| builder.compute(Operation::Length(buffer))))
+    }
+
+    fn load<T: KernelType>(buffer: u32, index: Expr<u32>) -> T::Value {
+        let scalars = Layout::of::<T>().into_iter();
+        let loads = scalars
+            .map(|(offset, scalar)| Builder::with(|builder| builder.load(buffer, index.value(), offset, scalar)));
+        Layout::value::<T>(loads.collect::<Vec<_>>())
+    }
+
+    fn store<T: KernelType>(buffer: u32, index: Expr<u32>, mut value: T::Value) {
+        for ((offset, _), scalar) in Layout::of::<T>().into_iter().zip(Layout::scalars(&mut value)) {
+            Builder::with(|builder| builder.store(buffer, index.value(), offset, scalar));
+        }
     }
 }
 
-impl<T> Clone for View<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for View<T> {}
-
-impl<T: KernelType> View<T> {
-    pub(super) fn new(b: &Builder, root: ViewRoot, length: ValueID) -> Self {
-        Self { root, start: None, length, kernel: b.serial(), of: PhantomData }
-    }
-
-    /// Adds a buffer parameter to the kernel being built.
-    pub fn parameter(access: Access) -> Self
-    where
-        T: Element,
-    {
-        Builder::with(|b| {
-            let (root, offset) = b.buffer_parameter(size_of::<T>() as u32, T::ALIGN, access);
-            let length = b.argument(Scalar::U32, offset + 8);
-            Self::new(b, ViewRoot::Buffer(root), length)
-        })
-    }
-
-    /// An array shared by the workgroup, with undefined contents.
-    pub fn shared(length: u32) -> Self {
-        const { assert!(T::PLAIN, "textures and samplers cannot be in shared memory") };
-        let leaves = T::leaf_list();
-        Builder::with(|b| {
-            let ids: Vec<_> = leaves.iter().map(|leaf| b.shared(leaf.scalar, length)).collect();
-            let length = b.u32(length);
-            Self::new(b, ViewRoot::Shared(ids[0]), length)
-        })
-    }
-
-    /// An array of the invocation, whose elements are zero. [`Flow::array`] makes one
-    /// with other values.
-    pub fn private(length: u32) -> Self {
-        const { assert!(T::PLAIN, "textures and samplers need a value: use `Flow::array`") };
-        let array = Self::unfilled(length);
-        // SAFETY: the type is plain.
-        array.fill(length, unsafe { Flow::zero::<T>() });
-        array
-    }
-
-    /// Sets the `length` elements of the array.
-    pub(super) fn fill(self, length: u32, value: T::Value) {
-        Flow::for_each(Flow::range::<u32>(0, length), |i| self.at(i).set(value));
-    }
-
-    /// An array of the invocation, with undefined contents.
-    pub(super) fn unfilled(length: u32) -> Self {
-        let leaves = T::leaf_list();
-        Builder::with(|b| {
-            let ids: Vec<_> = leaves.iter().map(|leaf| b.local(leaf.scalar, Some(length))).collect();
-            let length = b.u32(length);
-            Self::new(b, ViewRoot::Local(ids[0], b.innermost()), length)
-        })
-    }
-
-    /// Number of elements, at most `u32::MAX`.
-    pub fn len(self) -> Expr<u32> {
-        Expr::new(self.length)
-    }
-
-    /// Whether there are no elements.
-    pub fn is_empty(self) -> Expr<bool> {
-        self.len().compare(CompareOp::Eq, 0)
-    }
-
-    /// The element at `index`: what `view[index]` means in a kernel. Outside of a buffer it reads as zero and is
-    /// not written; in other arrays the index is held to the last element.
-    pub fn at(self, index: impl IntoIndex) -> T::Place {
-        let index = index.into_index().id();
-        let root = Builder::with(|b| {
-            b.expect_own(self.kernel);
-            let inside = match b.constant_of(self.length) {
-                Some(length) => (b.maximum(index) as u64) < length.bits,
-                None => false,
-            };
-            let checked = b.is_checked() && !inside;
-            match self.root {
-                ViewRoot::Buffer(root) => PlaceRoot::Buffer(Address {
-                    root,
-                    base: self.start,
-                    index,
-                    stride: size_of::<T>() as u32,
-                    offset: 0,
-                    bound: checked.then_some(self.length),
-                }),
-                ViewRoot::Shared(first) => PlaceRoot::Shared { first, index: self.clamped(b, index, checked) },
-                ViewRoot::Local(first, block) => {
-                    PlaceRoot::Local { first, index: Some(self.clamped(b, index, checked)), block }
-                }
+macro_rules! view {
+    ($name:ident $writable:literal) => {
+        impl<T> Clone for $name<T> {
+            fn clone(&self) -> Self {
+                *self
             }
-        });
-        // SAFETY: the elements have the type `T`, and the index is checked.
-        unsafe { T::place(PlaceBase { root, leaf: 0, kernel: self.kernel }) }
-    }
-
-    fn clamped(self, b: &mut Builder, index: ValueID, checked: bool) -> ValueID {
-        if !checked {
-            return index;
         }
-        let one = b.u32(1);
-        let last = b.binary(BinaryOp::Sub, self.length, one);
-        b.binary(BinaryOp::Min, index, last)
-    }
 
-    /// The `length` elements from `start` on, or as many as there are. Only
-    /// buffers have parts.
-    pub fn slice(self, start: impl IntoValue<u64>, length: impl IntoValue<u32>) -> Self {
-        let (start, length) = (start.into_value(), length.into_value());
-        if !matches!(self.root, ViewRoot::Buffer(_)) {
-            Builder::with(|b| b.error("only a buffer can be sliced"));
-            return self;
+        impl<T> Copy for $name<T> {}
+
+        impl<T> std::fmt::Debug for $name<T> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, concat!(stringify!($name), "({})"), self.buffer)
+            }
         }
-        let checked = Builder::with(|b| {
-            b.expect_own(self.kernel);
-            b.is_checked()
-        });
-        let (start, length) = if checked {
-            let all = self.len().cast::<u64>();
-            let start = start.min(all);
-            let length = length.cast::<u64>().min(all - start).cast::<u32>();
-            // Element 0 of every view must exist, even of an empty one.
-            (start.min(all - 1), length)
-        } else {
-            (start, length)
-        };
-        let start = match self.start {
-            Some(before) => Expr::<u64>::new(before) + start,
-            None => start,
-        };
-        Self { start: Some(start.id()), length: length.id(), ..self }
+
+        impl<T: KernelType> $name<T> {
+            /// Adds the buffer to the parameters of the kernel that is being
+            /// recorded.
+            pub fn parameter() -> Self {
+                Self { buffer: Element::parameter::<T>($writable), marker: PhantomData }
+            }
+
+            /// The number of elements.
+            pub fn len(self) -> Expr<u32> {
+                Element::len(self.buffer)
+            }
+
+            /// The element at `index`, or zero outside of the buffer.
+            pub fn get(self, index: impl Into<Expr<u32>>) -> T::Value {
+                Element::load::<T>(self.buffer, index.into())
+            }
+        }
+    };
+}
+
+view!(View false);
+view!(ViewMut true);
+
+impl<T: KernelType> ViewMut<T> {
+    /// Writes the element at `index`; outside of the buffer nothing happens.
+    pub fn set(self, index: impl Into<Expr<u32>>, value: impl Into<T::Value>) {
+        Element::store::<T>(self.buffer, index.into(), value.into());
     }
 }
 
-/// What the elements of a view are in.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum ViewRoot {
-    Buffer(Root),
-    /// The first of the arrays, one for each leaf.
-    Shared(SharedID),
-    /// The same, and the block they were declared in.
-    Local(LocalID, u32),
+/// A number that buffers have atomic operations for.
+pub trait Atomic: Number + KernelType<Value = Expr<Self>> {}
+
+impl Atomic for u32 {}
+impl Atomic for u64 {}
+impl Atomic for i32 {}
+impl Atomic for i64 {}
+impl Atomic for f32 {}
+impl Atomic for f64 {}
+
+/// Atomic operations. Each gives the value from before, and orders nothing but
+/// the element itself. Outside of the buffer they do nothing and give zero.
+impl<T: Atomic> ViewMut<T> {
+    fn atomic(self, op: AtomicOp, index: Expr<u32>, value: Expr<T>) -> Expr<T> {
+        Expr::from_value(Builder::with(|builder| builder.atomic(op, self.buffer, index.value(), 0, value.value())))
+    }
+
+    /// Puts what `change` makes of the element in its place, and tries again if
+    /// another invocation was faster.
+    pub fn atomic_update(self, index: impl Into<Expr<u32>>, change: impl FnOnce(Expr<T>) -> Expr<T>) -> Expr<T> {
+        let index = index.into();
+        let mut old = [self.get(index).value()];
+        let repeat = Builder::with(|builder| Repeat::new(builder, &mut old));
+        let seen = self.compare_exchange(index, Expr::from_value(old[0]), change(Expr::from_value(old[0])));
+        Builder::with(|builder| {
+            // Bits are compared: a NaN is not equal to itself.
+            let unsigned = T::SCALAR.unsigned();
+            let (before, after) = (builder.bitcast(old[0], unsigned), builder.bitcast(seen.value(), unsigned));
+            let same = builder.binary(BinaryOp::Eq, before, after);
+            builder.open();
+            repeat.leave(builder, &old, Statement::Break);
+            let (leave, _) = builder.close();
+            builder.push(Statement::If(same, leave, Vec::new()));
+            old[0] = seen.value();
+            repeat.finish(builder, &mut old);
+        });
+        Expr::from_value(old[0])
+    }
+
+    pub fn atomic_add(self, index: impl Into<Expr<u32>>, value: impl Into<Expr<T>>) -> Expr<T> {
+        let value = value.into();
+        match T::SCALAR.is_float() {
+            true => self.atomic_update(index, |old| old + value),
+            false => self.atomic(AtomicOp::Add, index.into(), value),
+        }
+    }
+
+    pub fn atomic_min(self, index: impl Into<Expr<u32>>, value: impl Into<Expr<T>>) -> Expr<T> {
+        let value = value.into();
+        match T::SCALAR.is_float() {
+            true => self.atomic_update(index, |old| old.min(value)),
+            false => self.atomic(AtomicOp::Min, index.into(), value),
+        }
+    }
+
+    pub fn atomic_max(self, index: impl Into<Expr<u32>>, value: impl Into<Expr<T>>) -> Expr<T> {
+        let value = value.into();
+        match T::SCALAR.is_float() {
+            true => self.atomic_update(index, |old| old.max(value)),
+            false => self.atomic(AtomicOp::Max, index.into(), value),
+        }
+    }
+
+    /// Puts `value` in the place of the element.
+    pub fn atomic_exchange(self, index: impl Into<Expr<u32>>, value: impl Into<Expr<T>>) -> Expr<T> {
+        let value = value.into();
+        match T::SCALAR.is_float() {
+            true => self.atomic_update(index, |_| value),
+            false => self.atomic(AtomicOp::Exchange, index.into(), value),
+        }
+    }
+
+    /// Stores `new` if the element has the bits of `expected`.
+    pub fn compare_exchange(
+        self,
+        index: impl Into<Expr<u32>>,
+        expected: impl Into<Expr<T>>,
+        new: impl Into<Expr<T>>,
+    ) -> Expr<T> {
+        let (index, expected, new) = (index.into().value(), expected.into().value(), new.into().value());
+        Expr::from_value(Builder::with(|builder| builder.compare_exchange(self.buffer, index, 0, expected, new)))
+    }
 }
 
-/// What can index a buffer or array: a `u32` of the kernel or a constant.
-pub trait IntoIndex {
-    /// The index as a value of the kernel.
-    fn into_index(self) -> Expr<u32>;
+impl<T: Atomic + AtomicInteger> ViewMut<T> {
+    pub fn atomic_and(self, index: impl Into<Expr<u32>>, value: impl Into<Expr<T>>) -> Expr<T> {
+        self.atomic(AtomicOp::And, index.into(), value.into())
+    }
+
+    pub fn atomic_or(self, index: impl Into<Expr<u32>>, value: impl Into<Expr<T>>) -> Expr<T> {
+        self.atomic(AtomicOp::Or, index.into(), value.into())
+    }
+
+    pub fn atomic_xor(self, index: impl Into<Expr<u32>>, value: impl Into<Expr<T>>) -> Expr<T> {
+        self.atomic(AtomicOp::Xor, index.into(), value.into())
+    }
 }
 
-impl IntoIndex for Expr<u32> {
-    fn into_index(self) -> Expr<u32> {
+impl<T> Lift for View<T> {
+    type Kernel = Self;
+
+    fn lift(self) -> Self {
         self
     }
 }
 
-macro_rules! constant_index {
-    ($($type:ty),*) => {
-        $(
-            impl IntoIndex for $type {
-                fn into_index(self) -> Expr<u32> {
-                    match u32::try_from(self) {
-                        Ok(index) => index.constant(),
-                        Err(_) => {
-                            Builder::with(|b| b.error(format!("the constant index {self} is out of range")));
-                            0u32.constant()
-                        }
-                    }
-                }
-            }
-        )*
-    };
+impl<T> Lift for ViewMut<T> {
+    type Kernel = Self;
+
+    fn lift(self) -> Self {
+        self
+    }
 }
 
-constant_index!(u32, i32, usize);
+impl<T> Merge for View<T> {
+    fn each(&mut self, _: &mut dyn FnMut(&mut Value)) {}
+
+    fn places(&self, visit: &mut dyn FnMut(u32)) {
+        visit(self.buffer);
+    }
+
+    fn dead() -> Self {
+        Self { buffer: u32::MAX, marker: PhantomData }
+    }
+}
+
+impl<T> Merge for ViewMut<T> {
+    fn each(&mut self, _: &mut dyn FnMut(&mut Value)) {}
+
+    fn places(&self, visit: &mut dyn FnMut(u32)) {
+        visit(self.buffer);
+    }
+
+    fn dead() -> Self {
+        Self { buffer: u32::MAX, marker: PhantomData }
+    }
+}

@@ -1,191 +1,221 @@
-//! What the two languages call differently.
+use crate::ir::{AtomicOp, Axis, Kernel, Parameter, Scalar, Target, UnaryOp};
+use std::fmt::Write;
 
-use crate::ir::*;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A language of the family of C++ that kernels are written in. Everything that
+/// the languages say differently is here.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Dialect {
-    Metal,
+    /// The Metal Shading Language, from version 3.2 on.
+    MSL,
+    /// The C++ of HIP, from version 6 on.
     HIP,
 }
 
 impl Dialect {
-    pub(super) fn type_name(self, scalar: Scalar) -> &'static str {
+    /// The most bytes of arguments that a kernel in HIP takes as its parameter,
+    /// which is what HIP promises. The parameter of a kernel with more is the
+    /// address of its block.
+    pub const PARAMETER: usize = 4096;
+
+    /// What kernels in this language can use.
+    pub const fn target(self) -> Target {
+        match self {
+            // Metal binds 31 buffers, and the first is the block of arguments. It has
+            // no `double`, and of the atomic operations of 64 bits only the minimum
+            // and the maximum.
+            Self::MSL => Target { buffers: 30, ..Target::gpu(false, false) },
+            Self::HIP => Target::gpu(true, true),
+        }
+    }
+
+    /// What every kernel begins with: the definitions that its code uses.
+    pub(super) const fn prelude(self) -> &'static str {
+        match self {
+            Self::MSL => include_str!("prelude.metal"),
+            Self::HIP => include_str!("prelude.hip"),
+        }
+    }
+
+    /// The name of a type.
+    pub(super) const fn scalar(self, scalar: Scalar) -> &'static str {
         match (self, scalar) {
             (_, Scalar::Bool) => "bool",
-            (Self::Metal, Scalar::I8) => "char",
-            (Self::HIP, Scalar::I8) => "signed char",
             (_, Scalar::U8) => "uchar",
-            (_, Scalar::I16) => "short",
             (_, Scalar::U16) => "ushort",
-            (_, Scalar::I32) => "int",
             (_, Scalar::U32) => "uint",
-            // On Windows a `long` of HIP has 32 bits, also on the device.
-            (Self::Metal, Scalar::I64) => "long",
-            (Self::HIP, Scalar::I64) => "mibri_long",
-            (Self::Metal, Scalar::U64) => "ulong",
+            (Self::MSL, Scalar::U64) => "ulong",
             (Self::HIP, Scalar::U64) => "mibri_ulong",
-            (Self::Metal, Scalar::F16) => "half",
-            (Self::HIP, Scalar::F16) => "mibri_half",
+            (Self::MSL, Scalar::I8) => "char",
+            // (Whether `char` has a sign depends on the system in C++.)
+            (Self::HIP, Scalar::I8) => "signed char",
+            (_, Scalar::I16) => "short",
+            (_, Scalar::I32) => "int",
+            (Self::MSL, Scalar::I64) => "long",
+            (Self::HIP, Scalar::I64) => "mibri_long",
             (_, Scalar::F32) => "float",
             (_, Scalar::F64) => "double",
         }
     }
 
-    /// The end of literals of 64 bits.
-    pub(super) fn long_suffix(self) -> &'static str {
+    /// What a literal of an unsigned integer of 64 bits ends with.
+    pub(super) const fn suffix(self) -> &'static str {
         match self {
-            Self::Metal => "l",
-            Self::HIP => "ll",
+            Self::MSL => "ul",
+            Self::HIP => "ull",
         }
     }
 
+    /// A value as another type of the same size with the same bits.
     pub(super) fn bitcast(self, to: Scalar, value: &str) -> String {
-        let to = self.type_name(to);
         match self {
-            Self::Metal => format!("as_type<{to}>({value})"),
-            Self::HIP => format!("__builtin_bit_cast({to}, {value})"),
+            Self::MSL => format!("as_type<{}>({value})", self.scalar(to)),
+            Self::HIP => format!("__builtin_bit_cast({}, {value})", self.scalar(to)),
         }
     }
 
-    pub(super) fn builtin(self, builtin: Builtin) -> &'static str {
+    /// The difference of two floats.
+    pub(super) fn subtract(self, a: &str, b: &str) -> String {
         match self {
-            Self::Metal => match builtin {
-                Builtin::LocalID(0) => "local_id.x",
-                Builtin::LocalID(1) => "local_id.y",
-                Builtin::LocalID(_) => "local_id.z",
-                Builtin::GroupID(0) => "group_id.x",
-                Builtin::GroupID(1) => "group_id.y",
-                Builtin::GroupID(_) => "group_id.z",
-                Builtin::GroupCount(0) => "group_count.x",
-                Builtin::GroupCount(1) => "group_count.y",
-                Builtin::GroupCount(_) => "group_count.z",
-                Builtin::Lane => "lane",
-                Builtin::SubgroupSize => "subgroup_size",
-                Builtin::SubgroupID => "subgroup_id",
-                Builtin::SubgroupCount => "subgroup_count",
-                Builtin::GroupsInRow => "1u",
-                Builtin::VertexIndex => "vertex_index",
-                Builtin::InstanceIndex => "instance_index",
-            },
-            Self::HIP => match builtin {
-                Builtin::LocalID(0) => "threadIdx.x",
-                Builtin::LocalID(1) => "threadIdx.y",
-                Builtin::LocalID(_) => "threadIdx.z",
-                Builtin::GroupID(0) => "blockIdx.x",
-                Builtin::GroupID(1) => "blockIdx.y",
-                Builtin::GroupID(_) => "blockIdx.z",
-                Builtin::GroupCount(0) => "gridDim.x",
-                Builtin::GroupCount(1) => "gridDim.y",
-                Builtin::GroupCount(_) => "gridDim.z",
-                Builtin::Lane => "mibri_lane()",
-                Builtin::SubgroupSize => "MIBRI_LANES",
-                Builtin::SubgroupID => "mibri_local_index() / MIBRI_LANES",
-                Builtin::SubgroupCount => "(blockDim.x * blockDim.y * blockDim.z + MIBRI_LANES - 1) / MIBRI_LANES",
-                Builtin::GroupsInRow => "1u",
-                Builtin::VertexIndex | Builtin::InstanceIndex => "0",
-            },
+            Self::MSL => format!("{a} - {b}"),
+            Self::HIP => format!("mibri_subtract({a}, {b})"),
         }
     }
 
-    /// A scalar of the argument block.
-    pub(super) fn argument(self, offset: u32, scalar: Scalar) -> String {
-        let name = self.type_name(scalar);
-        match self {
-            Self::Metal => format!("*(constant {name}*)(args + {offset})"),
-            Self::HIP => format!("*(const {name}*)(args.bytes + {offset})"),
+    /// The quotient or the remainder of two integers of a type, where the divisor
+    /// is not zero and the quotient is one of the type.
+    pub(super) fn divide(self, scalar: Scalar, remainder: bool, a: &str, b: &str) -> String {
+        match (self, scalar, remainder) {
+            (Self::MSL, Scalar::U32 | Scalar::U64 | Scalar::I64, false) => format!("mibri_divide({a}, {b})"),
+            (Self::MSL, Scalar::U32 | Scalar::U64 | Scalar::I64, true) => format!("mibri_remainder({a}, {b})"),
+            (_, _, false) => format!("({})({a} / {b})", self.scalar(scalar)),
+            (_, _, true) => format!("({})({a} % {b})", self.scalar(scalar)),
         }
     }
 
-    /// Declares the buffer whose address is in the argument block.
-    pub(super) fn buffer(self, name: &str, offset: u32) -> String {
-        match self {
-            Self::Metal => format!("device uchar* {name} = *(device uchar* constant*)(args + {offset});"),
-            Self::HIP => format!("uchar* {name} = *(uchar* const*)(args.bytes + {offset});"),
+    /// The function of a unary operation that is one. Those that count bits take
+    /// an unsigned integer and give one of the same type.
+    pub(super) fn function(self, op: UnaryOp) -> &'static str {
+        match (self, op) {
+            (Self::MSL, UnaryOp::Abs) => "fabs",
+            (Self::MSL, UnaryOp::Sqrt) => "sqrt",
+            (Self::MSL, UnaryOp::Floor) => "floor",
+            (Self::MSL, UnaryOp::Ceil) => "ceil",
+            (Self::MSL, UnaryOp::Trunc) => "trunc",
+            (Self::MSL, UnaryOp::RoundEven) => "rint",
+            (Self::HIP, UnaryOp::Abs) => "mibri_abs",
+            (Self::HIP, UnaryOp::Sqrt) => "mibri_sqrt",
+            (Self::HIP, UnaryOp::Floor) => "mibri_floor",
+            (Self::HIP, UnaryOp::Ceil) => "mibri_ceil",
+            (Self::HIP, UnaryOp::Trunc) => "mibri_trunc",
+            (Self::HIP, UnaryOp::RoundEven) => "mibri_round_even",
+            (_, UnaryOp::CountOnes) => "mibri_count_ones",
+            (_, UnaryOp::LeadingZeros) => "mibri_leading_zeros",
+            (_, UnaryOp::TrailingZeros) => "mibri_trailing_zeros",
+            (_, UnaryOp::Neg | UnaryOp::Not) => unreachable!("written as operators"),
         }
     }
 
-    /// What pointers to elements of buffers begin with.
-    pub(super) fn buffer_space(self) -> &'static str {
+    /// The first lines of the function `entry`. They define `arguments`, the slots of
+    /// the kernel, and for each parameter `n` that is a buffer `bn`, its first
+    /// byte.
+    pub(super) fn head(self, entry: &str, kernel: &Kernel) -> String {
         match self {
-            Self::Metal => "device ",
-            Self::HIP => "",
+            Self::MSL => {
+                let mut head = format!("kernel void {entry}(constant ulong* arguments [[buffer(0)]], ");
+                let buffers = (0..)
+                    .zip(&kernel.parameters)
+                    .filter(|(_, parameter)| matches!(parameter, Parameter::Buffer { .. }));
+                for (binding, (number, _)) in (1..).zip(buffers) {
+                    let _ = write!(head, "device uchar* p{number} [[buffer({binding})]], ");
+                }
+                head.push_str("uint3 position [[thread_position_in_grid]]) {\n");
+                // Metal takes it for granted that the buffers of two parameters share no
+                // memory, and kernels may get one buffer twice. So the compiler does not get
+                // to see where the pointers come from: the slot of the address holds zero.
+                for (number, (parameter, slot)) in kernel.parameters.iter().zip(kernel.slots().0).enumerate() {
+                    if let Parameter::Buffer { .. } = parameter {
+                        let _ = writeln!(
+                            head,
+                            "    device uchar* b{number} = (device uchar*)((ulong)p{number} + arguments[{slot}]);"
+                        );
+                    }
+                }
+                head
+            }
+            Self::HIP => {
+                let (slots, count) = kernel.slots();
+                let mut head = format!("extern \"C\" __global__ void {entry}(");
+                match count as usize * 8 > Self::PARAMETER {
+                    true => head.push_str("const mibri_ulong* arguments) {\n"),
+                    false => {
+                        let _ = writeln!(head, "const mibri_block<{count}> block) {{");
+                        head.push_str("    const mibri_ulong* arguments = block.slots;\n");
+                    }
+                }
+                for (number, (parameter, slot)) in kernel.parameters.iter().zip(slots).enumerate() {
+                    if let Parameter::Buffer { .. } = parameter {
+                        let _ = writeln!(head, "    uchar* b{number} = (uchar*)arguments[{slot}];");
+                    }
+                }
+                head
+            }
         }
     }
 
-    /// Declares an array in shared memory.
-    pub(super) fn shared_array(self, element: Scalar, name: &str, length: u32) -> String {
-        let element = self.type_name(element);
-        match self {
-            Self::Metal => format!("threadgroup {element} {name}[{length}];"),
-            Self::HIP => format!("__shared__ {element} {name}[{length}] __attribute__((aligned(16)));"),
+    /// The position of the invocation among those that the device started.
+    pub(super) const fn position(self, axis: Axis) -> &'static str {
+        match (self, axis) {
+            (Self::MSL, Axis::X) => "position.x",
+            (Self::MSL, Axis::Y) => "position.y",
+            (Self::MSL, Axis::Z) => "position.z",
+            (Self::HIP, Axis::X) => "(mibri_ulong)blockIdx.x * blockDim.x + threadIdx.x",
+            (Self::HIP, Axis::Y) => "(mibri_ulong)blockIdx.y * blockDim.y + threadIdx.y",
+            (Self::HIP, Axis::Z) => "(mibri_ulong)blockIdx.z * blockDim.z + threadIdx.z",
         }
     }
 
-    /// The pointer as atomic operations take it.
-    pub(super) fn atomic_pointer(self, place: &MemoryPlace, scalar: Scalar, pointer: String) -> String {
-        let space = match (self, place) {
-            (Self::HIP, _) => return pointer,
-            (Self::Metal, MemoryPlace::Buffer(_)) => "device",
-            (Self::Metal, MemoryPlace::Shared { .. }) => "threadgroup",
-        };
-        format!("({space} atomic_{}*){pointer}", self.type_name(scalar))
+    /// The buffer of parameter `buffer` as a pointer to elements of a type.
+    pub(super) fn pointer(self, buffer: u32, element: &str) -> String {
+        match self {
+            Self::MSL => format!("((device mibri_place<{element}>::type*)b{buffer})"),
+            Self::HIP => format!("(({element}*)b{buffer})"),
+        }
     }
 
-    pub(super) fn atomic(self, op: AtomicOp, pointer: &str, value: &str) -> String {
+    /// The type that atomic operations take a pointer to, for an integer of a size
+    /// that has them.
+    pub(super) const fn atomic_type(self, scalar: Scalar) -> &'static str {
+        match (self, scalar.is_signed()) {
+            (Self::MSL, true) => "atomic_int",
+            (Self::MSL, false) => "atomic_uint",
+            (Self::HIP, _) => self.scalar(scalar),
+        }
+    }
+
+    /// An atomic operation, which gives the old value.
+    pub(super) fn atomic(self, op: AtomicOp, place: &str, value: &str) -> String {
         let name = match op {
-            AtomicOp::Load => "load",
-            AtomicOp::Store => "store",
             AtomicOp::Add => "fetch_add",
-            AtomicOp::Sub => "fetch_sub",
-            AtomicOp::Min => "fetch_min",
-            AtomicOp::Max => "fetch_max",
             AtomicOp::And => "fetch_and",
             AtomicOp::Or => "fetch_or",
             AtomicOp::Xor => "fetch_xor",
+            AtomicOp::Min => "fetch_min",
+            AtomicOp::Max => "fetch_max",
             AtomicOp::Exchange => "exchange",
         };
-        let call = |arguments: &str| match self {
-            Self::Metal => format!("atomic_{name}_explicit({arguments}, memory_order_relaxed)"),
-            Self::HIP => format!("__hip_atomic_{name}({arguments}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)"),
-        };
-        match op {
-            AtomicOp::Load => call(pointer),
-            AtomicOp::Store => format!("({}, {value})", call(&format!("{pointer}, {value}"))),
-            _ => call(&format!("{pointer}, {value}")),
-        }
-    }
-
-    pub(super) fn barrier(self) -> &'static str {
         match self {
-            Self::Metal => {
-                "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture);"
-            }
-            Self::HIP => "__syncthreads();",
+            Self::MSL => format!("atomic_{name}_explicit({place}, {value}, memory_order_relaxed)"),
+            Self::HIP => format!("__hip_atomic_{name}({place}, {value}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)"),
         }
     }
 
-    /// Calls a function of the standard library. HIP's has none for halves, so
-    /// these are computed as `float`.
-    pub(super) fn call(self, scalar: Scalar, name: &str, arguments: &[&str]) -> String {
-        match (self, scalar) {
-            (Self::Metal, _) | (Self::HIP, Scalar::F64) => format!("{name}({})", arguments.join(", ")),
-            (Self::HIP, Scalar::F16) => {
-                format!(
-                    "(mibri_half){name}f({})",
-                    arguments.iter().map(|a| format!("(float){a}")).collect::<Vec<_>>().join(", ")
-                )
-            }
-            (Self::HIP, _) => format!("{name}f({})", arguments.join(", ")),
-        }
-    }
-
-    /// The function that multiplies and adds with one rounding.
-    pub(super) fn fma(self, scalar: Scalar) -> &'static str {
-        match (self, scalar) {
-            (Self::Metal, _) => "fma",
-            (Self::HIP, Scalar::F16) => "__builtin_fmaf16",
-            (Self::HIP, Scalar::F64) => "__builtin_fma",
-            (Self::HIP, _) => "__builtin_fmaf",
+    /// A statement that changes nothing, and that a compiler takes for something
+    /// that others may see. `None` where an option of the compiler says that loops
+    /// need not end.
+    pub(super) const fn fence(self) -> Option<&'static str> {
+        match self {
+            Self::MSL => Some("atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);"),
+            Self::HIP => None,
         }
     }
 }

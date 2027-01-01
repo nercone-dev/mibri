@@ -1,169 +1,145 @@
-//! Statements, and the ways through them.
+use super::grammar::{Op, Word};
+use super::{Loop, Writer};
+use crate::error::Result;
+use crate::ir::{Block, Scalar, Statement, Value};
 
-use super::grammar::{Capability, MemorySemantics as S, Op as Code, Scope};
-use super::{ID, Loop, SPIRVWriter};
-use crate::ir::*;
-
-impl<'a> SPIRVWriter<'a> {
-    pub(super) fn label(&mut self, id: ID) {
-        self.act(Code::Label, &[id]);
+/// Statements, as structured control flow: every branch and loop names the block
+/// where its ways meet again.
+impl Writer<'_> {
+    /// Writes the statements of a block, up to the first one that leaves it. Gives
+    /// whether its end can be reached; if not, the last block that was written
+    /// ends with a jump already.
+    pub(super) fn block(&mut self, block: &Block) -> Result<bool> {
+        for statement in block {
+            if !self.statement(statement)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    pub(super) fn jump(&mut self, to: ID) {
-        self.act(Code::Branch, &[to]);
-    }
-
-    /// Writes a block, and tells whether its end is reached.
-    pub(super) fn block(&mut self, block: &Block) -> bool {
-        block.iter().all(|statement| self.statement(statement))
-    }
-
-    /// Writes a statement, and tells whether the next one is reached.
-    fn statement(&mut self, statement: &Statement) -> bool {
+    /// Writes a statement, and gives whether what follows it can be reached.
+    fn statement(&mut self, statement: &Statement) -> Result<bool> {
         match statement {
-            Statement::Let(id, op) => self.assign(*id, op),
-            Statement::Texture(ids, op) => self.texture(ids, op),
-            Statement::StoreTexture { texture, at, value } => self.store_texture(*texture, at, value),
-            Statement::Store { address, value } => self.store(address, *value),
-            Statement::StoreLocal { id, index, value } => self.store_local(*id, *index, *value),
-            Statement::StoreShared { id, index, value } => self.store_shared(*id, *index, *value),
-            Statement::If { condition, then, otherwise } => return self.branch(*condition, then, otherwise),
-            Statement::For { index, start, end, body } => self.count(*index, *start, *end, body),
-            Statement::While { head, condition, body } => self.repeat(head, *condition, body),
-            Statement::Break => return self.leave_loop(true),
-            Statement::Continue => return self.leave_loop(false),
+            Statement::Compute(value, operation) => {
+                let id = self.operation(*value, operation)?;
+                self.define(*value, id)?;
+            }
+            Statement::StoreLocal(local, value) => self.store_local(*local, *value)?,
+            Statement::StoreElement { array, index, value, checked } => {
+                self.store_element(*array, *index, *value, *checked)?
+            }
+            Statement::Store { access, value } => self.store(access, *value)?,
+            Statement::If(condition, then, otherwise) => return self.branch(*condition, then, otherwise),
+            Statement::Loop(body) => return self.repeat(body),
+            Statement::For { counter, start, end, body } => self.counted(*counter, *start, *end, body)?,
+            Statement::Break | Statement::Continue => {
+                let Some(around) = self.loops.last_mut() else {
+                    return Self::refuse("`break` and `continue` stand in loops");
+                };
+                let target = if *statement == Statement::Break { around.merge } else { around.next };
+                around.left |= *statement == Statement::Break;
+                self.code.push(Op::Branch, &[target]);
+                return Ok(false);
+            }
             Statement::Return => {
-                self.act(Code::Return, &[]);
-                return false;
+                self.code.push(Op::Return, &[]);
+                return Ok(false);
             }
-            Statement::Discard => self.discard(),
-            Statement::Barrier => self.barrier(),
-            Statement::TileZero(id) => self.clear_tile(*id),
-            Statement::TileLoad { tile, place, stride, transposed } => {
-                self.move_tile(*tile, place, *stride, *transposed, true);
-            }
-            Statement::TileStore { tile, place, stride, transposed } => {
-                self.move_tile(*tile, place, *stride, *transposed, false);
-            }
-            Statement::TileMultiply { accumulator, a, b } => self.multiply_tiles(*accumulator, *a, *b),
         }
-        true
+        Ok(true)
     }
 
-    /// Writes both ways of a branch, and tells whether its end is reached.
-    fn branch(&mut self, condition: ValueID, then: &Block, otherwise: &Block) -> bool {
-        let (first, second, merge) = (self.id(), self.id(), self.id());
-        let condition = self.value(condition);
-        let second_or_merge = if otherwise.is_empty() { merge } else { second };
-        self.act(Code::SelectionMerge, &[merge, 0]);
-        self.act(Code::BranchConditional, &[condition, first, second_or_merge]);
-        self.label(first);
-        let mut reached = self.block(then);
-        if reached {
-            self.jump(merge);
+    fn define(&mut self, value: Value, id: u32) -> Result<()> {
+        match self.values.get_mut(value.index()) {
+            Some(place) => *place = id,
+            None => return Self::refuse("a value has no type"),
         }
-        if otherwise.is_empty() {
-            reached = true;
-        } else {
-            self.label(second);
-            if self.block(otherwise) {
-                self.jump(merge);
-                reached = true;
+        Ok(())
+    }
+
+    fn branch(&mut self, condition: Value, then: &Block, otherwise: &Block) -> Result<bool> {
+        let condition = self.value(condition)?;
+        let (first, second, merge) = (self.module.id(), self.module.id(), self.module.id());
+        let other = if otherwise.is_empty() { merge } else { second };
+        self.code.push(Op::SelectionMerge, &[merge, Word::CONTROL_NONE]);
+        self.code.push(Op::BranchConditional, &[condition, first, other]);
+        let mut meets = otherwise.is_empty();
+        for (label, block) in [(first, then), (second, otherwise)] {
+            if label == second && otherwise.is_empty() {
+                break;
+            }
+            self.label(label);
+            if self.block(block)? {
+                self.code.push(Op::Branch, &[merge]);
+                meets = true;
             }
         }
         self.label(merge);
-        if !reached {
-            self.act(Code::Unreachable, &[]);
+        if !meets {
+            self.code.push(Op::Unreachable, &[]);
         }
-        reached
+        Ok(meets)
     }
 
-    fn count(&mut self, index: ValueID, start: ValueID, end: ValueID, body: &Block) {
-        let scalar = self.kernel.scalar(index);
-        let (ty, bool) = (self.scalar_type(scalar), self.scalar_type(Scalar::Bool));
-        let variable = self.variable(ty);
-        self.act(Code::Store, &[variable, self.value(start)]);
-        let end = self.value(end);
-        let [head, check, inside, next, exit] = std::array::from_fn(|_| self.id());
-        self.jump(head);
+    /// A `Loop`: it runs until something leaves it.
+    fn repeat(&mut self, body: &Block) -> Result<bool> {
+        let (head, first, next, merge) = (self.module.id(), self.module.id(), self.module.id(), self.module.id());
+        self.code.push(Op::Branch, &[head]);
         self.label(head);
-        self.act(Code::LoopMerge, &[exit, next, 0]);
-        self.jump(check);
-        self.label(check);
-        let i = self.result(Code::Load, ty, &[variable]);
-        let less = if scalar.is_signed() { Code::SLessThan } else { Code::ULessThan };
-        let more = self.result(less, bool, &[i, end]);
-        self.act(Code::BranchConditional, &[more, inside, exit]);
-        self.label(inside);
-        self.values[index.0 as usize] = Some(i);
-        self.loops.push(Loop { exit, next });
-        if self.block(body) {
-            self.jump(next);
-        }
-        self.loops.pop();
-        self.label(next);
-        let one = self.integer(scalar, 1);
-        let i = self.result(Code::Load, ty, &[variable]);
-        let raised = self.result(Code::IAdd, ty, &[i, one]);
-        self.act(Code::Store, &[variable, raised]);
-        self.jump(head);
-        self.label(exit);
-    }
-
-    fn repeat(&mut self, head: &Block, condition: ValueID, body: &Block) {
-        let [start, first, inside, next, exit] = std::array::from_fn(|_| self.id());
-        self.jump(start);
-        self.label(start);
-        self.act(Code::LoopMerge, &[exit, next, 0]);
-        self.jump(first);
+        self.code.push(Op::LoopMerge, &[merge, next, Word::CONTROL_NONE]);
+        self.code.push(Op::Branch, &[first]);
         self.label(first);
-        self.loops.push(Loop { exit, next });
-        if self.block(head) {
-            self.act(Code::BranchConditional, &[self.value(condition), inside, exit]);
-            self.label(inside);
-            if self.block(body) {
-                self.jump(next);
-            }
-        }
-        self.loops.pop();
+        let left = self.body(body, Loop { merge, next, left: false })?;
         self.label(next);
-        self.jump(start);
-        self.label(exit);
-    }
-
-    /// Writes a jump out of a round, and tells whether the next statement is
-    /// reached.
-    fn leave_loop(&mut self, is_break: bool) -> bool {
-        let Some(Loop { exit, next }) = self.loops.last().copied() else { return true };
-        self.jump(if is_break { exit } else { next });
-        false
-    }
-
-    /// Does something only if the condition holds.
-    pub(super) fn only_if(&mut self, condition: ID, f: impl FnOnce(&mut Self)) {
-        let (then, merge) = (self.id(), self.id());
-        self.act(Code::SelectionMerge, &[merge, 0]);
-        self.act(Code::BranchConditional, &[condition, then, merge]);
-        self.label(then);
-        f(self);
-        self.jump(merge);
+        self.code.push(Op::Branch, &[head]);
         self.label(merge);
-    }
-
-    /// Keeps the pixel from being written.
-    pub(super) fn discard(&mut self) {
-        self.capability(Capability::DemoteToHelperInvocation);
-        self.before_1_6("SPV_EXT_demote_to_helper_invocation");
-        self.act(Code::DemoteToHelperInvocation, &[]);
-    }
-
-    fn barrier(&mut self) {
-        let mut semantics = S::ACQUIRE_RELEASE | S::UNIFORM_MEMORY | S::WORKGROUP_MEMORY | S::IMAGE_MEMORY;
-        if self.vulkan_memory() {
-            semantics |= S::MAKE_AVAILABLE | S::MAKE_VISIBLE;
+        if !left {
+            self.code.push(Op::Unreachable, &[]);
         }
-        let scope = self.word(Scope::Workgroup as u32);
-        let semantics = self.word(semantics);
-        self.act(Code::ControlBarrier, &[scope, scope, semantics]);
+        Ok(left)
+    }
+
+    /// Writes the body of a loop, which goes on with the block `next` at its end.
+    /// Gives whether something leaves the loop.
+    fn body(&mut self, body: &Block, around: Loop) -> Result<bool> {
+        self.loops.push(around);
+        if self.block(body)? {
+            self.code.push(Op::Branch, &[around.next]);
+        }
+        Ok(self.loops.pop().is_some_and(|around| around.left))
+    }
+
+    /// A `For`: the counter lives in a variable, and is read once in each round.
+    fn counted(&mut self, counter: Value, start: Value, end: Value, body: &Block) -> Result<()> {
+        let scalar = self.kernel.scalar(counter);
+        if !scalar.is_integer() || self.kernel.scalar(start) != scalar || self.kernel.scalar(end) != scalar {
+            return Self::refuse("a loop counts with integers of one type");
+        }
+        let (ty, bool) = (self.scalar(scalar), self.scalar(Scalar::Bool));
+        let (start, end) = (self.value(start)?, self.value(end)?);
+        let variable = self.variable(ty, None);
+        let (head, test, first, next, merge) =
+            (self.module.id(), self.module.id(), self.module.id(), self.module.id(), self.module.id());
+        self.code.push(Op::Store, &[variable, start]);
+        self.code.push(Op::Branch, &[head]);
+        self.label(head);
+        self.code.push(Op::LoopMerge, &[merge, next, Word::CONTROL_NONE]);
+        self.code.push(Op::Branch, &[test]);
+        self.label(test);
+        let current = self.result(Op::Load, ty, &[variable]);
+        self.define(counter, current)?;
+        let less = if scalar.is_signed() { Op::SLessThan } else { Op::ULessThan };
+        let goes_on = self.result(less, bool, &[current, end]);
+        self.code.push(Op::BranchConditional, &[goes_on, first, merge]);
+        self.label(first);
+        self.body(body, Loop { merge, next, left: true })?;
+        self.label(next);
+        let one = self.constant(scalar, 1);
+        let following = self.result(Op::IAdd, ty, &[current, one]);
+        self.code.push(Op::Store, &[variable, following]);
+        self.code.push(Op::Branch, &[head]);
+        self.label(merge);
+        Ok(())
     }
 }

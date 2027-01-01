@@ -1,237 +1,157 @@
-//! Queues, and the way of work through them.
-//!
-//! Each submission is a command buffer. When it is done, the shared event of its queue gets its number, which is
-//! what others wait for. Whether it failed is known from the buffer alone, so the queue keeps that until it has
-//! looked.
-
-use super::Object;
-use super::context::Context;
-use super::encoder::Encoder;
-use crate::backend::{Command, Failures, QueueObject};
-use crate::commands::Fence;
-use crate::device::BackendKind;
+use super::framework::{MTLCommandBuffer, MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice};
 use crate::error::{Error, Result};
-use crate::system::Lock;
-use block2::RcBlock;
-use objc2::rc::autoreleasepool;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::*;
-use std::any::Any;
 use std::collections::VecDeque;
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-pub(super) struct MetalQueue {
-    context: Arc<Context>,
-    pub(super) queue: Object<dyn MTLCommandQueue>,
-    event: Object<dyn MTLSharedEvent>,
-    state: Mutex<QueueState>,
+/// A command buffer that still takes runs.
+#[derive(Debug)]
+struct Batch {
+    buffer: MTLCommandBuffer,
+    encoder: MTLComputeCommandEncoder,
+    runs: usize,
+    /// The invocations of its runs, added up.
+    invocations: u64,
 }
 
-// SAFETY: command queues, shared events and committed command buffers can be
-// used from any thread.
-unsafe impl Send for MetalQueue {}
-// SAFETY: as above.
-unsafe impl Sync for MetalQueue {}
-
-impl MetalQueue {
-    /// How long a thread stays awake for the result of work that is over.
-    const SETTLING: Duration = Duration::from_micros(200);
-
-    pub(super) fn new(context: &Arc<Context>) -> Result<Self> {
-        // Submitting waits when there are as many. Metal's own limit is 64. Each takes some
-        // 100 KB of the host's memory, which Metal keeps.
-        const SUBMISSIONS: usize = 256;
-        autoreleasepool(|_| {
-            let queue = context.device.newCommandQueueWithMaxCommandBufferCount(SUBMISSIONS);
-            let (Some(queue), Some(event)) = (queue, context.device.newSharedEvent()) else {
-                return Err(Context::failed("no queue could be made"));
-            };
-            let (context, state) = (context.clone(), Mutex::default());
-            Ok(Self { context, queue, event, state })
-        })
-    }
-
-    /// The result of a command buffer that is done.
-    fn outcome(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
-        let Some(error) = buffer.error() else { return Ok(()) };
-        let message = Context::message(&error);
-        Err(match MTLCommandBufferError(error.code() as usize) {
-            MTLCommandBufferError::OutOfMemory => Error::OutOfMemory { bytes: 0 },
-            // The system lets the process use the device no more, or the device is gone.
-            MTLCommandBufferError::AccessRevoked | MTLCommandBufferError::DeviceRemoved => {
-                Error::DeviceLost { backend: BackendKind::Metal, message }
-            }
-            _ => Context::failed(message),
-        })
-    }
-
-    fn is_finished(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
-        matches!(buffer.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
-    }
-
-    /// What a submission has to wait for to follow these fences. Those that are not of Metal are
-    /// waited for now.
-    fn events_of(waits: &[Fence]) -> Vec<(Object<dyn MTLSharedEvent>, u64)> {
-        let mut events = Vec::new();
-        for fence in waits {
-            match fence.queue.as_any().downcast_ref::<Self>() {
-                Some(queue) if queue.event.signaledValue() >= fence.submission => {}
-                Some(queue) => events.push((queue.event.clone(), fence.submission)),
-                // (If it failed, those who read what it wrote get to know.)
-                None => drop(fence.wait()),
-            }
-        }
-        events
-    }
-
-    /// Work that failed signals nothing; other queues must not wait for it forever.
-    fn signal_after_failure(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>, submission: u64) {
-        let event = self.event.clone();
-        let done = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            if event.signaledValue() < submission {
-                event.setSignaledValue(submission);
-            }
-        });
-        // SAFETY: the block takes what the handler gives, and the command
-        // buffer keeps it.
-        unsafe { buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
-    }
-
-    /// The command buffer of a submission, unless it is known to be done.
-    fn find(&self, submission: u64) -> Result<Option<Object<dyn MTLCommandBuffer>>> {
-        let state = Lock::get(&self.state);
-        state.failures.check(submission)?;
-        let first = state.running.front().map_or(u64::MAX, |(number, _)| *number);
-        let place = submission.checked_sub(first).and_then(|place| usize::try_from(place).ok());
-        Ok(place.and_then(|place| state.running.get(place)).map(|(_, buffer)| buffer.clone()))
-    }
-
-    /// Gives a command buffer to the device once these events have these values.
-    /// Its place in the queue is taken now.
-    fn commit(&self, buffer: &Object<dyn MTLCommandBuffer>, events: Vec<(Object<dyn MTLSharedEvent>, u64)>) {
-        if events.is_empty() {
-            return buffer.commit();
-        }
-        buffer.enqueue();
-        let work = Arc::new(WaitingWork { buffer: buffer.clone(), left: AtomicUsize::new(events.len()) });
-        for (event, value) in events {
-            let work = work.clone();
-            // (Once each: values only grow, but one call is for one value.)
-            let arrived = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| work.arrive());
-            // SAFETY: the block takes what the listener gives, and Metal keeps it.
-            unsafe { event.notifyListener_atValue_block(&self.context.listener, value, RcBlock::as_ptr(&arrived)) };
-        }
-    }
-}
-
-impl QueueObject for MetalQueue {
-    unsafe fn submit(&self, commands: Arc<Vec<Command>>, waits: &[Fence]) -> Result<u64> {
-        autoreleasepool(|_| {
-            let buffer =
-                self.queue.commandBuffer().ok_or_else(|| Context::failed("no command buffer could be made"))?;
-            let events = Self::events_of(waits);
-            let mut encoder = Encoder::new(&self.context, &buffer);
-            let encoded = Command::for_each_merged(&commands, |command| encoder.encode(command));
-            encoder.end();
-            encoded?;
-            let mut state = Lock::get(&self.state);
-            state.last += 1;
-            let submission = state.last;
-            buffer.encodeSignalEvent_value(self.event.as_ref(), submission);
-            self.signal_after_failure(&buffer, submission);
-            self.commit(&buffer, events);
-            state.forget_finished();
-            state.running.push_back((submission, buffer));
-            Ok(submission)
-        })
-    }
-
-    fn is_done(&self, submission: u64) -> Result<bool> {
-        match self.find(submission)? {
-            None => Ok(true),
-            Some(buffer) if Self::is_finished(&buffer) => Self::outcome(&buffer).map(|()| true),
-            Some(_) => Ok(false),
-        }
-    }
-
-    fn wait(&self, submission: u64, timeout: Option<Duration>) -> Result<()> {
-        let Some(buffer) = self.find(submission)? else { return Ok(()) };
-        // Rounded up: less than a millisecond is not no time at all.
-        // (Metal takes some very large numbers for no time.)
-        const YEAR: u128 = 365 * 24 * 3600 * 1000;
-        let limit = timeout.map_or(YEAR, |timeout| timeout.as_nanos().div_ceil(1_000_000).min(YEAR)) as u64;
-        // The event wakes a thread in less than half the time that
-        // `waitUntilCompleted` takes.
-        if !self.event.waitUntilSignaledValue_timeoutMS(submission, limit) && timeout.is_some() {
-            return Err(Error::Timeout);
-        }
-        // Whether the work failed is known some microseconds later.
-        let signaled = Instant::now();
-        while !Self::is_finished(&buffer) {
-            if signaled.elapsed() > Self::SETTLING {
-                buffer.waitUntilCompleted();
-            }
-            std::thread::yield_now();
-        }
-        Self::outcome(&buffer)
-    }
-
-    fn can_follow(&self, other: &dyn QueueObject) -> bool {
-        other.as_any().is::<Self>()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// The submissions of a queue.
-#[derive(Default)]
-struct QueueState {
+#[derive(Default, Debug)]
+struct State {
+    /// The number of the batch that was begun last. Batches are counted from one.
     last: u64,
-    /// Those that are not known to be done, without gaps between the numbers.
-    running: VecDeque<(u64, Object<dyn MTLCommandBuffer>)>,
-    failures: Failures,
+    /// The batch with that number, if it was not given to the GPU yet.
+    open: Option<Batch>,
+    /// The batches that the GPU has and that nobody waited for, the oldest first.
+    committed: VecDeque<(u64, MTLCommandBuffer)>,
+    /// The first failure. What was computed after it can build on what is missing, so
+    /// everybody who waits is told.
+    failure: Option<Error>,
 }
 
-impl QueueState {
-    /// Lets go of command buffers that are done, and notes which of them failed.
-    fn forget_finished(&mut self) {
-        while let Some((number, buffer)) = self.running.front()
-            && MetalQueue::is_finished(buffer)
-        {
-            if let Err(error) = MetalQueue::outcome(buffer) {
-                self.failures.add(*number, error);
+impl State {
+    /// Gives the open batch to the GPU.
+    fn commit(&mut self) {
+        if let Some(batch) = self.open.take() {
+            batch.encoder.end_encoding();
+            batch.buffer.commit();
+            self.committed.push_back((self.last, batch.buffer));
+        }
+    }
+
+    /// Lets go of the oldest batches: those up to `number` after waiting for them,
+    /// and the ones after them that are over already.
+    fn settle(&mut self, number: u64) {
+        while let Some((batch, buffer)) = self.committed.front() {
+            if *batch <= number {
+                buffer.wait_until_completed();
+            } else if !buffer.is_over() {
+                break;
             }
-            self.running.pop_front();
+            if let Some(error) = buffer.failure() {
+                self.failure.get_or_insert(error);
+            }
+            self.committed.pop_front();
         }
     }
 }
 
-/// Work that waits for other queues, and is given to the device when all of them
-/// are there.
+/// The work of a device in its order.
 ///
-/// Metal can let the device itself wait for an event. But macOS ends work that has
-/// waited for five seconds, as if it had failed.
-struct WaitingWork {
-    buffer: Object<dyn MTLCommandBuffer>,
-    /// Events that are still to come.
-    left: AtomicUsize,
+/// Runs are collected in batches, which are command buffers. The GPU runs the
+/// batches one after the other, and the runs of each in their order.
+///
+/// A command buffer costs as much time as tens of thousands of invocations, so
+/// small runs share one. A batch goes to the GPU when the GPU has nothing else to
+/// do, when the batch is large, and when something waits for it. So small runs
+/// that come while the GPU is busy start later than they could: with the next run
+/// or wait after the GPU is free.
+#[derive(Debug)]
+pub struct Queue {
+    queue: MTLCommandQueue,
+    state: Mutex<State>,
 }
 
-// SAFETY: nothing is encoded any more, and one thread commits.
-unsafe impl Send for WaitingWork {}
-// SAFETY: as above.
-unsafe impl Sync for WaitingWork {}
+impl Queue {
+    /// A batch with as many invocations is worth a command buffer of its own.
+    const INVOCATIONS: u64 = 1 << 16;
 
-impl WaitingWork {
-    /// One of the events has come.
-    fn arrive(&self) {
-        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.buffer.commit();
+    /// The most runs of a batch, which bounds the memory that it takes.
+    const RUNS: usize = 256;
+
+    pub fn new(device: &MTLDevice) -> Result<Self> {
+        let queue = device.new_command_queue();
+        let queue = queue.ok_or_else(|| Error::Unavailable("Metal gives no queue for the device".to_owned()))?;
+        Ok(Self { queue, state: Mutex::default() })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a run of `invocations`: `encode` writes it with the encoder, and is
+    /// told the number of its batch.
+    pub fn run(
+        &self,
+        invocations: u64,
+        encode: impl FnOnce(&MTLComputeCommandEncoder, u64) -> Result<()>,
+    ) -> Result<()> {
+        let mut state = self.state();
+        state.settle(0);
+        if state.open.is_none() {
+            let failed = || Error::Unavailable("Metal gives no command buffer".to_owned());
+            let buffer = self.queue.command_buffer().ok_or_else(failed)?;
+            let encoder = buffer.compute_command_encoder().ok_or_else(failed)?;
+            state.last += 1;
+            state.open = Some(Batch { buffer, encoder, runs: 0, invocations: 0 });
+        }
+        let number = state.last;
+        let batch = state.open.as_mut().expect("opened above");
+        let encoded = encode(&batch.encoder, number);
+        batch.runs += 1;
+        batch.invocations = batch.invocations.saturating_add(invocations);
+        if batch.invocations >= Self::INVOCATIONS || batch.runs >= Self::RUNS || state.committed.is_empty() {
+            state.commit();
+        }
+        encoded
+    }
+
+    /// Gives the GPU a command buffer of its own, which `encode` writes, after all
+    /// runs that were added before, and is told its number.
+    pub fn submit(&self, encode: impl FnOnce(&MTLCommandBuffer, u64)) -> Result<()> {
+        let mut state = self.state();
+        state.commit();
+        state.settle(0);
+        let buffer = self.queue.command_buffer();
+        let buffer = buffer.ok_or_else(|| Error::Unavailable("Metal gives no command buffer".to_owned()))?;
+        state.last += 1;
+        let number = state.last;
+        encode(&buffer, number);
+        buffer.commit();
+        state.committed.push_back((number, buffer));
+        Ok(())
+    }
+
+    /// Waits for the batches up to the one whose number `used` holds, and then
+    /// runs `then` before any other work of the device goes on.
+    pub fn after<R>(&self, used: &AtomicU64, then: impl FnOnce() -> R) -> Result<R> {
+        let mut state = self.state();
+        let number = used.load(Ordering::Relaxed);
+        if number >= state.last {
+            state.commit();
+        }
+        state.settle(number);
+        match &state.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(then()),
+        }
+    }
+}
+
+impl Drop for Queue {
+    /// Ends the open batch, as Metal asks before an encoder is let go of. Nobody
+    /// can see what its runs would do: whatever could holds the queue, too.
+    fn drop(&mut self) {
+        if let Some(batch) = self.state().open.take() {
+            batch.encoder.end_encoding();
         }
     }
 }

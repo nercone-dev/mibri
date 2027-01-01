@@ -1,40 +1,19 @@
-# Mibri documentation
-
-These pages are for people who use Mibri. If you are new, read [kernels.md](kernels.md) first, then
-[buffers.md](buffers.md) and [commands.md](commands.md).
-
-**Computing**
+# Using Mibri
 
 | Page | Subject |
 |---|---|
-| [kernels.md](kernels.md) | Writing kernels: parameters, types, control flow, workgroups, structures, pointers |
-| [buffers.md](buffers.md) | Creating, reading and writing buffers, and how memory is managed |
-| [commands.md](commands.md) | Running kernels: commands, fences, reusable plans, several queues |
-| [algorithms.md](algorithms.md) | Reductions, running sums, sorting, matrix products, luma, run-length coding |
+| [kernels.md](kernels.md) | Writing kernels: parameters, types, arithmetic, control flow, functions, structures, constants, atomic operations |
+| [devices.md](devices.md) | Devices, buffers and pictures; the engines that run kernels; errors |
+| [precompiling.md](precompiling.md) | Compiling kernels together with your program |
+| [algorithms.md](algorithms.md) | Sums, scans, sorting, matrix products and more, ready to use |
+| [rendering.md](rendering.md) | Drawing triangles with shaders, and showing pictures in windows |
+| [platforms.md](platforms.md) | What each backend needs, what was tested, and where devices differ |
 
-**Rendering**
+The API reference (`cargo doc --open`) lists every type and function.
 
-| Page | Subject |
-|---|---|
-| [rendering.md](rendering.md) | Shaders, render passes, textures and windows |
+## The idea in short
 
-**Devices and speed**
-
-| Page | Subject |
-|---|---|
-| [devices.md](devices.md) | Choosing and opening a device, its options, engines, errors |
-| [precompiling.md](precompiling.md) | Compiling kernels together with the program, which is recommended |
-| [performance.md](performance.md) | Writing kernels that are fast everywhere, and measuring them |
-| [platforms.md](platforms.md) | What each backend needs, what was tested, and where backends differ |
-
-**Versions**
-
-| Page | Subject |
-|---|---|
-| [stability.md](stability.md) | What stays the same between versions, and what may change |
-
-The API reference is made by rustdoc: `cargo doc -p mibri --open`. How Mibri works inside is
-described in [`.docs/`](../.docs/architecture.md).
-
-`cargo test` compiles the examples of these pages, and runs them where the machine can. The
-exceptions are examples that need a window or a build script.
+- A **kernel** is a Rust function with `#[kernel]`. Calling it gives the kernel with its arguments.
+- A **device** runs the kernel once for each position of a **grid**: `device.run(kernel(...), size)`.
+- **Buffers** and **pictures** are memory of the device, which kernels read and write.
+- Work is done in the order in which it was asked for. Reading a buffer waits for it.

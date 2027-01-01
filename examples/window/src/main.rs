@@ -1,134 +1,140 @@
-//! A turning triangle in a window.
+//! Shows a turning triangle, for as long as the window is open.
 //!
 //! ```bash
-//! cargo run --release -p window
+//! cargo run --release -p mibri-window
 //! ```
 
 use mibri::prelude::*;
-use mibri::{Result, Surface};
-use std::sync::Arc;
+use mibri::render::{Renderer, State, Target};
+use mibri::{Surface, Uniform, Window};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use std::ptr::null_mut;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::window::{Window, WindowId};
+use winit::window::{WindowAttributes, WindowId};
 
-#[vertex]
-fn corner(angle: f32, aspect: f32) -> (Float4, Float3) {
-    let i = Vertex::index();
-    let turn = angle + i as f32 * 2.0943951;
-    let color = float3((i == 0) as u32 as f32, (i == 1) as u32 as f32, (i == 2) as u32 as f32);
-    (float4(turn.cos() * 0.8 / aspect, turn.sin() * 0.8, 0.0, 1.0), color)
+/// A corner of the triangle.
+#[derive(Clone, Copy, KernelType)]
+#[repr(C)]
+struct Corner {
+    /// Where it lies on the circle around the middle, in radians.
+    angle: f32,
+    color: Float3,
 }
 
-#[fragment]
-fn colored(#[input] color: Float3) -> Float4 {
-    color.extend(1.0)
+#[derive(Clone, Copy, KernelType)]
+#[repr(C)]
+struct View {
+    /// How far the triangle has turned, in radians.
+    angle: f32,
+    /// The width of the picture, where its height is 1.
+    aspect: f32,
 }
 
-struct Shown {
-    window: Arc<Window>,
-    surface: Surface,
-    /// Whether other windows cover all of it, or it is minimized.
-    is_hidden: bool,
+#[function]
+fn vertex(corner: Corner, view: View) -> (Float4, Float3) {
+    let turn = corner.angle + view.angle;
+    (Vector4::of(turn.cos() * 0.8 / view.aspect, turn.sin() * 0.8, 0.0, 1.0), corner.color)
 }
 
-struct Example {
+/// The light of the corners is mixed, and stored as screens take it (sRGB).
+#[function]
+fn fragment(color: Float3, _view: View) -> Float4 {
+    Vector4::of(Color::encode(color.x), Color::encode(color.y), Color::encode(color.z), 1.0)
+}
+
+/// The handles of a window, in the way that Mibri takes them.
+fn handles(window: &winit::window::Window) -> Option<Window> {
+    let pointer =
+        |pointer: Option<std::ptr::NonNull<std::ffi::c_void>>| pointer.map_or(null_mut(), |pointer| pointer.as_ptr());
+    let display = window.display_handle().ok()?.as_raw();
+    Some(match (window.window_handle().ok()?.as_raw(), display) {
+        (RawWindowHandle::AppKit(handle), _) => Window::AppKit { view: handle.ns_view.as_ptr() },
+        (RawWindowHandle::Wayland(handle), RawDisplayHandle::Wayland(display)) => {
+            Window::Wayland { display: display.display.as_ptr(), surface: handle.surface.as_ptr() }
+        }
+        (RawWindowHandle::Xlib(handle), RawDisplayHandle::Xlib(display)) => {
+            Window::Xlib { display: pointer(display.display), window: handle.window }
+        }
+        (RawWindowHandle::Xcb(handle), RawDisplayHandle::Xcb(display)) => {
+            Window::Xcb { connection: pointer(display.connection), window: handle.window.get() }
+        }
+        (RawWindowHandle::Win32(handle), _) => Window::Win32 {
+            instance: handle.hinstance.map_or(null_mut(), |instance| instance.get() as *mut _),
+            window: handle.hwnd.get() as *mut _,
+        },
+        _ => return None,
+    })
+}
+
+struct App {
     device: Device,
     start: Instant,
-    shown: Option<Shown>,
-    /// Frames until the example ends by itself.
-    frames: Option<u32>,
-    /// Why the example ended before anyone asked for it.
-    failure: Option<Box<dyn std::error::Error>>,
+    /// The surface goes before its window.
+    shown: Option<(Surface, winit::window::Window)>,
+    renderer: Renderer<Corner, Float3, Uniform<View>, Rgba8>,
+    corners: Buffer<Corner>,
+    target: Option<Target<Rgba8>>,
 }
 
-impl Example {
-    fn fail(&mut self, events: &ActiveEventLoop, error: impl Into<Box<dyn std::error::Error>>) {
-        self.failure.get_or_insert(error.into());
-        events.exit();
+impl App {
+    const BACKGROUND: Rgba8 = Rgba8::new(0x18, 0x18, 0x18, 255);
+
+    fn new(device: Device) -> mibri::Result<Self> {
+        let third = std::f32::consts::TAU / 3.0;
+        let corners = device.buffer_from(&[
+            Corner { angle: 0.0, color: Float3::new(1.0, 0.0, 0.0) },
+            Corner { angle: third, color: Float3::new(0.0, 1.0, 0.0) },
+            Corner { angle: 2.0 * third, color: Float3::new(0.0, 0.0, 1.0) },
+        ])?;
+        let renderer = Renderer::new(&device, vertex, fragment)?;
+        Ok(Self { device, start: Instant::now(), shown: None, renderer, corners, target: None })
     }
 
-    fn draw(&mut self) -> Result<()> {
-        let Some(Shown { window, surface, is_hidden }) = &mut self.shown else { return Ok(()) };
-        // Nobody would see it. When that changes there is an event, which asks for the next
-        // picture.
-        // (Whoever asks for a number of them wants an end, seen or not.)
-        if (*is_hidden && self.frames.is_none()) || surface.size().contains(&0) {
+    fn draw(&mut self) -> mibri::Result<()> {
+        let Some((surface, window)) = &mut self.shown else { return Ok(()) };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        // There may be none for a moment, as while the window changes its size.
-        if let Some(frame) = surface.frame()? {
-            let size = window.inner_size();
-            let aspect = size.width as f32 / size.height.max(1) as f32;
-            let angle = self.start.elapsed().as_secs_f32();
-            let mut commands = self.device.commands();
-            commands.render(&Targets::new(&frame.texture, Load::Clear([0.02, 0.02, 0.03, 1.0])), |pass| {
-                pass.draw(corner(angle, aspect), colored(), DrawState::default(), 0..3, 0..1)
-            })?;
-            commands.submit()?;
-            surface.present(frame)?;
-            if let Some(frames) = &mut self.frames {
-                *frames = frames.saturating_sub(1);
-            }
+        if self.target.as_ref().is_none_or(|target| target.color().size() != [size.width, size.height]) {
+            self.target = Some(Target::new(&Image::new(&self.device, size.width, size.height)?)?);
         }
+        let target = self.target.as_ref().expect("made above");
+        let view = View { angle: self.start.elapsed().as_secs_f32(), aspect: size.width as f32 / size.height as f32 };
+        target.clear(Self::BACKGROUND, 1.0)?;
+        self.renderer.draw(&self.corners, None, &Uniform(view), target, &State::default())?;
+        surface.show(target.color())?;
         window.request_redraw();
         Ok(())
     }
-
-    fn handle(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
-        let Some(shown) = &mut self.shown else { return Ok(()) };
-        match event {
-            WindowEvent::CloseRequested => events.exit(),
-            WindowEvent::Resized(size) => {
-                shown.window.request_redraw();
-                shown.surface.resize(size.width, size.height)?;
-            }
-            WindowEvent::Occluded(is_hidden) => {
-                shown.is_hidden = is_hidden;
-                shown.window.request_redraw();
-            }
-            WindowEvent::RedrawRequested => self.draw()?,
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
-impl ApplicationHandler for Example {
+impl ApplicationHandler for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
-        let attributes = Window::default_attributes().with_title("Mibri");
-        let window = match events.create_window(attributes) {
-            Ok(window) => Arc::new(window),
-            Err(error) => return self.fail(events, format!("no window: {error}")),
-        };
-        let size = window.inner_size();
-        match Surface::new(&self.device, window.clone(), size.width, size.height) {
-            Ok(surface) => self.shown = Some(Shown { window, surface, is_hidden: false }),
-            Err(error) => self.fail(events, format!("no surface: {error}")),
-        }
+        let window = events.create_window(WindowAttributes::default().with_title("Mibri")).expect("a window opens");
+        let handles = handles(&window).expect("Mibri knows this kind of window");
+        // SAFETY: the window lives beside the surface, which is dropped first.
+        let surface = unsafe { Surface::new(&self.device, handles, true) }.expect("a device reaches the window");
+        window.request_redraw();
+        self.shown = Some((surface, window));
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if let Err(error) = self.handle(events, event) {
-            self.fail(events, error);
-        }
-        if self.frames == Some(0) {
-            events.exit();
+        match event {
+            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::RedrawRequested => self.draw().expect("the frame is drawn"),
+            _ => {}
         }
     }
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = std::env::args().skip(1);
-    let device = match arguments.next().as_deref().map(BackendKind::from_name) {
-        Some(Some(backend)) => Device::with_backend(backend)?,
-        Some(None) => return Err("usage: window [backend] [frames]".into()),
-        None => Device::new()?,
-    };
-    println!("{:?}", device.info());
-    let frames = arguments.next().map(|frames| frames.parse()).transpose()?;
-    let mut example = Example { device, start: Instant::now(), shown: None, frames, failure: None };
-    EventLoop::new()?.run_app(&mut example)?;
-    example.failure.map_or(Ok(()), Err)
+fn main() -> mibri::Result<()> {
+    let device = Device::new()?;
+    println!("{}: {}", device.info().backend, device.info().name);
+    let mut app = App::new(device)?;
+    EventLoop::new().and_then(|events| events.run_app(&mut app)).expect("the window runs");
+    Ok(())
 }
