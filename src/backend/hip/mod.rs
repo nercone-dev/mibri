@@ -80,8 +80,7 @@ impl HIPBackend {
         static DRIVER: OnceLock<Result<Driver>> = OnceLock::new();
         let vendor = |library: &Library| -> Result<Box<dyn Vendor>> {
             // SAFETY: the types follow `hip_runtime_api.h`.
-            let (set_device, properties) =
-                unsafe { (library.function(c"hipSetDevice")?, library.function(c"hipGetDevicePropertiesR0600")?) };
+            let (set_device, properties) = unsafe { (library.function(c"hipSetDevice")?, library.function(c"hipGetDevicePropertiesR0600")?) };
             Ok(Box::new(Self { set_device, properties, compiler: Compiler::load(library)? }))
         };
         // SAFETY: the types follow `hip_runtime_api.h`.

@@ -50,14 +50,7 @@ impl CPUBackend {
     pub fn list() -> Vec<DeviceInfo> {
         let target = Target::processor();
         let name = format!("{} processor", std::env::consts::ARCH);
-        let info = DeviceInfo {
-            backend: BackendKind::CPU,
-            name,
-            index: 0,
-            memory: 0,
-            float64: target.float64,
-            atomic64: target.atomic64,
-        };
+        let info = DeviceInfo { backend: BackendKind::CPU, name, index: 0, memory: 0, float64: target.float64, atomic64: target.atomic64 };
         vec![info]
     }
 
@@ -137,8 +130,7 @@ impl Backend for CPUBackend {
         }
 
         let [width, height, depth] = size.map(u64::from);
-        let too_large =
-            || Error::Invalid(format!("a grid of {width} by {height} by {depth} has more than 2^64 invocations"));
+        let too_large = || Error::Invalid(format!("a grid of {width} by {height} by {depth} has more than 2^64 invocations"));
         let rows = height * depth;
         let invocations = width.checked_mul(rows).ok_or_else(too_large)?;
         let threads = self.shared.pool.threads() as u64;
@@ -148,8 +140,7 @@ impl Backend for CPUBackend {
             false => invocations.div_ceil(threads * Self::PIECES).clamp(1, width),
         };
         let pieces = width.div_ceil(piece);
-        let tasks =
-            usize::try_from(rows * pieces).map_err(|_| Error::Invalid("the grid has too many rows".to_owned()))?;
+        let tasks = usize::try_from(rows * pieces).map_err(|_| Error::Invalid("the grid has too many rows".to_owned()))?;
 
         let slots = arguments.slots.as_slice();
         let failure = Mutex::new(None);

@@ -139,15 +139,13 @@ impl Operations {
         // A scalar lies at the low end of an element of 64 bits.
         let place = |scalar: Scalar| if cfg!(target_endian = "big") { 8 - scalar.bytes() } else { 0 };
         let invocations = operands[0].1.len();
-        let inputs: Vec<Buffer<u64>> =
-            operands.iter().map(|(_, bits)| self.device.buffer_from(bits).expect("a buffer")).collect();
+        let inputs: Vec<Buffer<u64>> = operands.iter().map(|(_, bits)| self.device.buffer_from(bits).expect("a buffer")).collect();
         let out = self.device.buffer::<u64>(invocations * results).expect("a buffer");
         let kinds: Vec<Scalar> = operands.iter().map(|(scalar, _)| *scalar).collect();
         let invocation = Invocation::new::<Kernel>().constant(&name);
         let invocation = inputs.iter().fold(invocation, |invocation, input| invocation.read(input)).write(&out);
         let record = move |builder: &mut Builder| {
-            let buffers: Vec<u32> =
-                kinds.iter().map(|_| builder.parameter(Parameter::Buffer { stride: 8, writable: false })).collect();
+            let buffers: Vec<u32> = kinds.iter().map(|_| builder.parameter(Parameter::Buffer { stride: 8, writable: false })).collect();
             let out = builder.parameter(Parameter::Buffer { stride: 8, writable: true });
             let id = builder.compute(Operation::Id(Axis::X));
             let mut loaded = Vec::new();
@@ -155,8 +153,7 @@ impl Operations {
                 // Buffers hold no `bool`: it is made of a byte.
                 loaded.push(match kind {
                     Scalar::Bool => {
-                        let (byte, zero) =
-                            (builder.load(buffer, id, place(Scalar::U8), Scalar::U8), builder.constant(Scalar::U8, 0));
+                        let (byte, zero) = (builder.load(buffer, id, place(Scalar::U8), Scalar::U8), builder.constant(Scalar::U8, 0));
                         builder.binary(BinaryOp::Ne, byte, zero)
                     }
                     _ => builder.load(buffer, id, place(*kind), *kind),
@@ -215,28 +212,13 @@ impl Operations {
 struct Differences(Vec<String>);
 
 impl Differences {
-    fn compare(
-        &mut self,
-        operations: &Operations,
-        scalar: Scalar,
-        got: u64,
-        expected: u64,
-        what: impl FnOnce() -> String,
-    ) {
+    fn compare(&mut self, operations: &Operations, scalar: Scalar, got: u64, expected: u64, what: impl FnOnce() -> String) {
         self.compare_loosely(operations, scalar, 0, got, expected, what);
     }
 
     /// As `compare`, for a result that may be `tolerance` units of the last place
     /// away.
-    fn compare_loosely(
-        &mut self,
-        operations: &Operations,
-        scalar: Scalar,
-        tolerance: u64,
-        got: u64,
-        expected: u64,
-        what: impl FnOnce() -> String,
-    ) {
+    fn compare_loosely(&mut self, operations: &Operations, scalar: Scalar, tolerance: u64, got: u64, expected: u64, what: impl FnOnce() -> String) {
         if got.abs_diff(expected) > tolerance && !operations.is_open(scalar, got, expected) {
             self.0.push(format!("{}: {got:#x}, not {expected:#x}", what()));
         }
@@ -271,9 +253,7 @@ fn operations_on_loaded_operands() {
                 continue;
             }
             let name = format!("{op:?} of a {}", scalar.name());
-            let got = operations.run(name.clone(), &[(scalar, samples.clone())], 1, move |builder, loaded| {
-                vec![builder.unary(op, loaded[0])]
-            });
+            let got = operations.run(name.clone(), &[(scalar, samples.clone())], 1, move |builder, loaded| vec![builder.unary(op, loaded[0])]);
             let tolerance = operations.tolerance(Some(op), None, scalar);
             for (a, got) in samples.iter().zip(got) {
                 let expected = Arithmetic::unary(op, scalar, *a).expect("checked above");
@@ -287,8 +267,7 @@ fn operations_on_loaded_operands() {
             }
             let name = format!("{op:?} of two {}", scalar.name());
             let operands = [(scalar, a.clone()), (scalar, b.clone())];
-            let got = operations
-                .run(name.clone(), &operands, 1, move |builder, loaded| vec![builder.binary(op, loaded[0], loaded[1])]);
+            let got = operations.run(name.clone(), &operands, 1, move |builder, loaded| vec![builder.binary(op, loaded[0], loaded[1])]);
             let (to, tolerance) = (result(op, scalar), operations.tolerance(None, Some(op), scalar));
             for ((a, b), got) in a.iter().zip(&b).zip(got) {
                 if operations.is_beyond(op, scalar, *b) {
@@ -316,28 +295,15 @@ fn operations_with_a_known_operand() {
             }
             let (to, tolerance) = (result(op, scalar), operations.tolerance(None, Some(op), scalar));
             for known_first in [true, false] {
-                let name = format!(
-                    "{op:?} of two {}, the {} known",
-                    scalar.name(),
-                    if known_first { "first" } else { "second" }
-                );
+                let name = format!("{op:?} of two {}, the {} known", scalar.name(), if known_first { "first" } else { "second" });
                 let known = samples.clone();
-                let got = operations.run(
-                    name.clone(),
-                    &[(scalar, samples.clone())],
-                    samples.len(),
-                    move |builder, loaded| {
-                        let compute = |known: &u64| {
-                            let known = builder.constant(scalar, *known);
-                            if known_first {
-                                builder.binary(op, known, loaded[0])
-                            } else {
-                                builder.binary(op, loaded[0], known)
-                            }
-                        };
-                        known.iter().map(compute).collect()
-                    },
-                );
+                let got = operations.run(name.clone(), &[(scalar, samples.clone())], samples.len(), move |builder, loaded| {
+                    let compute = |known: &u64| {
+                        let known = builder.constant(scalar, *known);
+                        if known_first { builder.binary(op, known, loaded[0]) } else { builder.binary(op, loaded[0], known) }
+                    };
+                    known.iter().map(compute).collect()
+                });
                 let (loaded, known) = pairs(&samples, &samples);
                 for ((loaded, known), got) in loaded.iter().zip(&known).zip(got) {
                     let (a, b) = if known_first { (known, loaded) } else { (loaded, known) };
@@ -363,9 +329,8 @@ fn conversions() {
         let targets: Vec<Scalar> = operations.scalars().into_iter().filter(|to| *to != Scalar::Bool).collect();
         let name = format!("a {} as", from.name());
         let to = targets.clone();
-        let got = operations.run(name.clone(), &[(from, samples.clone())], targets.len(), move |builder, loaded| {
-            to.iter().map(|to| builder.cast(loaded[0], *to)).collect()
-        });
+        let got = operations
+            .run(name.clone(), &[(from, samples.clone())], targets.len(), move |builder, loaded| to.iter().map(|to| builder.cast(loaded[0], *to)).collect());
         for ((a, to), got) in samples.iter().flat_map(|a| targets.iter().map(move |to| (a, to))).zip(got) {
             let expected = Arithmetic::cast(from, *to, *a).expect("no conversion to bool");
             differences.compare(&operations, *to, got, expected, || format!("{name} {} of {a:#x}", to.name()));
@@ -377,9 +342,8 @@ fn conversions() {
         }
         let name = format!("the bits of a {} as", from.name());
         let to = targets.clone();
-        let got = operations.run(name.clone(), &[(from, samples.clone())], targets.len(), move |builder, loaded| {
-            to.iter().map(|to| builder.bitcast(loaded[0], *to)).collect()
-        });
+        let got = operations
+            .run(name.clone(), &[(from, samples.clone())], targets.len(), move |builder, loaded| to.iter().map(|to| builder.bitcast(loaded[0], *to)).collect());
         for ((a, to), got) in samples.iter().flat_map(|a| targets.iter().map(move |to| (a, to))).zip(got) {
             assert_eq!(got, *a, "{name} {}", to.name());
         }
@@ -399,8 +363,7 @@ fn operations_on_operands_that_were_larger() {
             let (wide, small) = (*wide, *small);
             let samples = operations.samples(wide);
             let cut = |a: &u64| Arithmetic::cast(wide, small, *a).expect("an integer");
-            let unary: Vec<UnaryOp> =
-                UNARY.into_iter().filter(|op| Arithmetic::unary(*op, small, 0).is_some()).collect();
+            let unary: Vec<UnaryOp> = UNARY.into_iter().filter(|op| Arithmetic::unary(*op, small, 0).is_some()).collect();
             let name = format!("of a {} that was a {}", small.name(), wide.name());
             let ops = unary.clone();
             let got = operations.run(name.clone(), &[(wide, samples.clone())], unary.len(), move |builder, loaded| {
@@ -414,22 +377,13 @@ fn operations_on_operands_that_were_larger() {
 
             let (a, b) = pairs(&samples, &samples);
             let name = format!("of two {} that were {}", small.name(), wide.name());
-            let got = operations.run(
-                name.clone(),
-                &[(wide, a.clone()), (wide, b.clone())],
-                BINARY.len(),
-                move |builder, loaded| {
-                    let (a, b) = (builder.cast(loaded[0], small), builder.cast(loaded[1], small));
-                    BINARY.iter().map(|op| builder.binary(*op, a, b)).collect()
-                },
-            );
-            for (((a, b), op), got) in
-                a.iter().zip(&b).flat_map(|pair| BINARY.iter().map(move |op| (pair, op))).zip(got)
-            {
+            let got = operations.run(name.clone(), &[(wide, a.clone()), (wide, b.clone())], BINARY.len(), move |builder, loaded| {
+                let (a, b) = (builder.cast(loaded[0], small), builder.cast(loaded[1], small));
+                BINARY.iter().map(|op| builder.binary(*op, a, b)).collect()
+            });
+            for (((a, b), op), got) in a.iter().zip(&b).flat_map(|pair| BINARY.iter().map(move |op| (pair, op))).zip(got) {
                 let expected = Arithmetic::binary(*op, small, cut(a), cut(b)).expect("integers have every operation");
-                differences.compare(&operations, result(*op, small), got, expected, || {
-                    format!("{op:?} {name}: {a:#x} and {b:#x}")
-                });
+                differences.compare(&operations, result(*op, small), got, expected, || format!("{op:?} {name}: {a:#x} and {b:#x}"));
             }
         }
     }
@@ -447,10 +401,8 @@ fn operations_on_operands_that_were_smaller() {
         for small in integers.iter().filter(|small| small.bytes() < wide.bytes()) {
             let (wide, small) = (*wide, *small);
             let samples = operations.samples(small);
-            let widened: Vec<u64> =
-                samples.iter().map(|a| Arithmetic::cast(small, wide, *a).expect("an integer")).collect();
-            let unary: Vec<UnaryOp> =
-                UNARY.into_iter().filter(|op| Arithmetic::unary(*op, wide, 0).is_some()).collect();
+            let widened: Vec<u64> = samples.iter().map(|a| Arithmetic::cast(small, wide, *a).expect("an integer")).collect();
+            let unary: Vec<UnaryOp> = UNARY.into_iter().filter(|op| Arithmetic::unary(*op, wide, 0).is_some()).collect();
             let name = format!("of a {} that was a {}", wide.name(), small.name());
             let ops = unary.clone();
             let got = operations.run(name.clone(), &[(small, samples.clone())], unary.len(), move |builder, loaded| {
@@ -464,39 +416,29 @@ fn operations_on_operands_that_were_smaller() {
 
             let (a, b) = pairs(&samples, &samples);
             let name = format!("of two {} that were {}", wide.name(), small.name());
-            let got = operations.run(
-                name.clone(),
-                &[(small, a.clone()), (small, b.clone())],
-                BINARY.len(),
-                move |builder, loaded| {
-                    let (a, b) = (builder.cast(loaded[0], wide), builder.cast(loaded[1], wide));
-                    BINARY.iter().map(|op| builder.binary(*op, a, b)).collect()
-                },
-            );
+            let got = operations.run(name.clone(), &[(small, a.clone()), (small, b.clone())], BINARY.len(), move |builder, loaded| {
+                let (a, b) = (builder.cast(loaded[0], wide), builder.cast(loaded[1], wide));
+                BINARY.iter().map(|op| builder.binary(*op, a, b)).collect()
+            });
             let widen = |a: &u64| Arithmetic::cast(small, wide, *a).expect("an integer");
-            for (((a, b), op), got) in
-                a.iter().zip(&b).flat_map(|pair| BINARY.iter().map(move |op| (pair, op))).zip(got)
-            {
+            for (((a, b), op), got) in a.iter().zip(&b).flat_map(|pair| BINARY.iter().map(move |op| (pair, op))).zip(got) {
                 let (a, b) = (widen(a), widen(b));
                 let expected = Arithmetic::binary(*op, wide, a, b).expect("integers have every operation");
-                differences.compare(&operations, result(*op, wide), got, expected, || {
-                    format!("{op:?} {name}: {a:#x} and {b:#x}")
-                });
+                differences.compare(&operations, result(*op, wide), got, expected, || format!("{op:?} {name}: {a:#x} and {b:#x}"));
             }
 
             // A dividend that is known, over a divisor that is known to be small.
             for op in [BinaryOp::Div, BinaryOp::Rem] {
                 let name = format!("{op:?} of a known {} by one that was a {}", wide.name(), small.name());
                 let known = widened.clone();
-                let got =
-                    operations.run(name.clone(), &[(small, samples.clone())], widened.len(), move |builder, loaded| {
-                        let divisor = builder.cast(loaded[0], wide);
-                        let divide = |known: &u64| {
-                            let known = builder.constant(wide, *known);
-                            builder.binary(op, known, divisor)
-                        };
-                        known.iter().map(divide).collect()
-                    });
+                let got = operations.run(name.clone(), &[(small, samples.clone())], widened.len(), move |builder, loaded| {
+                    let divisor = builder.cast(loaded[0], wide);
+                    let divide = |known: &u64| {
+                        let known = builder.constant(wide, *known);
+                        builder.binary(op, known, divisor)
+                    };
+                    known.iter().map(divide).collect()
+                });
                 let (divisors, dividends) = pairs(&widened, &widened);
                 for ((b, a), got) in divisors.iter().zip(&dividends).zip(got) {
                     let expected = Arithmetic::binary(op, wide, *a, *b).expect("integers have every operation");
@@ -521,9 +463,7 @@ fn select_chooses_between_values_of_every_type() {
         let b: Vec<u64> = (0..2 * count).map(|number| samples[(number / 2 + 7) % count]).collect();
         let name = format!("select of two {}", scalar.name());
         let operands = [(Scalar::Bool, conditions.clone()), (scalar, a.clone()), (scalar, b.clone())];
-        let got = operations.run(name.clone(), &operands, 1, move |builder, loaded| {
-            vec![builder.select(loaded[0], loaded[1], loaded[2])]
-        });
+        let got = operations.run(name.clone(), &operands, 1, move |builder, loaded| vec![builder.select(loaded[0], loaded[1], loaded[2])]);
         for (number, got) in got.into_iter().enumerate() {
             // The bits are moved, also those of a NaN.
             let expected = if conditions[number] != 0 { a[number] } else { b[number] };
@@ -563,14 +503,10 @@ fn operations_on_small_integers_follow_each_other() {
             };
             chains.iter().map(chain).collect()
         });
-        for (((a, b), (first, second)), got) in
-            a.iter().zip(&b).flat_map(|pair| chains.iter().map(move |chain| (pair, chain))).zip(got)
-        {
+        for (((a, b), (first, second)), got) in a.iter().zip(&b).flat_map(|pair| chains.iter().map(move |chain| (pair, chain))).zip(got) {
             let between = Arithmetic::binary(*first, scalar, *a, *b).expect("integers have every operation");
             let expected = Arithmetic::binary(*second, scalar, between, *b).expect("integers have every operation");
-            differences.compare(&operations, result(*second, scalar), got, expected, || {
-                format!("{second:?} after {first:?} {name}: {a:#x} and {b:#x}")
-            });
+            differences.compare(&operations, result(*second, scalar), got, expected, || format!("{second:?} after {first:?} {name}: {a:#x} and {b:#x}"));
         }
     }
     differences.finish();
@@ -586,10 +522,8 @@ fn quotients_by_known_numbers_are_numbers_like_all_others() {
     let again = [BinaryOp::Rem, BinaryOp::Div, BinaryOp::Eq, BinaryOp::Lt, BinaryOp::Mul];
     for scalar in operations.scalars().into_iter().filter(|scalar| scalar.is_integer()) {
         let samples = operations.samples(scalar);
-        let known =
-            [1, 2, 7, 10, u64::MAX, 1 << (scalar.bits() - 1), scalar.mask() >> 1].map(|number| number & scalar.mask());
-        let cases: Vec<(u64, BinaryOp)> =
-            known.iter().flat_map(|known| again.iter().map(move |op| (*known, *op))).collect();
+        let known = [1, 2, 7, 10, u64::MAX, 1 << (scalar.bits() - 1), scalar.mask() >> 1].map(|number| number & scalar.mask());
+        let cases: Vec<(u64, BinaryOp)> = known.iter().flat_map(|known| again.iter().map(move |op| (*known, *op))).collect();
         let name = format!("of a known {} and its quotient of", scalar.name());
         let recorded = cases.clone();
         let got = operations.run(name.clone(), &[(scalar, samples.clone())], cases.len(), move |builder, loaded| {
@@ -603,9 +537,7 @@ fn quotients_by_known_numbers_are_numbers_like_all_others() {
         for ((a, (known, op)), got) in samples.iter().flat_map(|a| cases.iter().map(move |case| (a, case))).zip(got) {
             let quotient = Arithmetic::binary(BinaryOp::Div, scalar, *a, *known).expect("integers are divided");
             let expected = Arithmetic::binary(*op, scalar, *known, quotient).expect("integers have every operation");
-            differences.compare(&operations, result(*op, scalar), got, expected, || {
-                format!("{op:?} {name} {a:#x}: {known:#x}")
-            });
+            differences.compare(&operations, result(*op, scalar), got, expected, || format!("{op:?} {name} {a:#x}: {known:#x}"));
         }
     }
     differences.finish();

@@ -30,8 +30,7 @@ fn blur(source: &Image<f32>, target: &mut Image<f32>) {
 #[kernel]
 fn resize(source: &Image<Rgba8>, target: &mut Image<Rgba8>) {
     let id = Grid::id();
-    let scale =
-        Vector2::of(source.width() as f32 / target.width() as f32, source.height() as f32 / target.height() as f32);
+    let scale = Vector2::of(source.width() as f32 / target.width() as f32, source.height() as f32 / target.height() as f32);
     let place = Vector2::of((id.x as f32 + 0.5) * scale.x, (id.y as f32 + 0.5) * scale.y);
     target.set(id.x, id.y, Color::to_bytes(source.sample(place) * (1.0f32 / 255.0)));
 }

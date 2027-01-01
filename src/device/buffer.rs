@@ -22,13 +22,7 @@ pub struct Buffer<T> {
 
 impl<T> Clone for Buffer<T> {
     fn clone(&self) -> Self {
-        Self {
-            device: self.device.clone(),
-            memory: self.memory.clone(),
-            offset: self.offset,
-            length: self.length,
-            marker: PhantomData,
-        }
+        Self { device: self.device.clone(), memory: self.memory.clone(), offset: self.offset, length: self.length, marker: PhantomData }
     }
 }
 
@@ -85,11 +79,7 @@ impl<T: KernelType> Buffer<T> {
             Bound::Excluded(end) => *end,
             Bound::Unbounded => self.length,
         };
-        assert!(
-            start <= end && end <= self.length,
-            "the range {start}..{end} is outside of a buffer of {}",
-            self.length
-        );
+        assert!(start <= end && end <= self.length, "the range {start}..{end} is outside of a buffer of {}", self.length);
         let offset = self.offset + start as u64 * Layout::stride::<T>() as u64;
         Self { offset, length: end - start, ..self.clone() }
     }
@@ -103,8 +93,7 @@ impl<T: KernelType> Buffer<T> {
     /// Whether the two buffers share elements. An empty one shares none.
     pub fn overlaps<U>(&self, other: &Buffer<U>) -> bool {
         let end = |buffer: u64, length: usize, size: usize| buffer + length as u64 * size as u64;
-        let (ends, other_ends) =
-            (end(self.offset, self.length, size_of::<T>()), end(other.offset, other.length, size_of::<U>()));
+        let (ends, other_ends) = (end(self.offset, self.length, size_of::<T>()), end(other.offset, other.length, size_of::<U>()));
         let empty = self.length == 0 || other.length == 0;
         !empty && Arc::ptr_eq(&self.memory, &other.memory) && self.offset < other_ends && other.offset < ends
     }
@@ -159,8 +148,7 @@ impl<T: KernelType> Buffer<T> {
         assert!(elements.len() == self.length, "{} elements are read into {}", self.length, elements.len());
         // SAFETY: a `KernelType` has no padding and takes every pattern of bits,
         // so its memory can be written as bytes.
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(elements.as_mut_ptr().cast::<u8>(), size_of_val(elements)) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(elements.as_mut_ptr().cast::<u8>(), size_of_val(elements)) };
         self.memory.read(self.offset, bytes)
     }
 

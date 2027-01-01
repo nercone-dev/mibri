@@ -72,15 +72,7 @@ impl Queue {
     pub fn new(driver: &'static Driver, device: c_int, memory: u64) -> Result<Self> {
         let context = driver.vendor.context(driver, device)?;
         // (What fails from here on is given back by `drop`.)
-        let mut queue = Self {
-            driver,
-            device,
-            context,
-            stream: null_mut(),
-            staging: null_mut(),
-            kept: memory / 8,
-            state: Mutex::default(),
-        };
+        let mut queue = Self { driver, device, context, stream: null_mut(), staging: null_mut(), kept: memory / 8, state: Mutex::default() };
         queue.enter()?;
         let (mut stream, mut staging) = (null_mut(), null_mut());
         // SAFETY: each writes one pointer; zero stands for no flags.
@@ -258,8 +250,7 @@ impl Queue {
             for part in parts.chunks_mut(Self::PART) {
                 let from = self.stage(state, part.len())?;
                 // SAFETY: as in `write`.
-                let code =
-                    unsafe { (self.driver.functions.copy_to_host)(from.cast(), address, part.len(), self.stream) };
+                let code = unsafe { (self.driver.functions.copy_to_host)(from.cast(), address, part.len(), self.stream) };
                 self.check(code, "copying from the device")?;
                 address += part.len() as u64;
                 staged.push((from, part));
@@ -280,13 +271,7 @@ impl Queue {
     /// The function is one of a module that is loaded and takes one parameter, which
     /// `parameter` points to. What the kernel reaches with it is held until this
     /// returns.
-    pub unsafe fn launch(
-        &self,
-        function: *mut c_void,
-        blocks: [c_uint; 3],
-        block: [c_uint; 3],
-        parameter: *const c_void,
-    ) -> Result<()> {
+    pub unsafe fn launch(&self, function: *mut c_void, blocks: [c_uint; 3], block: [c_uint; 3], parameter: *const c_void) -> Result<()> {
         let mut parameters = [parameter.cast_mut()];
         // SAFETY: as the caller says. The driver copies the parameter.
         let code = unsafe {

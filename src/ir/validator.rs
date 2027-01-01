@@ -1,7 +1,4 @@
-use super::{
-    Access, Arithmetic, Axis, BinaryOp, Block, Kernel, Operation, Parameter, Scalar, Shape, Statement, Target, UnaryOp,
-    Value,
-};
+use super::{Access, Arithmetic, Axis, BinaryOp, Block, Kernel, Operation, Parameter, Scalar, Shape, Statement, Target, UnaryOp, Value};
 use crate::error::{Error, Result};
 
 /// Checks that a kernel means something, and that a target can run it.
@@ -25,27 +22,19 @@ impl<'a> Validator<'a> {
     pub const DEPTH: u32 = 128;
 
     pub fn check(kernel: &'a Kernel, target: &'a Target) -> Result<()> {
-        let buffers =
-            kernel.parameters.iter().filter(|parameter| matches!(parameter, Parameter::Buffer { .. })).count();
+        let buffers = kernel.parameters.iter().filter(|parameter| matches!(parameter, Parameter::Buffer { .. })).count();
         if buffers as u64 > target.buffers as u64 {
-            return Self::fail(format!(
-                "the kernel takes {buffers} buffers, and the device at most {}",
-                target.buffers
-            ));
+            return Self::fail(format!("the kernel takes {buffers} buffers, and the device at most {}", target.buffers));
         }
         let arrays: u64 = kernel.arrays.iter().map(|(scalar, length)| scalar.bytes() as u64 * *length as u64).sum();
         if arrays > target.arrays as u64 {
-            return Self::fail(format!(
-                "the arrays of the kernel take {arrays} bytes, and the device has {}",
-                target.arrays
-            ));
+            return Self::fail(format!("the arrays of the kernel take {arrays} bytes, and the device has {}", target.arrays));
         }
         if kernel.arrays.iter().any(|(scalar, length)| *scalar == Scalar::Bool || *length == 0) {
             return Self::fail("an array has numbers, and at least one".to_owned());
         }
         let count = kernel.types.len();
-        let mut validator =
-            Self { kernel, target, visible: vec![false; count], defined: vec![false; count], loops: 0, depth: 0 };
+        let mut validator = Self { kernel, target, visible: vec![false; count], defined: vec![false; count], loops: 0, depth: 0 };
         validator.block(&kernel.body)
     }
 
@@ -148,9 +137,7 @@ impl<'a> Validator<'a> {
                 self.visible[counter.index()] = false;
                 Ok(())
             }
-            Statement::Break | Statement::Continue if self.loops == 0 => {
-                Self::fail("`break` and `continue` stand in loops".to_owned())
-            }
+            Statement::Break | Statement::Continue if self.loops == 0 => Self::fail("`break` and `continue` stand in loops".to_owned()),
             Statement::Break | Statement::Continue | Statement::Return => Ok(()),
         }
     }
@@ -175,19 +162,10 @@ impl<'a> Validator<'a> {
                 Self::fail(format!("parameter {} is a buffer that the kernel only reads", access.buffer))
             }
             Some(Parameter::Buffer { stride, .. }) if access.offset as u64 + scalar.bytes() as u64 > *stride as u64 => {
-                Self::fail(format!(
-                    "an element of parameter {} has no {} at {}",
-                    access.buffer,
-                    scalar.name(),
-                    access.offset
-                ))
+                Self::fail(format!("an element of parameter {} has no {} at {}", access.buffer, scalar.name(), access.offset))
             }
             Some(Parameter::Buffer { stride, .. }) if !(access.offset | *stride).is_multiple_of(scalar.bytes()) => {
-                Self::fail(format!(
-                    "a {} of parameter {} does not lie at a multiple of its size",
-                    scalar.name(),
-                    access.buffer
-                ))
+                Self::fail(format!("a {} of parameter {} does not lie at a multiple of its size", scalar.name(), access.buffer))
             }
             Some(Parameter::Buffer { .. }) if scalar == Scalar::Bool => Self::fail("buffers hold no bool".to_owned()),
             Some(Parameter::Buffer { .. }) => Ok(()),
@@ -197,8 +175,7 @@ impl<'a> Validator<'a> {
 
     /// Checks an operation, and gives the type of its value.
     fn operation(&self, operation: &Operation) -> Result<Scalar> {
-        let unsuitable =
-            |what: &str, scalar: Scalar| Self::fail(format!("{what} does not exist for {}", scalar.name()));
+        let unsuitable = |what: &str, scalar: Scalar| Self::fail(format!("{what} does not exist for {}", scalar.name()));
         match *operation {
             Operation::Constant(scalar, bits) if bits & !scalar.mask() != 0 => {
                 return Self::fail(format!("a constant has more bits than a {}", scalar.name()));
@@ -230,9 +207,7 @@ impl<'a> Validator<'a> {
                     UnaryOp::Neg => scalar != Scalar::Bool,
                     UnaryOp::Not => !scalar.is_float(),
                     UnaryOp::Abs => scalar.is_signed() || scalar.is_float(),
-                    UnaryOp::Sqrt | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::RoundEven => {
-                        scalar.is_float()
-                    }
+                    UnaryOp::Sqrt | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::RoundEven => scalar.is_float(),
                     UnaryOp::CountOnes | UnaryOp::LeadingZeros | UnaryOp::TrailingZeros => scalar.is_integer(),
                 };
                 if !exists {
@@ -243,9 +218,7 @@ impl<'a> Validator<'a> {
                 let scalar = self.scalar(a)?;
                 self.expect(b, scalar)?;
                 let exists = match op {
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Min | BinaryOp::Max => {
-                        scalar != Scalar::Bool
-                    }
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Min | BinaryOp::Max => scalar != Scalar::Bool,
                     BinaryOp::Lt | BinaryOp::Le => scalar != Scalar::Bool,
                     BinaryOp::Rem | BinaryOp::Shl | BinaryOp::Shr => scalar.is_integer(),
                     BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => !scalar.is_float(),

@@ -606,22 +606,10 @@ impl<const WINDOWS: bool> X86_64<WINDOWS> {
 impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
     // `rsi`, which a function may change where Windows is not, and then those
     // that it saves: `rbx`, `rbp`, `r12` to `r15`.
-    const INTEGERS: &'static [Register] =
-        &[Register(6), Register(3), Register(5), Register(12), Register(13), Register(14), Register(15)];
+    const INTEGERS: &'static [Register] = &[Register(6), Register(3), Register(5), Register(12), Register(13), Register(14), Register(15)];
     // Windows lets a function change the registers up to 5 only.
-    const FLOATS: &'static [Register] = &[
-        Register(5),
-        Register(6),
-        Register(7),
-        Register(8),
-        Register(9),
-        Register(10),
-        Register(11),
-        Register(12),
-        Register(13),
-        Register(14),
-        Register(15),
-    ];
+    const FLOATS: &'static [Register] =
+        &[Register(5), Register(6), Register(7), Register(8), Register(9), Register(10), Register(11), Register(12), Register(13), Register(14), Register(15)];
     const INTEGER_SCRATCH: [Register; 4] = [Register(8), Register(9), Register(10), Register(11)];
     const FLOAT_SCRATCH: [Register; 3] = [Register(2), Register(3), Register(4)];
 
@@ -642,9 +630,7 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
         let floats = frame.floats.iter().filter(|register| WINDOWS && register.0 >= 6);
         let mut offset = Self::INPUTS;
         let mut saved = Vec::new();
-        for (register, float) in
-            integers.map(|register| (register, false)).chain(floats.map(|register| (*register, true)))
-        {
+        for (register, float) in integers.map(|register| (register, false)).chain(floats.map(|register| (*register, true))) {
             saved.push((register, float, offset));
             offset += if float { 16 } else { 8 };
         }
@@ -653,16 +639,7 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
         // The stack pointer is 8 bytes off a multiple of 16 when a function
         // starts, and at one from here on.
         let bytes = first + frame.array_bytes + 8;
-        let mut machine = Self {
-            code: Vec::new(),
-            labels: Vec::new(),
-            jumps: Vec::new(),
-            broken: false,
-            bytes,
-            slots: offset,
-            arrays,
-            saved,
-        };
+        let mut machine = Self { code: Vec::new(), labels: Vec::new(), jumps: Vec::new(), broken: false, bytes, slots: offset, arrays, saved };
         machine.enter(first, frame.array_bytes);
         machine
     }
@@ -774,8 +751,7 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
                 UnaryOp::Neg | UnaryOp::Abs => {
                     // The sign is the highest bit.
                     let sign = 1u64 << (scalar.bits() - 1);
-                    let (bits, combine) =
-                        if op == UnaryOp::Neg { (sign, Opcode::XORPS) } else { (sign - 1, Opcode::ANDPS) };
+                    let (bits, combine) = if op == UnaryOp::Neg { (sign, Opcode::XORPS) } else { (sign - 1, Opcode::ANDPS) };
                     self.constant(scalar, Self::FLOAT, bits);
                     self.copy(scalar, to, a);
                     self.two(combine, false, to, Self::FLOAT);
@@ -908,16 +884,7 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
                 self.set(Self::condition(op, scalar), to);
             }
         }
-        if matches!(
-            op,
-            BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Rem
-                | BinaryOp::Shl
-                | BinaryOp::Shr
-        ) {
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Shl | BinaryOp::Shr) {
             self.wrap(scalar, to);
         }
     }
@@ -968,8 +935,7 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
                 self.land(small);
             }
             (true, false) if scalar == Scalar::U64 => {
-                let (double, compare) =
-                    (Self::double(from), Opcode::UCOMIS | if from == Scalar::F64 { Opcode::SHORT } else { 0 });
+                let (double, compare) = (Self::double(from), Opcode::UCOMIS | if from == Scalar::F64 { Opcode::SHORT } else { 0 });
                 // Below 2^63 the number is converted as it is, and from there on
                 // as what is above 2^63: the first gives the least integer then,
                 // which has just the bit that the second lacks.
@@ -1056,20 +1022,12 @@ impl<const WINDOWS: bool> Machine for X86_64<WINDOWS> {
 
     fn load_element(&mut self, scalar: Scalar, to: Register, array: u32, index: Register) {
         let (offset, shift) = (self.arrays[array as usize] as i32, scalar.bytes().trailing_zeros());
-        self.access(
-            Self::transfer(scalar, true),
-            to,
-            Address { base: Self::STACK, index: Some((index, shift)), offset },
-        );
+        self.access(Self::transfer(scalar, true), to, Address { base: Self::STACK, index: Some((index, shift)), offset });
     }
 
     fn store_element(&mut self, scalar: Scalar, array: u32, index: Register, value: Register) {
         let (offset, shift) = (self.arrays[array as usize] as i32, scalar.bytes().trailing_zeros());
-        self.access(
-            Self::transfer(scalar, false),
-            value,
-            Address { base: Self::STACK, index: Some((index, shift)), offset },
-        );
+        self.access(Self::transfer(scalar, false), value, Address { base: Self::STACK, index: Some((index, shift)), offset });
     }
 
     fn atomic(&mut self, op: AtomicOp, scalar: Scalar, to: Register, address: Register, value: Register) {
@@ -1143,16 +1101,14 @@ mod tests {
     /// a frame of more than a page.
     fn kernel() -> Kernel {
         let mut kernel = Builder::record(|| {
-            let buffer =
-                |writable| Builder::with(|builder| builder.parameter(Parameter::Buffer { stride: 8, writable }));
+            let buffer = |writable| Builder::with(|builder| builder.parameter(Parameter::Buffer { stride: 8, writable }));
             let (x, out) = (buffer(false), buffer(true));
             let array = Builder::with(|builder| builder.array(Scalar::U64, 1000));
             let compute = |operation| Builder::with(|builder| builder.compute(operation));
             let constant = |scalar, bits| Builder::with(|builder| builder.constant(scalar, bits));
             let binary = |op, a, b| Builder::with(|builder| builder.binary(op, a, b));
             let cast = |a, to| Builder::with(|builder| builder.cast(a, to));
-            let (i, y, z) =
-                (compute(Operation::Id(Axis::X)), compute(Operation::Id(Axis::Y)), compute(Operation::Id(Axis::Z)));
+            let (i, y, z) = (compute(Operation::Id(Axis::X)), compute(Operation::Id(Axis::Y)), compute(Operation::Id(Axis::Z)));
             let rows = binary(BinaryOp::Mul, binary(BinaryOp::Add, y, z), constant(Scalar::U32, 1000));
             let place = binary(BinaryOp::Add, rows, i);
             let wide = cast(place, Scalar::U64);
@@ -1184,16 +1140,7 @@ mod tests {
     fn arguments() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
         let mut x: Vec<u64> = (0..MANY as u64).map(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
         let mut out = vec![0u64; 3000];
-        let slots = vec![
-            INVOCATIONS as u64 | 2 << 32,
-            2,
-            0,
-            0,
-            x.as_mut_ptr() as u64,
-            MANY as u64,
-            out.as_mut_ptr() as u64,
-            3000,
-        ];
+        let slots = vec![INVOCATIONS as u64 | 2 << 32, 2, 0, 0, x.as_mut_ptr() as u64, MANY as u64, out.as_mut_ptr() as u64, 3000];
         (slots, x, out)
     }
 

@@ -66,17 +66,14 @@ impl Writer<'_> {
 
     /// The argument of a parameter that is a value: the low bits of its slot.
     pub(super) fn parameter(&mut self, parameter: u32, scalar: Scalar) -> Result<u32> {
-        let (Some(Parameter::Value(_)), Some(slot)) =
-            (self.kernel.parameters.get(parameter as usize), self.slots.get(parameter as usize).copied())
-        else {
+        let (Some(Parameter::Value(_)), Some(slot)) = (self.kernel.parameters.get(parameter as usize), self.slots.get(parameter as usize).copied()) else {
             return Self::refuse("a parameter is no value");
         };
         let (bits, ty) = (self.slot(slot), self.scalar(scalar));
         let narrow = self.scalar(scalar.unsigned());
         Ok(match scalar {
             Scalar::Bool => {
-                let (wide, one, zero) =
-                    (self.scalar(Scalar::U64), self.constant(Scalar::U64, 1), self.constant(Scalar::U64, 0));
+                let (wide, one, zero) = (self.scalar(Scalar::U64), self.constant(Scalar::U64, 1), self.constant(Scalar::U64, 0));
                 let bit = self.result(Op::BitwiseAnd, wide, &[bits, one]);
                 self.result(Op::INotEqual, ty, &[bit, zero])
             }
@@ -196,9 +193,7 @@ impl Writer<'_> {
 
     /// A pointer to an element of an array, and the type of the element.
     fn element(&mut self, array: Array, index: Value, checked: bool) -> Result<(u32, u32)> {
-        let (Some(variable), Some((scalar, _))) =
-            (self.arrays.get(array.0 as usize).copied(), self.kernel.arrays.get(array.0 as usize))
-        else {
+        let (Some(variable), Some((scalar, _))) = (self.arrays.get(array.0 as usize).copied(), self.kernel.arrays.get(array.0 as usize)) else {
             return Self::refuse("an array does not exist");
         };
         if checked {

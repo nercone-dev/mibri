@@ -63,8 +63,7 @@ impl IdleMemory {
         let start = usize::try_from(offset).ok();
         let range = start.and_then(|start| Some(start..start.checked_add(count)?));
         let part = range.and_then(|range| bytes.get_mut(range));
-        let part =
-            part.ok_or_else(|| Error::Invalid(format!("{count} bytes at {offset} are outside of the memory")))?;
+        let part = part.ok_or_else(|| Error::Invalid(format!("{count} bytes at {offset} are outside of the memory")))?;
         copy(part);
         Ok(())
     }

@@ -102,8 +102,7 @@ impl Canvas {
     /// middle lies inside, or on a left edge, or on a level edge at the top.
     fn fragment(&self, triangle: &[Vertex; 3], state: &State, x: u32, y: u32) -> Option<Fragment> {
         let mut corners = triangle.map(|vertex| self.place(vertex.position));
-        let cross =
-            |a: [i128; 2], b: [i128; 2], c: [i128; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let cross = |a: [i128; 2], b: [i128; 2], c: [i128; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         let area = cross(corners[0], corners[1], corners[2]);
         // On a screen whose rows go down, a positive area is clockwise.
         let front = (area > 0) == (state.front == Winding::Clockwise);
@@ -130,11 +129,7 @@ impl Canvas {
         let over: Vec<f64> = (0..3).map(|corner| flat[corner] / triangle[corner].position.w as f64).collect();
         let sum: f64 = over.iter().sum();
         let depth = (0..3).map(|corner| over[corner] * triangle[corner].position.z as f64).sum::<f64>();
-        (0.0..=1.0).contains(&depth).then(|| Fragment {
-            flat,
-            weights: [over[0] / sum, over[1] / sum, over[2] / sum],
-            depth,
-        })
+        (0.0..=1.0).contains(&depth).then(|| Fragment { flat, weights: [over[0] / sum, over[1] / sum, over[2] / sum], depth })
     }
 
     /// Draws triangles in their order. `color` gives the colour of a fragment.
@@ -143,10 +138,7 @@ impl Canvas {
             // No pixel beyond the corners is covered.
             let places = triangle.map(|vertex| self.place(vertex.position));
             let reach = |axis: usize| {
-                let (low, high) = (
-                    places.map(|place| place[axis]).into_iter().min(),
-                    places.map(|place| place[axis]).into_iter().max(),
-                );
+                let (low, high) = (places.map(|place| place[axis]).into_iter().min(), places.map(|place| place[axis]).into_iter().max());
                 let (low, high) = (low.expect("three corners") / 256 - 1, high.expect("three corners") / 256 + 1);
                 low.clamp(0, self.size[axis] as i128) as u32..high.clamp(0, self.size[axis] as i128) as u32
             };
@@ -226,8 +218,7 @@ fn close(drawn: &[Float4], expected: &[Float4], size: [u32; 2], tolerance: f32) 
     assert_eq!(drawn.len(), expected.len());
     for (pixel, (drawn, expected)) in drawn.iter().zip(expected).enumerate() {
         let (x, y) = (pixel as u32 % size[0], pixel as u32 / size[0]);
-        let differs =
-            drawn.to_array().iter().zip(expected.to_array()).any(|(a, b)| (a - b).abs() > tolerance || a.is_nan());
+        let differs = drawn.to_array().iter().zip(expected.to_array()).any(|(a, b)| (a - b).abs() > tolerance || a.is_nan());
         assert!(!differs, "the pixel at {x}, {y} is {drawn:?}, not {expected:?}");
     }
 }
@@ -240,19 +231,11 @@ fn triangle(size: [u32; 2], places: [[f64; 2]; 3], mark: [u32; 4]) -> [Vertex; 3
 /// A place whose column and row are whole steps of 1/256 of a pixel, from
 /// `-margin` to `size + margin`.
 fn random_place(random: &mut Random, size: [u32; 2], margin: u32) -> [f64; 2] {
-    let along = |random: &mut Random, size: u32| {
-        random.below(((size + 2 * margin) * 256) as usize) as f64 / 256.0 - margin as f64
-    };
+    let along = |random: &mut Random, size: u32| random.below(((size + 2 * margin) * 256) as usize) as f64 / 256.0 - margin as f64;
     [along(random, size[0]), along(random, size[1])]
 }
 
-const ADD: State = State {
-    cull: Cull::None,
-    front: Winding::CounterClockwise,
-    blend: Blend::Add,
-    depth_test: false,
-    depth_write: false,
-};
+const ADD: State = State { cull: Cull::None, front: Winding::CounterClockwise, blend: Blend::Add, depth_test: false, depth_write: false };
 
 #[test]
 fn a_triangle_covers_the_pixels_whose_middle_lies_inside() -> Result<()> {
@@ -268,9 +251,7 @@ fn a_triangle_covers_the_pixels_whose_middle_lies_inside() -> Result<()> {
             let mut places = [0; 3].map(|_| random_place(&mut random, size, 20));
             if number % 3 == 1 {
                 let near = random_place(&mut random, size, 0);
-                places = [0; 3].map(|_| {
-                    [near[0] + random.below(1024) as f64 / 256.0, near[1] + random.below(1024) as f64 / 256.0]
-                });
+                places = [0; 3].map(|_| [near[0] + random.below(1024) as f64 / 256.0, near[1] + random.below(1024) as f64 / 256.0]);
             }
             if number % 5 == 2 {
                 places[0] = last[0];
@@ -301,19 +282,11 @@ fn pixels_on_the_left_and_the_upper_edge_belong_to_a_triangle() -> Result<()> {
     let upper = |x: u32, y: u32| rectangle(x, y) && (x - 3) * 5 + (y - 2) * 7 < 35;
     let lower = |x: u32, y: u32| rectangle(x, y) && (x - 3) * 5 + (y - 2) * 7 > 35;
     let both = [[corners[0], corners[1], corners[3]], [corners[1], corners[2], corners[3]]];
-    for (places, inside) in
-        [(&both[..], &rectangle as &dyn Fn(u32, u32) -> bool), (&both[..1], &upper), (&both[1..], &lower)]
-    {
+    for (places, inside) in [(&both[..], &rectangle as &dyn Fn(u32, u32) -> bool), (&both[..1], &upper), (&both[1..], &lower)] {
         for turned in [false, true] {
-            let triangles: Vec<_> = places
-                .iter()
-                .map(|places| {
-                    triangle(size, if turned { [places[2], places[1], places[0]] } else { *places }, [8, 0, 0, 0])
-                })
-                .collect();
-            let expected: Vec<Float4> = (0..16 * 12)
-                .map(|pixel| Float4::new(inside(pixel % 16, pixel / 16) as u32 as f32, 0.0, 0.0, 0.0))
-                .collect();
+            let triangles: Vec<_> =
+                places.iter().map(|places| triangle(size, if turned { [places[2], places[1], places[0]] } else { *places }, [8, 0, 0, 0])).collect();
+            let expected: Vec<Float4> = (0..16 * 12).map(|pixel| Float4::new(inside(pixel % 16, pixel / 16) as u32 as f32, 0.0, 0.0, 0.0)).collect();
             same(&drawn(&mut renderer, &device, size, &triangles, &ADD, false)?.0, &expected, size);
         }
     }
@@ -322,18 +295,11 @@ fn pixels_on_the_left_and_the_upper_edge_belong_to_a_triangle() -> Result<()> {
 
 /// The triangles of a net of `columns` by `rows` squares, each cut along one of
 /// its diagonals, with corners at `place(column, row)`.
-fn net(
-    size: [u32; 2],
-    columns: u32,
-    rows: u32,
-    place: impl Fn(u32, u32) -> [f64; 2],
-    mark: [u32; 4],
-) -> Vec<[Vertex; 3]> {
+fn net(size: [u32; 2], columns: u32, rows: u32, place: impl Fn(u32, u32) -> [f64; 2], mark: [u32; 4]) -> Vec<[Vertex; 3]> {
     let mut triangles = Vec::new();
     for row in 0..rows {
         for column in 0..columns {
-            let corners =
-                [place(column, row), place(column + 1, row), place(column + 1, row + 1), place(column, row + 1)];
+            let corners = [place(column, row), place(column + 1, row), place(column + 1, row + 1), place(column, row + 1)];
             let halves = match (column + row) % 2 {
                 0 => [[corners[0], corners[1], corners[2]], [corners[0], corners[2], corners[3]]],
                 _ => [[corners[1], corners[2], corners[3]], [corners[1], corners[3], corners[0]]],
@@ -390,8 +356,7 @@ fn a_pixel_on_an_edge_that_two_triangles_share_is_drawn_once() -> Result<()> {
         let angle = (step % 64) as f64 / 64.0 * std::f64::consts::TAU;
         [(37.5 + 300.0 * angle.cos()).round(), (20.5 + 300.0 * angle.sin()).round()]
     };
-    let fan: Vec<_> =
-        (0..64).map(|step| triangle(size, [[37.5, 20.5], around(step), around(step + 1)], [8, 0, 0, 0])).collect();
+    let fan: Vec<_> = (0..64).map(|step| triangle(size, [[37.5, 20.5], around(step), around(step + 1)], [8, 0, 0, 0])).collect();
     same(&drawn(&mut renderer, &device, size, &fan, &ADD, false)?.0, &once, size);
     Ok(())
 }
@@ -475,12 +440,7 @@ fn nearer_triangles_hide_farther_ones_in_any_order() -> Result<()> {
     let depths = depths.expect("it has depths");
     let mut cuts = 0;
     for pixel in 0..colors.len() {
-        assert!(
-            (depths[pixel] - expected[pixel]).abs() < 1e-5,
-            "the depth at {pixel} is {}, not {}",
-            depths[pixel],
-            expected[pixel]
-        );
+        assert!((depths[pixel] - expected[pixel]).abs() < 1e-5, "the depth at {pixel} is {}, not {}", depths[pixel], expected[pixel]);
         cuts += (colors[pixel] != canvas.colors()[pixel]) as u32;
     }
     assert!(cuts < 8, "{cuts} pixels have the colour of another triangle");
@@ -500,13 +460,9 @@ fn depths_are_tested_and_written_as_the_state_says() -> Result<()> {
     let size = [16, 16];
     let layer = |depth: f64, mark: [u32; 4]| -> Vec<[Vertex; 3]> {
         let whole = net(size, 1, 1, |column, row| [column as f64 * 16.0, row as f64 * 16.0], mark);
-        whole
-            .into_iter()
-            .map(|triangle| triangle.map(|vertex| Vertex::at(size, 0.0, 0.0, depth, 1.0).marked(mark).moved(vertex)))
-            .collect()
+        whole.into_iter().map(|triangle| triangle.map(|vertex| Vertex::at(size, 0.0, 0.0, depth, 1.0).marked(mark).moved(vertex))).collect()
     };
-    let color =
-        |mark: [u32; 4]| vec![Float4::new(mark[0] as f32, mark[1] as f32, mark[2] as f32, mark[3] as f32) * 0.125; 256];
+    let color = |mark: [u32; 4]| vec![Float4::new(mark[0] as f32, mark[1] as f32, mark[2] as f32, mark[3] as f32) * 0.125; 256];
     let (red, green, blue) = ([8, 0, 0, 8], [0, 8, 0, 8], [0, 0, 8, 8]);
     let default = State::default();
 
@@ -517,33 +473,23 @@ fn depths_are_tested_and_written_as_the_state_says() -> Result<()> {
     same(&depths.expect("it has depths"), &[0.5; 256], size);
 
     // Nearer over farther, and farther not over nearer.
-    let (colors, _) = drawn(
-        &mut renderer,
-        &device,
-        size,
-        &[layer(0.5, red), layer(0.25, green), layer(0.75, blue)].concat(),
-        &default,
-        true,
-    )?;
+    let (colors, _) = drawn(&mut renderer, &device, size, &[layer(0.5, red), layer(0.25, green), layer(0.75, blue)].concat(), &default, true)?;
     same(&colors, &color(green), size);
 
     // Without the test the last one is drawn, and its depth is written.
     let untested = State { depth_test: false, ..default };
-    let (colors, depths) =
-        drawn(&mut renderer, &device, size, &[layer(0.25, red), layer(0.75, blue)].concat(), &untested, true)?;
+    let (colors, depths) = drawn(&mut renderer, &device, size, &[layer(0.25, red), layer(0.75, blue)].concat(), &untested, true)?;
     same(&colors, &color(blue), size);
     same(&depths.expect("it has depths"), &[0.75; 256], size);
 
     // Without writing, the depths stay what they were.
     let unwritten = State { depth_write: false, ..default };
-    let (colors, depths) =
-        drawn(&mut renderer, &device, size, &[layer(0.5, red), layer(0.75, blue)].concat(), &unwritten, true)?;
+    let (colors, depths) = drawn(&mut renderer, &device, size, &[layer(0.5, red), layer(0.75, blue)].concat(), &unwritten, true)?;
     same(&colors, &color(blue), size);
     same(&depths.expect("it has depths"), &[1.0; 256], size);
 
     // Without depths nothing is tested.
-    let (colors, _) =
-        drawn(&mut renderer, &device, size, &[layer(0.25, red), layer(0.75, blue)].concat(), &default, false)?;
+    let (colors, _) = drawn(&mut renderer, &device, size, &[layer(0.25, red), layer(0.75, blue)].concat(), &default, false)?;
     same(&colors, &color(blue), size);
     Ok(())
 }
@@ -600,10 +546,7 @@ fn floats_are_mixed_in_perspective_and_other_numbers_are_those_of_the_first_vert
 
     // In the plane of the screen the colours would be others.
     let level = |triangle: &[Vertex; 3], fragment: &Fragment| -> [f32; 4] {
-        std::array::from_fn(|part| {
-            (0..3).map(|corner| fragment.flat[corner] * triangle[corner].shade.to_array()[part] as f64).sum::<f64>()
-                as f32
-        })
+        std::array::from_fn(|part| (0..3).map(|corner| fragment.flat[corner] * triangle[corner].shade.to_array()[part] as f64).sum::<f64>() as f32)
     };
     let mut wrong = Canvas::new(size, false);
     wrong.draw(&triangles, &State::default(), level);
@@ -625,13 +568,11 @@ fn what_lies_nearer_than_0_or_farther_than_1_is_cut_off() -> Result<()> {
     let size = [16, 8];
     // The depth grows from the left to the right: 0 at 4.25 pixels, 1 at 12.25.
     let depth = |x: f64| (x - 4.25) / 8.0;
-    let corners = [[0.0, 0.0], [16.0, 0.0], [16.0, 8.0], [0.0, 8.0]]
-        .map(|[x, y]| Vertex::at(size, x, y, depth(x), 1.0).marked([8, 8, 8, 8]));
+    let corners = [[0.0, 0.0], [16.0, 0.0], [16.0, 8.0], [0.0, 8.0]].map(|[x, y]| Vertex::at(size, x, y, depth(x), 1.0).marked([8, 8, 8, 8]));
     let slope = [[corners[0], corners[1], corners[2]], [corners[0], corners[2], corners[3]]];
     for depths in [false, true] {
         let (colors, _) = drawn(&mut renderer, &device, size, &slope, &State::default(), depths)?;
-        let expected: Vec<Float4> =
-            (0..16 * 8).map(|pixel| Float4::splat(if (4..12).contains(&(pixel % 16)) { 1.0 } else { 0.0 })).collect();
+        let expected: Vec<Float4> = (0..16 * 8).map(|pixel| Float4::splat(if (4..12).contains(&(pixel % 16)) { 1.0 } else { 0.0 })).collect();
         same(&colors, &expected, size);
     }
     Ok(())
@@ -655,11 +596,7 @@ impl Eye {
 
     fn vertex(&self, point: [f64; 3]) -> Vertex {
         let position = self.clip(point).map(|part| part as f32);
-        Vertex {
-            position: Float4::new(position[0], position[1], position[2], position[3]),
-            shade: Float4::splat(0.0),
-            mark: UInt4::splat(8),
-        }
+        Vertex { position: Float4::new(position[0], position[1], position[2], position[3]), shade: Float4::splat(0.0), mark: UInt4::splat(8) }
     }
 
     /// The depth of a triangle at the middle of a pixel that it covers, as far as
@@ -674,17 +611,11 @@ impl Eye {
             let place = [(x * 0.5 + w * 0.5) * self.size[0] as f64, (w * 0.5 - y * 0.5) * self.size[1] as f64, w];
             depths[corner] = if w > 0.0 { z / w } else { z };
             match w > 0.0 {
-                true => [
-                    (place[0] / w * 256.0).round_ties_even() / 256.0,
-                    (place[1] / w * 256.0).round_ties_even() / 256.0,
-                    1.0,
-                ],
+                true => [(place[0] / w * 256.0).round_ties_even() / 256.0, (place[1] / w * 256.0).round_ties_even() / 256.0, 1.0],
                 false => place,
             }
         });
-        let cross = |a: [f64; 3], b: [f64; 3]| {
-            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-        };
+        let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let lines = [cross(corners[1], corners[2]), cross(corners[2], corners[0]), cross(corners[0], corners[1])];
         let volume = (0..3).map(|part| corners[0][part] * lines[0][part]).sum::<f64>();
         let middle = [x as f64 + 0.5, y as f64 + 0.5, 1.0];
@@ -694,8 +625,7 @@ impl Eye {
         let distances = [0, 1, 2].map(|edge| weights[edge] * volume.abs() / lines[edge][0].hypot(lines[edge][1]));
         let depth = (0..3).map(|corner| weights[corner] * depths[corner]).sum::<f64>();
         let inside = distances.iter().all(|distance| *distance > 0.0);
-        let sure =
-            distances.iter().all(|distance| distance.abs() > 0.05) && depth.abs() > 1e-3 && (depth - 1.0).abs() > 1e-3;
+        let sure = distances.iter().all(|distance| distance.abs() > 0.05) && depth.abs() > 1e-3 && (depth - 1.0).abs() > 1e-3;
         if !inside && distances.iter().any(|distance| *distance < -0.05) {
             return Some(None);
         }
@@ -728,10 +658,7 @@ fn triangles_that_reach_behind_the_eye_are_drawn_where_they_are_in_front() -> Re
             }
         }
     }
-    assert!(
-        behind > 50 && checked > 500_000 && covered > 20_000,
-        "{behind} triangles, {checked} pixels, {covered} covered"
-    );
+    assert!(behind > 50 && checked > 500_000 && covered > 20_000, "{behind} triangles, {checked} pixels, {covered} covered");
     assert!(worst < 1e-5, "depths are off by {worst}");
     Ok(())
 }
@@ -748,8 +675,7 @@ fn a_floor_under_the_eye_has_neither_gaps_nor_pixels_that_are_drawn_twice() -> R
     let mut triangles = Vec::new();
     for row in 0..rows {
         for column in 0..columns {
-            let corners =
-                [corner(column, row), corner(column + 1, row), corner(column + 1, row + 1), corner(column, row + 1)];
+            let corners = [corner(column, row), corner(column + 1, row), corner(column + 1, row + 1), corner(column, row + 1)];
             triangles.push([corners[0], corners[1], corners[2]].map(|point| eye.vertex(point)));
             triangles.push([corners[0], corners[2], corners[3]].map(|point| eye.vertex(point)));
         }
@@ -764,10 +690,7 @@ fn a_floor_under_the_eye_has_neither_gaps_nor_pixels_that_are_drawn_twice() -> R
         let (across, ahead) = (ray[0] * distance, distance);
         let (last_across, last_ahead) = (corner(columns, 0)[0], corner(0, rows)[2]);
         let within = |value: f64, low: f64, high: f64, slack: f64| value > low + slack && value < high - slack;
-        if ray[1] < 0.0
-            && within(across, corner(0, 0)[0], last_across, 0.05)
-            && within(ahead, eye.near, eye.far.min(last_ahead), 0.05)
-        {
+        if ray[1] < 0.0 && within(across, corner(0, 0)[0], last_across, 0.05) && within(ahead, eye.near, eye.far.min(last_ahead), 0.05) {
             assert_eq!(color.x, 1.0, "the floor at {x}, {y}");
             floor += 1;
         } else if ray[1] > 0.0 {
@@ -813,13 +736,7 @@ fn tens_of_thousands_of_triangles_are_drawn_in_their_order() -> Result<()> {
     let mut vertices = vec![triangles[0][0]; order.len()];
     order.iter().zip(triangles.as_flattened()).for_each(|(place, vertex)| vertices[*place as usize] = *vertex);
     let color = Image::<Float4>::new(&device, size[0], size[1])?;
-    renderer.draw(
-        &device.buffer_from(&vertices)?,
-        Some(&device.buffer_from(&order)?),
-        &(),
-        &Target::new(&color)?,
-        &OVER,
-    )?;
+    renderer.draw(&device.buffer_from(&vertices)?, Some(&device.buffer_from(&order)?), &(), &Target::new(&color)?, &OVER)?;
     same(&color.read()?, &canvas.colors(), size);
     Ok(())
 }
@@ -836,9 +753,7 @@ fn the_size_of_tiles_and_the_room_of_lists_change_nothing() -> Result<()> {
     }
     let mut canvas = Canvas::new(size, false);
     canvas.draw(&triangles, &OVER, Canvas::flat);
-    for (tile, limit) in
-        [(16, 1 << 24), (1, 1 << 24), (7, 1 << 24), (64, 1 << 24), (1000, 1 << 24), (16, 5000), (16, 0), (3, 100)]
-    {
+    for (tile, limit) in [(16, 1 << 24), (1, 1 << 24), (7, 1 << 24), (64, 1 << 24), (1000, 1 << 24), (16, 5000), (16, 0), (3, 100)] {
         let mut renderer = Smooth::<Float4>::new(&device, carry, flat)?;
         (renderer.tile, renderer.limit) = (tile, limit);
         same(&drawn(&mut renderer, &device, size, &triangles, &OVER, false)?.0, &canvas.colors(), size);
@@ -870,10 +785,7 @@ fn triangles_of_any_size_and_shape_are_drawn_or_harmless() -> Result<()> {
     // Smaller than a pixel: around the middle of one, and between middles.
     let mut one = none.clone();
     one[7 * 33 + 20] = Float4::new(1.0, 0.0, 0.0, 0.0);
-    let around = [
-        triangle(size, [[20.5, 7.25], [20.75, 7.75], [20.25, 7.75]], red),
-        triangle(size, [[5.0, 5.0], [5.25, 5.0], [5.0, 5.25]], red),
-    ];
+    let around = [triangle(size, [[20.5, 7.25], [20.75, 7.75], [20.25, 7.75]], red), triangle(size, [[5.0, 5.0], [5.25, 5.0], [5.0, 5.25]], red)];
     same(&drawn(&mut renderer, &device, size, &around, &ADD, false)?.0, &one, size);
     // The least triangle that there is, with its upper left corner on a middle.
     let least = [triangle(size, [[20.5, 7.5], [20.5 + 1.0 / 256.0, 7.5], [20.5, 7.5 + 1.0 / 256.0]], red)];
@@ -881,31 +793,14 @@ fn triangles_of_any_size_and_shape_are_drawn_or_harmless() -> Result<()> {
 
     // Without an area, and with corners that are no places: nothing is drawn, and
     // the triangle after them is.
-    let nowhere = |x: f32, w: f32| {
-        Vertex::at(size, 3.0, 3.0, 0.5, 1.0)
-            .marked(red)
-            .moved(Vertex { position: Float4::new(x, 0.3, 0.5, w), ..least[0][0] })
-    };
+    let nowhere = |x: f32, w: f32| Vertex::at(size, 3.0, 3.0, 0.5, 1.0).marked(red).moved(Vertex { position: Float4::new(x, 0.3, 0.5, w), ..least[0][0] });
     let mut odd = vec![
         triangle(size, [[1.0, 1.0], [9.0, 9.0], [17.0, 17.0]], red),
         triangle(size, [[4.0, 4.0], [4.0, 4.0], [20.0, 9.0]], red),
         triangle(size, [[4.0, 4.0], [4.0, 4.0], [4.0, 4.0]], red),
     ];
-    for (x, w) in [
-        (f32::NAN, 1.0),
-        (0.5, f32::NAN),
-        (f32::INFINITY, 1.0),
-        (0.5, f32::INFINITY),
-        (0.5, 0.0),
-        (0.0, 0.0),
-        (1e38, 1e-38),
-        (-1e38, -1e-38),
-    ] {
-        odd.push([
-            nowhere(x, w),
-            Vertex::at(size, 30.0, 2.0, 0.5, 1.0).marked(red),
-            Vertex::at(size, 2.0, 19.0, 0.5, 1.0).marked(red),
-        ]);
+    for (x, w) in [(f32::NAN, 1.0), (0.5, f32::NAN), (f32::INFINITY, 1.0), (0.5, f32::INFINITY), (0.5, 0.0), (0.0, 0.0), (1e38, 1e-38), (-1e38, -1e-38)] {
+        odd.push([nowhere(x, w), Vertex::at(size, 30.0, 2.0, 0.5, 1.0).marked(red), Vertex::at(size, 2.0, 19.0, 0.5, 1.0).marked(red)]);
         odd.push([nowhere(x, w), nowhere(x, w), Vertex::at(size, 2.0, 19.0, 0.5, 1.0).marked(red)]);
         odd.push([nowhere(x, w); 3]);
     }
@@ -931,16 +826,8 @@ fn pictures_of_one_pixel_and_of_many_are_drawn_into() -> Result<()> {
     for size in [[5003, 37], [29, 4501], [1900, 1300]] {
         let (width, height) = (size[0] as f64, size[1] as f64);
         let triangles = [
-            triangle(
-                size,
-                [[width * 0.1, height * 0.2], [width * 0.9, height * 0.4], [width * 0.3, height * 0.95]],
-                [8, 0, 0, 0],
-            ),
-            triangle(
-                size,
-                [[width - 0.5, height - 0.5], [width + 7.0, height - 9.0], [width - 9.0, height + 7.0]],
-                [8, 0, 0, 0],
-            ),
+            triangle(size, [[width * 0.1, height * 0.2], [width * 0.9, height * 0.4], [width * 0.3, height * 0.95]], [8, 0, 0, 0]),
+            triangle(size, [[width - 0.5, height - 0.5], [width + 7.0, height - 9.0], [width - 9.0, height + 7.0]], [8, 0, 0, 0]),
             triangle(size, [[-3.0, -3.0], [width * 0.5, 2.0], [2.0, height * 0.5]], [8, 0, 0, 0]),
         ];
         let mut canvas = Canvas::new(size, false);
@@ -972,13 +859,7 @@ fn what_cannot_be_drawn_is_an_error_and_nothing_to_draw_is_none() -> Result<()> 
     renderer.tile = 16;
     // Vertices of another device.
     let other = Devices::reference();
-    assert!(invalid(renderer.draw(
-        &other.buffer_from(&[Vertex::at(size, 0.0, 0.0, 0.5, 1.0); 3])?,
-        None,
-        &(),
-        &target,
-        &ADD
-    )));
+    assert!(invalid(renderer.draw(&other.buffer_from(&[Vertex::at(size, 0.0, 0.0, 0.5, 1.0); 3])?, None, &(), &target, &ADD)));
     same(&color.read()?, &[Float4::splat(0.0); 256], size);
 
     // Nothing to draw, and nothing to draw into.
@@ -1004,8 +885,7 @@ fn indices_that_name_no_vertex_give_triangles_that_are_not_drawn() -> Result<()>
     let target = Target::new(&color)?;
     // More vertices than the draw that is tested has: what is left of them in
     // the renderer is no vertex of that draw.
-    let many: Vec<Vertex> =
-        (0..300).flat_map(|_| triangle(size, [[0.0, 0.0], [48.0, 0.0], [0.0, 48.0]], [1, 0, 0, 0])).collect();
+    let many: Vec<Vertex> = (0..300).flat_map(|_| triangle(size, [[0.0, 0.0], [48.0, 0.0], [0.0, 48.0]], [1, 0, 0, 0])).collect();
     renderer.draw(&device.buffer_from(&many)?, None, &(), &target, &State::default())?;
     target.clear(Float4::splat(0.0), 1.0)?;
 
@@ -1029,8 +909,7 @@ struct Camera {
 #[function]
 fn project(vertex: Vertex, bindings: (Camera, Plane<Rgba8>)) -> (Float4, Carried) {
     let (camera, _) = bindings;
-    let (x, y) =
-        (vertex.position.x * camera.scale.x + camera.offset.x, vertex.position.y * camera.scale.y + camera.offset.y);
+    let (x, y) = (vertex.position.x * camera.scale.x + camera.offset.x, vertex.position.y * camera.scale.y + camera.offset.y);
     (Vector4::of(x, y, vertex.position.z, vertex.position.w), Carried { shade: vertex.shade, mark: vertex.mark })
 }
 
@@ -1057,9 +936,7 @@ type Textured<P> = Renderer<Vertex, Carried, (Uniform<Camera>, Image<Rgba8>), P>
 
 /// A picture whose pixels are all different.
 fn pattern(width: u32, height: u32) -> Vec<Rgba8> {
-    (0..width * height)
-        .map(|pixel| Rgba8::new((pixel % width * 7) as u8, (pixel / width * 11) as u8, (pixel * 31 % 251) as u8, 255))
-        .collect()
+    (0..width * height).map(|pixel| Rgba8::new((pixel % width * 7) as u8, (pixel / width * 11) as u8, (pixel * 31 % 251) as u8, 255)).collect()
 }
 
 #[test]
@@ -1071,8 +948,7 @@ fn shaders_are_given_pictures_and_values() -> Result<()> {
     let picture = Image::from_pixels(&device, 24, 16, &pixels)?;
     // The whole picture: each corner names its own corner of the other one.
     let corners = [[0.0, 0.0], [24.0, 0.0], [24.0, 16.0], [0.0, 16.0]];
-    let corners =
-        corners.map(|[x, y]| Vertex::at(size, x, y, 0.5, 1.0).shaded([x as f32 / 24.0, y as f32 / 16.0, 0.0, 0.0]));
+    let corners = corners.map(|[x, y]| Vertex::at(size, x, y, 0.5, 1.0).shaded([x as f32 / 24.0, y as f32 / 16.0, 0.0, 0.0]));
     let vertices = device.buffer_from(&corners)?;
     let indices = device.buffer_from(&[0u32, 1, 2, 0, 2, 3])?;
     let color = Image::<Rgba8>::new(&device, 24, 16)?;
@@ -1101,9 +977,7 @@ fn shaders_are_given_pictures_and_values() -> Result<()> {
     // Another picture of another size.
     let small = Image::from_pixels(&device, 2, 1, &[Rgba8::new(255, 0, 0, 255), Rgba8::new(0, 0, 255, 255)])?;
     renderer.draw(&vertices, Some(&indices), &(Uniform(plain), small), &target, &State::default())?;
-    let expected: Vec<Rgba8> = (0..24 * 16)
-        .map(|pixel| if pixel % 24 < 12 { Rgba8::new(255, 0, 0, 255) } else { Rgba8::new(0, 0, 255, 255) })
-        .collect();
+    let expected: Vec<Rgba8> = (0..24 * 16).map(|pixel| if pixel % 24 < 12 { Rgba8::new(255, 0, 0, 255) } else { Rgba8::new(0, 0, 255, 255) }).collect();
     same(&color.read()?, &expected, size);
     Ok(())
 }
@@ -1115,8 +989,7 @@ fn scene<P: Pixel>(device: &Device) -> Result<(Vec<P>, Vec<f32>)> {
     let eye = Eye { size: [160, 100], near: 0.3, far: 50.0 };
     let mut corner = |spread: f64| {
         let point = [0; 3].map(|_| (random.below(2000) as f64 - 1000.0) / 1000.0 * spread);
-        eye.vertex([point[0], point[1], point[2] + spread * 0.7])
-            .shaded([0; 4].map(|_| random.below(1000) as f32 / 1000.0))
+        eye.vertex([point[0], point[1], point[2] + spread * 0.7]).shaded([0; 4].map(|_| random.below(1000) as f32 / 1000.0))
     };
     let mut vertices: Vec<Vertex> = (0..600).map(|_| corner(6.0)).collect();
     vertices.extend((0..90).map(|_| corner(40.0)));
@@ -1124,29 +997,16 @@ fn scene<P: Pixel>(device: &Device) -> Result<(Vec<P>, Vec<f32>)> {
     let (vertices, indices) = (device.buffer_from(&vertices)?, device.buffer_from(&indices)?);
 
     let picture = Image::from_pixels(device, 16, 12, &pattern(16, 12))?;
-    let camera =
-        Camera { scale: Float2::new(0.9, 1.1), offset: Float2::new(0.05, -0.1), tint: Float4::new(1.0, 0.8, 0.9, 1.0) };
+    let camera = Camera { scale: Float2::new(0.9, 1.1), offset: Float2::new(0.05, -0.1), tint: Float4::new(1.0, 0.8, 0.9, 1.0) };
     let bindings = (Uniform(camera), picture);
     let (color, depth) = (Image::<P>::new(device, 160, 100)?, Image::<f32>::new(device, 160, 100)?);
     let target = Target::with_depth(&color, &depth)?;
     depth.pixels().fill(1.0)?;
     let mut renderer = Textured::<P>::new(device, project, sampled)?;
-    renderer.draw(
-        &vertices,
-        Some(&indices.slice(..1500)),
-        &bindings,
-        &target,
-        &State { cull: Cull::Back, ..State::default() },
-    )?;
+    renderer.draw(&vertices, Some(&indices.slice(..1500)), &bindings, &target, &State { cull: Cull::Back, ..State::default() })?;
     let over = State { blend: Blend::Over, depth_write: false, ..State::default() };
     renderer.draw(&vertices, Some(&indices.slice(1500..2100)), &bindings, &target, &over)?;
-    renderer.draw(
-        &vertices,
-        Some(&indices.slice(2100..)),
-        &bindings,
-        &target,
-        &State { blend: Blend::Add, depth_test: false, ..over },
-    )?;
+    renderer.draw(&vertices, Some(&indices.slice(2100..)), &bindings, &target, &State { blend: Blend::Add, depth_test: false, ..over })?;
     Ok((color.read()?, depth.read()?))
 }
 
@@ -1157,11 +1017,7 @@ fn every_device_draws_the_same_picture_to_the_bit() -> Result<()> {
     let (bytes, depths) = scene::<Rgba8>(&tested)?;
     let (expected, expected_depths) = scene::<Rgba8>(&reference)?;
     same(&bytes, &expected, size);
-    same(
-        &depths.iter().map(|depth| depth.to_bits()).collect::<Vec<_>>(),
-        &expected_depths.iter().map(|depth| depth.to_bits()).collect::<Vec<_>>(),
-        size,
-    );
+    same(&depths.iter().map(|depth| depth.to_bits()).collect::<Vec<_>>(), &expected_depths.iter().map(|depth| depth.to_bits()).collect::<Vec<_>>(), size);
     // (Much of the picture is drawn into, and much of it more than once.)
     let drawn = depths.iter().filter(|depth| **depth < 1.0).count();
     assert!(drawn > 8000, "{drawn} pixels have a depth");
@@ -1199,10 +1055,7 @@ fn parts_of_a_buffer_are_sorted_in_place() -> Result<()> {
     values.extend([9; 5]);
     starts.extend([values.len() as u32 - 5, 3]);
     let mut expected = values.clone();
-    starts
-        .windows(2)
-        .filter(|ends| ends[0] < ends[1])
-        .for_each(|ends| expected[ends[0] as usize..ends[1] as usize].sort());
+    starts.windows(2).filter(|ends| ends[0] < ends[1]).for_each(|ends| expected[ends[0] as usize..ends[1] as usize].sort());
     let buffer = device.buffer_from(&values)?;
     device.run(sort_rows(&buffer, &device.buffer_from(&starts)?), starts.len() as u32 - 1)?;
     assert!(buffer.read()? == expected, "the parts are not sorted, or others were changed");
@@ -1221,11 +1074,7 @@ fn reciprocals_are_within_two_units_in_the_last_place_and_the_same_everywhere() 
     // Every number from 1 to 2, and some with other exponents.
     let mut numbers: Vec<f32> = (0..1u32 << 23).map(|digits| f32::from_bits(127 << 23 | digits)).collect();
     let mut random = Random::new(11);
-    numbers.extend(
-        (0..1 << 20)
-            .map(|_| f32::from_bits(random.next() as u32))
-            .filter(|number| number.is_normal() && number.abs() < 8e37),
-    );
+    numbers.extend((0..1 << 20).map(|_| f32::from_bits(random.next() as u32)).filter(|number| number.is_normal() && number.abs() < 8e37));
     let values = device.buffer_from(&numbers)?;
     device.run(invert(&values), values.count()?)?;
     let inverses = values.read()?;
@@ -1238,28 +1087,12 @@ fn reciprocals_are_within_two_units_in_the_last_place_and_the_same_everywhere() 
     reference.run(invert(&expected), expected.count()?)?;
     assert!(inverses[1 << 22..] == expected.read()?, "devices differ");
 
-    let ends = [
-        0.0,
-        -0.0,
-        1e-39,
-        f32::MIN_POSITIVE,
-        1.0,
-        -4.0,
-        8e37,
-        1e38,
-        f32::MAX,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-    ];
+    let ends = [0.0, -0.0, 1e-39, f32::MIN_POSITIVE, 1.0, -4.0, 8e37, 1e38, f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
     let values = device.buffer_from(&ends)?;
     device.run(invert(&values), 12)?;
     let inverses = values.read()?;
     let infinite = f32::INFINITY;
-    assert_eq!(
-        inverses[..11],
-        [infinite, -infinite, infinite, 1.0 / f32::MIN_POSITIVE, 1.0, -0.25, 1.0 / 8e37, 0.0, 0.0, 0.0, -0.0]
-    );
+    assert_eq!(inverses[..11], [infinite, -infinite, infinite, 1.0 / f32::MIN_POSITIVE, 1.0, -0.25, 1.0 / 8e37, 0.0, 0.0, 0.0, -0.0]);
     assert!(inverses[11].is_nan() && inverses[10].is_sign_negative() && inverses[1].is_sign_negative());
     Ok(())
 }
@@ -1275,22 +1108,12 @@ fn vertices_in_front_of_the_eye_lie_on_a_grid_of_256_steps_in_a_pixel() -> Resul
     let device = Devices::tested();
     let size = [640u32, 480];
     // Places in pixels, with a w: on the grid, between its steps, and outside.
-    let places = [
-        [0.0, 0.0, 1.0],
-        [640.0, 480.0, 1.0],
-        [100.5, 200.25, 7.0],
-        [3.0 + 0.3 / 256.0, 5.0 - 0.3 / 256.0, 0.01],
-        [-6e4, 6e4, 1.0],
-        [9.0, 9.0, 1e-18],
-    ];
+    let places =
+        [[0.0, 0.0, 1.0], [640.0, 480.0, 1.0], [100.5, 200.25, 7.0], [3.0 + 0.3 / 256.0, 5.0 - 0.3 / 256.0, 0.01], [-6e4, 6e4, 1.0], [9.0, 9.0, 1e-18]];
     let positions = places.map(|[x, y, w]| Vertex::at(size, x, y, 0.25, w).position);
     let corners = device.buffer(8)?;
-    let outside =
-        [Float4::new(0.0, 0.0, 0.0, 0.0), Float4::new(0.0, 0.0, 0.5, -1.0), Float4::new(2.2e6 / 320.0, 0.0, 0.5, 1.0)];
-    device.run(
-        place(&device.buffer_from(&[positions.as_slice(), &outside[..2]].concat())?, &corners, UInt2::new(640, 480)),
-        8,
-    )?;
+    let outside = [Float4::new(0.0, 0.0, 0.0, 0.0), Float4::new(0.0, 0.0, 0.5, -1.0), Float4::new(2.2e6 / 320.0, 0.0, 0.5, 1.0)];
+    device.run(place(&device.buffer_from(&[positions.as_slice(), &outside[..2]].concat())?, &corners, UInt2::new(640, 480)), 8)?;
     let corners: Vec<Corner> = corners.read()?;
     for (corner, [x, y, _]) in corners.iter().zip(places) {
         assert_eq!((corner.exact, corner.x, corner.y), (1, (x * 256.0).round() as i32, (y * 256.0).round() as i32));
@@ -1324,11 +1147,7 @@ fn triangles_of_one_depth_have_that_depth_at_every_pixel() -> Result<()> {
         let (width, height) = (size[0] as f64, size[1] as f64);
         let whole = |depth: f64, w: [f64; 4]| {
             let corners = [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]];
-            sheet(
-                size,
-                [0, 1, 2, 3].map(|corner| [corners[corner][0], corners[corner][1], depth, w[corner]]),
-                [8, 0, 0, 8],
-            )
+            sheet(size, [0, 1, 2, 3].map(|corner| [corners[corner][0], corners[corner][1], depth, w[corner]]), [8, 0, 0, 8])
         };
         let inner = [[3.3, 3.3], [width - 6.6, 3.3], [width - 3.3, height - 9.9], [3.3, height - 3.3]];
         let red = vec![Float4::new(1.0, 0.0, 0.0, 1.0); (size[0] * size[1]) as usize];
@@ -1343,14 +1162,7 @@ fn triangles_of_one_depth_have_that_depth_at_every_pixel() -> Result<()> {
         }
         // The farthest plane, as a sky has it: z is w, whatever w is.
         for w in [[1.0; 4], [0.7; 4], [3.0, 10.0, 0.9, 123.4], [1e-3, 5e3, 77.7, 0.11]] {
-            let (colors, depths) = drawn(
-                &mut renderer,
-                &device,
-                size,
-                &whole(1.0, w),
-                &State { depth_test: false, ..State::default() },
-                true,
-            )?;
+            let (colors, depths) = drawn(&mut renderer, &device, size, &whole(1.0, w), &State { depth_test: false, ..State::default() }, true)?;
             same(&colors, &red, size);
             same(&depths.expect("it has depths"), &vec![1.0; red.len()], size);
         }
@@ -1408,12 +1220,9 @@ fn a_pixel_under_a_vertex_is_drawn_once_also_if_other_vertices_are_off_the_grid(
     for trial in 0..120 {
         // Triangles around a vertex on the middle of a pixel. Their other corners
         // lie far away or behind the eye, in the direction of the angles.
-        let middle = Vertex::at(size, random.below(64) as f64 + 0.5, random.below(64) as f64 + 0.5, 0.5, 1.0)
-            .marked([8, 0, 0, 0]);
+        let middle = Vertex::at(size, random.below(64) as f64 + 0.5, random.below(64) as f64 + 0.5, 0.5, 1.0).marked([8, 0, 0, 0]);
         let count = 5 + random.below(8);
-        let mut angles: Vec<f64> = (0..count)
-            .map(|step| (step as f64 + random.below(800) as f64 / 1000.0) / count as f64 * std::f64::consts::TAU)
-            .collect();
+        let mut angles: Vec<f64> = (0..count).map(|step| (step as f64 + random.below(800) as f64 / 1000.0) / count as f64 * std::f64::consts::TAU).collect();
         angles.push(angles[0]);
         let corner = |angle: f64, number: usize| {
             let (x, y) = (middle_place(&middle, size)[0], middle_place(&middle, size)[1]);
@@ -1423,10 +1232,8 @@ fn a_pixel_under_a_vertex_is_drawn_once_also_if_other_vertices_are_off_the_grid(
                 _ => Vertex::at(size, x + 300.0 * angle.cos(), y + 300.0 * angle.sin(), 0.5, 1.0),
             }
         };
-        let fan: Vec<[Vertex; 3]> =
-            (0..count).map(|step| [middle, corner(angles[step], step), corner(angles[step + 1], step + 1)]).collect();
-        let fan: Vec<[Vertex; 3]> =
-            fan.into_iter().map(|triangle| triangle.map(|vertex| vertex.marked([8, 0, 0, 0]))).collect();
+        let fan: Vec<[Vertex; 3]> = (0..count).map(|step| [middle, corner(angles[step], step), corner(angles[step + 1], step + 1)]).collect();
+        let fan: Vec<[Vertex; 3]> = fan.into_iter().map(|triangle| triangle.map(|vertex| vertex.marked([8, 0, 0, 0]))).collect();
         same(&drawn(&mut renderer, &device, size, &fan, &ADD, false)?.0, &once, size);
     }
     Ok(())
@@ -1435,10 +1242,7 @@ fn a_pixel_under_a_vertex_is_drawn_once_also_if_other_vertices_are_off_the_grid(
 /// The place of a vertex in pixels.
 fn middle_place(vertex: &Vertex, size: [u32; 2]) -> [f64; 2] {
     let position = vertex.position;
-    [
-        (position.x / position.w * 0.5 + 0.5) as f64 * size[0] as f64,
-        (0.5 - position.y / position.w * 0.5) as f64 * size[1] as f64,
-    ]
+    [(position.x / position.w * 0.5 + 0.5) as f64 * size[0] as f64, (0.5 - position.y / position.w * 0.5) as f64 * size[1] as f64]
 }
 
 #[test]
@@ -1446,8 +1250,7 @@ fn very_small_depths_are_the_same_on_every_device() -> Result<()> {
     let (tested, reference) = (Devices::tested(), Devices::reference());
     let size = [64, 48];
     for depth in [1e-20, 1e-28, 1e-31, 1e-33, 1e-36] {
-        let triangles = [[[3.0, 2.0], [60.0, 10.0], [20.0, 45.0]]
-            .map(|[x, y]| Vertex::at(size, x, y, depth, 1.0).marked([8, 0, 0, 0]))];
+        let triangles = [[[3.0, 2.0], [60.0, 10.0], [20.0, 45.0]].map(|[x, y]| Vertex::at(size, x, y, depth, 1.0).marked([8, 0, 0, 0]))];
         let on = |device: &Device| -> Result<Vec<u32>> {
             let mut renderer = Smooth::<Float4>::new(device, carry, flat)?;
             let (_, depths) = drawn(&mut renderer, device, size, &triangles, &State::default(), true)?;
@@ -1494,8 +1297,7 @@ fn quotients_are_within_one_unit_in_the_last_place_and_the_same_everywhere() -> 
     let mut divisors = Vec::new();
     for round in 0..600_000 {
         let divisor = number(&mut random, 1.1e-18, 9e17);
-        let quotient =
-            number(&mut random, (1.1e-18 / divisor.abs() as f64).max(1.1e-18), (9e17 / divisor.abs() as f64).min(9e17));
+        let quotient = number(&mut random, (1.1e-18 / divisor.abs() as f64).max(1.1e-18), (9e17 / divisor.abs() as f64).min(9e17));
         let whole = (random.below(4095) + 1) as f32;
         values.push(match round % 3 {
             0 => divisor * quotient,
@@ -1516,12 +1318,7 @@ fn quotients_are_within_one_unit_in_the_last_place_and_the_same_everywhere() -> 
     for (at, quotient) in quotients.iter().enumerate() {
         let exact = values[at] as f64 / divisors[at] as f64;
         let unit = (f32::from_bits((exact as f32).to_bits() + 1) - exact as f32).abs() as f64;
-        assert!(
-            (*quotient as f64 - exact).abs() <= unit,
-            "{} / {} is {exact}, not {quotient}",
-            values[at],
-            divisors[at]
-        );
+        assert!((*quotient as f64 - exact).abs() <= unit, "{} / {} is {exact}, not {quotient}", values[at], divisors[at]);
         rounded += (*quotient == exact as f32) as u32;
         if at % 3 != 0 {
             assert_eq!(*quotient as f64, exact, "{} / {}", values[at], divisors[at]);
@@ -1535,25 +1332,11 @@ fn quotients_are_within_one_unit_in_the_last_place_and_the_same_everywhere() -> 
     assert!((quotients, exponents, powers) == expected, "devices differ");
 
     // Beyond those sizes: the number times the reciprocal of the other.
-    let ends = [
-        (1.0, 0.0),
-        (-1.0, 0.0),
-        (0.0, 5.0),
-        (0.0, 0.0),
-        (3e-30, 1e-30),
-        (1e30, 1e-30),
-        (f32::NAN, 1.0),
-        (1.0, f32::INFINITY),
-    ];
+    let ends = [(1.0, 0.0), (-1.0, 0.0), (0.0, 5.0), (0.0, 0.0), (3e-30, 1e-30), (1e30, 1e-30), (f32::NAN, 1.0), (1.0, f32::INFINITY)];
     let (values, divisors): (Vec<f32>, Vec<f32>) = ends.into_iter().unzip();
     let (quotients, exponents, powers) = on(&device, &values, &divisors)?;
     assert_eq!(quotients[..3], [f32::INFINITY, -f32::INFINITY, 0.0]);
-    assert!(
-        quotients[3].is_nan()
-            && (quotients[4] - 3.0).abs() < 1e-6
-            && quotients[5] == f32::INFINITY
-            && quotients[6].is_nan()
-    );
+    assert!(quotients[3].is_nan() && (quotients[4] - 3.0).abs() < 1e-6 && quotients[5] == f32::INFINITY && quotients[6].is_nan());
     assert_eq!(quotients[7], 0.0);
     assert_eq!((exponents[0], exponents[2], exponents[4], exponents[6]), (0, -127, -99, 128));
     assert_eq!((powers[0], powers[2], powers[6]), (1.0, f32::MIN_POSITIVE, 2.0f32.powi(127)));
@@ -1586,8 +1369,7 @@ fn triangles_with_a_vertex_that_is_no_number_are_not_drawn() -> Result<()> {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         for (corner, part) in (0..3).flat_map(|corner| (0..4).map(move |part| (corner, part))) {
             for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-                let mut corners =
-                    order.map(|i| [[-0.5, -0.5, 0.5, 1.0], [0.0, 0.5, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]][i]);
+                let mut corners = order.map(|i| [[-0.5, -0.5, 0.5, 1.0], [0.0, 0.5, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]][i]);
                 corners[corner][part] = bad;
                 assert_eq!(covered(&device, corners)?, 0, "{corners:?}");
             }

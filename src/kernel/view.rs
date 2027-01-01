@@ -35,8 +35,7 @@ impl Element {
 
     fn load<T: KernelType>(buffer: u32, index: Expr<u32>) -> T::Value {
         let scalars = Layout::of::<T>().into_iter();
-        let loads = scalars
-            .map(|(offset, scalar)| Builder::with(|builder| builder.load(buffer, index.value(), offset, scalar)));
+        let loads = scalars.map(|(offset, scalar)| Builder::with(|builder| builder.load(buffer, index.value(), offset, scalar)));
         Layout::value::<T>(loads.collect::<Vec<_>>())
     }
 
@@ -166,12 +165,7 @@ impl<T: Atomic> ViewMut<T> {
     }
 
     /// Stores `new` if the element has the bits of `expected`.
-    pub fn compare_exchange(
-        self,
-        index: impl Into<Expr<u32>>,
-        expected: impl Into<Expr<T>>,
-        new: impl Into<Expr<T>>,
-    ) -> Expr<T> {
+    pub fn compare_exchange(self, index: impl Into<Expr<u32>>, expected: impl Into<Expr<T>>, new: impl Into<Expr<T>>) -> Expr<T> {
         let (index, expected, new) = (index.into().value(), expected.into().value(), new.into().value());
         Expr::from_value(Builder::with(|builder| builder.compare_exchange(self.buffer, index, 0, expected, new)))
     }

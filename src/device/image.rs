@@ -24,9 +24,7 @@ pub type Rgba8 = Vector4<u8>;
 impl<T: KernelType> Image<T> {
     fn count(width: u32, height: u32) -> Result<usize> {
         let count = usize::try_from(width as u64 * height as u64).ok().filter(|count| *count <= u32::MAX as usize);
-        count.ok_or_else(|| {
-            Error::Invalid(format!("a picture of {width} by {height} has more pixels than kernels count"))
-        })
+        count.ok_or_else(|| Error::Invalid(format!("a picture of {width} by {height} has more pixels than kernels count")))
     }
 
     /// A picture whose pixels are zero.
@@ -166,9 +164,7 @@ macro_rules! plane {
             /// beyond the edge give the colour of the edge.
             pub fn sample<F: Float>(self, position: Vector2<Expr<F>>) -> Vector4<Expr<F>> {
                 // (Held near the picture, where the parts below stay numbers.)
-                let hold = |place: Expr<F>, size: Expr<u32>| {
-                    (place - F::from_f64(0.5)).clamp(F::from_f64(-1.0), size.cast::<F>())
-                };
+                let hold = |place: Expr<F>, size: Expr<u32>| (place - F::from_f64(0.5)).clamp(F::from_f64(-1.0), size.cast::<F>());
                 let (x, y) = (hold(position.x, self.width), hold(position.y, self.height));
                 let (left, top) = (x.floor(), y.floor());
                 let (along, down) = (x - left, y - top);
@@ -250,17 +246,14 @@ impl Color {
     /// A part of a colour as it is stored for screens (sRGB), from the amount of
     /// light.
     pub fn encode<F: Float>(linear: Expr<F>) -> Expr<F> {
-        let curve = linear.max(F::from_f64(0.0)).powf(Expr::new(F::from_f64(1.0 / 2.4))) * F::from_f64(1.055)
-            - F::from_f64(0.055);
+        let curve = linear.max(F::from_f64(0.0)).powf(Expr::new(F::from_f64(1.0 / 2.4))) * F::from_f64(1.055) - F::from_f64(0.055);
         linear.le(F::from_f64(0.0031308)).select(linear * F::from_f64(12.92), curve)
     }
 
     /// The amount of light of a part of a colour that is stored for screens
     /// (sRGB).
     pub fn decode<F: Float>(stored: Expr<F>) -> Expr<F> {
-        let curve = ((stored + F::from_f64(0.055)) * F::from_f64(1.0 / 1.055))
-            .max(F::from_f64(0.0))
-            .powf(Expr::new(F::from_f64(2.4)));
+        let curve = ((stored + F::from_f64(0.055)) * F::from_f64(1.0 / 1.055)).max(F::from_f64(0.0)).powf(Expr::new(F::from_f64(2.4)));
         stored.le(F::from_f64(0.04045)).select(stored * F::from_f64(1.0 / 12.92), curve)
     }
 

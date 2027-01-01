@@ -39,19 +39,7 @@ pub enum Scalar {
 }
 
 impl Scalar {
-    pub const ALL: [Self; 11] = [
-        Self::Bool,
-        Self::U8,
-        Self::U16,
-        Self::U32,
-        Self::U64,
-        Self::I8,
-        Self::I16,
-        Self::I32,
-        Self::I64,
-        Self::F32,
-        Self::F64,
-    ];
+    pub const ALL: [Self; 11] = [Self::Bool, Self::U8, Self::U16, Self::U32, Self::U64, Self::I8, Self::I16, Self::I32, Self::I64, Self::F32, Self::F64];
 
     /// The size in memory.
     pub const fn bytes(self) -> u32 {
@@ -297,12 +285,7 @@ impl Operation {
     /// Calls `visit` with each value that the operation uses, to change it.
     pub fn operands_mut(&mut self, mut visit: impl FnMut(&mut Value)) {
         match self {
-            Self::Constant(..)
-            | Self::Parameter(_)
-            | Self::Length(_)
-            | Self::Id(_)
-            | Self::Size(_)
-            | Self::Bound(_) => {}
+            Self::Constant(..) | Self::Parameter(_) | Self::Length(_) | Self::Id(_) | Self::Size(_) | Self::Bound(_) => {}
             Self::LoadLocal(_) => {}
             Self::Unary(_, a) | Self::Cast(a, _) | Self::Bitcast(a, _) => visit(a),
             Self::Binary(_, a, b) => {
@@ -330,14 +313,7 @@ impl Operation {
 
     /// Whether computing it again, or not at all, changes nothing.
     pub const fn is_pure(&self) -> bool {
-        !matches!(
-            self,
-            Self::Load { .. }
-                | Self::LoadLocal(_)
-                | Self::LoadElement { .. }
-                | Self::Atomic { .. }
-                | Self::CompareExchange { .. }
-        )
+        !matches!(self, Self::Load { .. } | Self::LoadLocal(_) | Self::LoadElement { .. } | Self::Atomic { .. } | Self::CompareExchange { .. })
     }
 }
 
@@ -599,9 +575,7 @@ impl Kernel {
             Operation::Binary(op, ..) if op.is_comparison() => Scalar::Bool,
             Operation::Binary(_, a, _) | Operation::Select(_, a, _) => self.scalar(a),
             Operation::LoadLocal(local) => self.locals.get(local.0 as usize).copied().unwrap_or(Scalar::U32),
-            Operation::LoadElement { array, .. } => {
-                self.arrays.get(array.0 as usize).map_or(Scalar::U32, |array| array.0)
-            }
+            Operation::LoadElement { array, .. } => self.arrays.get(array.0 as usize).map_or(Scalar::U32, |array| array.0),
             Operation::Atomic { value, .. } => self.scalar(value),
             Operation::CompareExchange { new, .. } => self.scalar(new),
         }
@@ -643,13 +617,6 @@ impl Target {
 
     /// What processors can run.
     pub const fn processor() -> Self {
-        Self {
-            shape: Shape::Row,
-            float64: true,
-            atomic64: cfg!(target_has_atomic = "64"),
-            buffers: 1 << 16,
-            arrays: 1 << 16,
-            loops: true,
-        }
+        Self { shape: Shape::Row, float64: true, atomic64: cfg!(target_has_atomic = "64"), buffers: 1 << 16, arrays: 1 << 16, loops: true }
     }
 }

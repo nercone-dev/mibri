@@ -23,10 +23,7 @@ impl Writer<'_> {
             }
             Operation::Bound(_) => Self::refuse("only kernels for rows have the ends of one"),
             Operation::Unary(op, a) => self.unary(op, self.kernel.scalar(a), self.value(a)?),
-            Operation::Binary(BinaryOp::Div, a, b)
-                if self.kernel.scalar(a).is_float()
-                    && (self.known_zero(a).is_some() || self.known_zero(b).is_some()) =>
-            {
+            Operation::Binary(BinaryOp::Div, a, b) if self.kernel.scalar(a).is_float() && (self.known_zero(a).is_some() || self.known_zero(b).is_some()) => {
                 self.divide_zero(self.kernel.scalar(a), a, b)
             }
             Operation::Binary(op, a, b) => self.binary(op, self.kernel.scalar(a), self.value(a)?, self.value(b)?),
@@ -89,8 +86,7 @@ impl Writer<'_> {
             }
             UnaryOp::Sqrt if scalar == Scalar::F64 => {
                 // RADV's root of an `f64` below zero is an infinity (Mesa 26.3).
-                let (bool, zero, nan) =
-                    (self.scalar(Scalar::Bool), self.constant(scalar, 0), self.float(scalar, f64::NAN));
+                let (bool, zero, nan) = (self.scalar(Scalar::Bool), self.constant(scalar, 0), self.float(scalar, f64::NAN));
                 let negative = self.result(Op::FOrdLessThan, bool, &[a, zero]);
                 let root = self.call(Library::Sqrt, ty, &[a]);
                 self.result(Op::Select, ty, &[negative, nan, root])
@@ -174,8 +170,7 @@ impl Writer<'_> {
             }
             (_, None) => self.below_lowest(low, bits),
             (_, Some(high)) => {
-                let (in_low, in_high, half) =
-                    (self.below_lowest(low, 32), self.below_lowest(high, 32), self.constant(Scalar::U32, 32));
+                let (in_low, in_high, half) = (self.below_lowest(low, 32), self.below_lowest(high, 32), self.constant(Scalar::U32, 32));
                 let in_high = self.result(Op::IAdd, word, &[in_high, half]);
                 let empty = self.result(Op::IEqual, bool, &[low, zero]);
                 self.result(Op::Select, word, &[empty, in_high, in_low])

@@ -45,25 +45,11 @@ impl Answer {
         Code::ERROR_SURFACE_LOST
     }
 
-    unsafe extern "system" fn out_of_date(
-        _: api::Device,
-        _: api::Swapchain,
-        _: u64,
-        _: api::Semaphore,
-        _: api::Fence,
-        _: *mut u32,
-    ) -> Code {
+    unsafe extern "system" fn out_of_date(_: api::Device, _: api::Swapchain, _: u64, _: api::Semaphore, _: api::Fence, _: *mut u32) -> Code {
         Code::ERROR_OUT_OF_DATE
     }
 
-    unsafe extern "system" fn timeout(
-        _: api::Device,
-        _: api::Swapchain,
-        _: u64,
-        _: api::Semaphore,
-        _: api::Fence,
-        _: *mut u32,
-    ) -> Code {
+    unsafe extern "system" fn timeout(_: api::Device, _: api::Swapchain, _: u64, _: api::Semaphore, _: api::Fence, _: *mut u32) -> Code {
         Code::TIMEOUT
     }
 }
@@ -80,8 +66,7 @@ impl Shop {
     fn all() -> Result<Vec<Self>> {
         let mut shops = Vec::new();
         for info in VulkanBackend::list() {
-            let open =
-                |validation| VulkanBackend::open(&info, DeviceOptions { validation, ..DeviceOptions::default() });
+            let open = |validation| VulkanBackend::open(&info, DeviceOptions { validation, ..DeviceOptions::default() });
             let backend = open(true).or_else(|_| open(false))?;
             let (context, queue) = (backend.context.clone(), backend.queue.clone());
             // SAFETY: there is no window.
@@ -119,14 +104,7 @@ impl Shop {
     /// Takes the next image back from the window, reads it, and shows it again.
     /// `None` if it never held a picture.
     fn look(&mut self) -> Result<Option<Vec<u8>>> {
-        type Copy = unsafe extern "system" fn(
-            api::CommandBuffer,
-            api::Image,
-            u32,
-            api::Buffer,
-            u32,
-            *const api::BufferImageCopy,
-        );
+        type Copy = unsafe extern "system" fn(api::CommandBuffer, api::Image, u32, api::Buffer, u32, *const api::BufferImageCopy);
         let copy = Answer::of_driver::<Copy>(c"vkCmdCopyImageToBuffer");
         let acquired = self.presenter.semaphore()?;
         let context = self.presenter.context.clone();

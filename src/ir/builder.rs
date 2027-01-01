@@ -1,7 +1,4 @@
-use super::{
-    Access, Arithmetic, Array, AtomicOp, BinaryOp, Block, Kernel, Local, Operation, Parameter, Scalar, Shape,
-    Statement, Tidy, UnaryOp, Value,
-};
+use super::{Access, Arithmetic, Array, AtomicOp, BinaryOp, Block, Kernel, Local, Operation, Parameter, Scalar, Shape, Statement, Tidy, UnaryOp, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -191,10 +188,7 @@ impl Builder {
             return self.constant(scalar, result);
         }
         // One order for both ways to write the same, with a constant last.
-        let commutes = matches!(
-            op,
-            BinaryOp::Add | BinaryOp::Mul | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Eq | BinaryOp::Ne
-        );
+        let commutes = matches!(op, BinaryOp::Add | BinaryOp::Mul | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Eq | BinaryOp::Ne);
         if commutes && (x.is_some() || (y.is_none() && a.0 > b.0)) {
             (a, b, y) = (b, a, x);
         }
@@ -207,9 +201,7 @@ impl Builder {
             let exact = !scalar.is_float();
             match op {
                 BinaryOp::Mul | BinaryOp::Div if y == one => return a,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr
-                    if exact && y == 0 =>
-                {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr if exact && y == 0 => {
                     return a;
                 }
                 BinaryOp::Mul | BinaryOp::And if exact && y == 0 => return b,

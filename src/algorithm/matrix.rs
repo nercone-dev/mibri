@@ -32,15 +32,7 @@ impl Matrix {
     /// `steps` times from the row `first` on: an invocation for each row, which
     /// goes along the rows of `b`.
     #[kernel]
-    fn rows<T: Number, const STEP: u32>(
-        a: &[T],
-        b: &[T],
-        c: &mut [T],
-        inner: u32,
-        columns: u32,
-        first: u32,
-        steps: u32,
-    ) {
+    fn rows<T: Number, const STEP: u32>(a: &[T], b: &[T], c: &mut [T], inner: u32, columns: u32, first: u32, steps: u32) {
         let row = Grid::id().x;
         for step in 0..steps {
             let k = first + step * STEP;
@@ -92,16 +84,9 @@ impl Matrix {
     /// where it has them, and products and sums in any order, some of them rounded
     /// once. So the last bits differ from device to device, and from
     /// [`Matrix::product`], which this is where a device has nothing faster.
-    pub fn product_in_any_order(
-        a: &Buffer<f32>,
-        a_size: [u32; 2],
-        b: &Buffer<f32>,
-        b_size: [u32; 2],
-        c: &Buffer<f32>,
-    ) -> Result<()> {
+    pub fn product_in_any_order(a: &Buffer<f32>, a_size: [u32; 2], b: &Buffer<f32>, b_size: [u32; 2], c: &Buffer<f32>) -> Result<()> {
         Self::check_product(a, a_size, b, b_size, c)?;
-        let argument =
-            |matrix: &Buffer<f32>| BufferArgument { memory: matrix.memory().clone(), offset: matrix.offset(), slot: 0 };
+        let argument = |matrix: &Buffer<f32>| BufferArgument { memory: matrix.memory().clone(), offset: matrix.offset(), slot: 0 };
         let ([rows, inner], [_, columns]) = (a_size, b_size);
         let product = MatrixProduct { a: argument(a), b: argument(b), c: argument(c), rows, inner, columns };
         // SAFETY: the buffers are of this device, hold matrices of these sizes, and
@@ -113,18 +98,9 @@ impl Matrix {
     }
 
     /// Checks everything that a product asks of its matrices.
-    fn check_product<T: KernelType>(
-        a: &Buffer<T>,
-        a_size: [u32; 2],
-        b: &Buffer<T>,
-        b_size: [u32; 2],
-        c: &Buffer<T>,
-    ) -> Result<()> {
+    fn check_product<T: KernelType>(a: &Buffer<T>, a_size: [u32; 2], b: &Buffer<T>, b_size: [u32; 2], c: &Buffer<T>) -> Result<()> {
         if a_size[1] != b_size[0] {
-            return Err(Error::Invalid(format!(
-                "a matrix of {} columns is multiplied with one of {} rows",
-                a_size[1], b_size[0]
-            )));
+            return Err(Error::Invalid(format!("a matrix of {} columns is multiplied with one of {} rows", a_size[1], b_size[0])));
         }
         Self::check(a, a_size)?;
         Self::check(b, b_size)?;
@@ -155,13 +131,7 @@ impl Matrix {
     /// assert_eq!(c.read()?, [7.0, 8.0, 16.0, 17.0]);
     /// # Ok::<(), mibri::Error>(())
     /// ```
-    pub fn product<T: Number>(
-        a: &Buffer<T>,
-        a_size: [u32; 2],
-        b: &Buffer<T>,
-        b_size: [u32; 2],
-        c: &Buffer<T>,
-    ) -> Result<()> {
+    pub fn product<T: Number>(a: &Buffer<T>, a_size: [u32; 2], b: &Buffer<T>, b_size: [u32; 2], c: &Buffer<T>) -> Result<()> {
         Self::check_product(a, a_size, b, b_size, c)?;
         let ([rows, inner], [_, columns]) = (a_size, b_size);
         let device = c.device();

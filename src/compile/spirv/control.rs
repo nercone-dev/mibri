@@ -26,9 +26,7 @@ impl Writer<'_> {
                 self.define(*value, id)?;
             }
             Statement::StoreLocal(local, value) => self.store_local(*local, *value)?,
-            Statement::StoreElement { array, index, value, checked } => {
-                self.store_element(*array, *index, *value, *checked)?
-            }
+            Statement::StoreElement { array, index, value, checked } => self.store_element(*array, *index, *value, *checked)?,
             Statement::Store { access, value } => self.store(access, *value)?,
             Statement::If(condition, then, otherwise) => return self.branch(*condition, then, otherwise),
             Statement::Loop(body) => return self.repeat(body),
@@ -119,8 +117,7 @@ impl Writer<'_> {
         let (ty, bool) = (self.scalar(scalar), self.scalar(Scalar::Bool));
         let (start, end) = (self.value(start)?, self.value(end)?);
         let variable = self.variable(ty, None);
-        let (head, test, first, next, merge) =
-            (self.module.id(), self.module.id(), self.module.id(), self.module.id(), self.module.id());
+        let (head, test, first, next, merge) = (self.module.id(), self.module.id(), self.module.id(), self.module.id(), self.module.id());
         self.code.push(Op::Store, &[variable, start]);
         self.code.push(Op::Branch, &[head]);
         self.label(head);

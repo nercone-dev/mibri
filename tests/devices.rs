@@ -40,16 +40,12 @@ fn every_position_is_visited_once(size: [u32; 3]) -> mibri::Result<()> {
 fn grids_of_one_direction_run_every_position_once() -> mibri::Result<()> {
     // Around the sizes of the groups that GPUs start, and more than one dispatch
     // of Vulkan may take along x (64 times 65535).
-    [1, 2, 31, 33, 63, 64, 65, 127, 129, 1023, 1025, 65_537, 1_000_003, 5_000_011]
-        .into_iter()
-        .try_for_each(|x| every_position_is_visited_once([x, 1, 1]))
+    [1, 2, 31, 33, 63, 64, 65, 127, 129, 1023, 1025, 65_537, 1_000_003, 5_000_011].into_iter().try_for_each(|x| every_position_is_visited_once([x, 1, 1]))
 }
 
 #[test]
 fn grids_of_two_directions_run_every_position_once() -> mibri::Result<()> {
-    [[1031, 997], [1, 100_003], [100_003, 1], [3, 70_001], [70_001, 3], [33, 31]]
-        .into_iter()
-        .try_for_each(|[x, y]| every_position_is_visited_once([x, y, 1]))
+    [[1031, 997], [1, 100_003], [100_003, 1], [3, 70_001], [70_001, 3], [33, 31]].into_iter().try_for_each(|[x, y]| every_position_is_visited_once([x, y, 1]))
 }
 
 #[test]
@@ -86,12 +82,7 @@ fn positions_add_up(size: [u32; 3]) -> mibri::Result<()> {
     }
     let [x, y, z] = size.map(u64::from);
     let all = x.wrapping_mul(y).wrapping_mul(z);
-    let expected = [
-        all,
-        triangle(x).wrapping_mul(y).wrapping_mul(z),
-        triangle(y).wrapping_mul(x).wrapping_mul(z),
-        triangle(z).wrapping_mul(x).wrapping_mul(y),
-    ];
+    let expected = [all, triangle(x).wrapping_mul(y).wrapping_mul(z), triangle(y).wrapping_mul(x).wrapping_mul(z), triangle(z).wrapping_mul(x).wrapping_mul(y)];
     assert_eq!(sums, expected.map(|sum| sum as u32), "a grid of {size:?}");
     Ok(())
 }
@@ -106,9 +97,7 @@ fn large_grids_run_every_position() -> mibri::Result<()> {
 #[test]
 #[ignore = "billions of invocations"]
 fn huge_grids_run_every_position() -> mibri::Result<()> {
-    [[(1 << 30) + 7, 3, 1], [3, (1 << 30) + 7, 1], [1, 2, (1 << 31) + 5], [70_001, 70_001, 1], [u32::MAX, 1, 1]]
-        .into_iter()
-        .try_for_each(positions_add_up)
+    [[(1 << 30) + 7, 3, 1], [3, (1 << 30) + 7, 1], [1, 2, (1 << 31) + 5], [70_001, 70_001, 1], [u32::MAX, 1, 1]].into_iter().try_for_each(positions_add_up)
 }
 
 #[test]
@@ -135,18 +124,7 @@ fn more_invocations_than_elements_write_nothing_outside() -> mibri::Result<()> {
 }
 
 #[kernel]
-fn every_type(
-    small: Vector4<u8>,
-    a: i8,
-    b: u16,
-    c: i16,
-    wide: Vector2<u64>,
-    d: u32,
-    e: i32,
-    g: i64,
-    h: f32,
-    out: &mut [u64],
-) {
+fn every_type(small: Vector4<u8>, a: i8, b: u16, c: i16, wide: Vector2<u64>, d: u32, e: i32, g: i64, h: f32, out: &mut [u64]) {
     out[0] = small.x as u64 + ((small.w as u64) << 8);
     out[1] = a as i64 as u64;
     out[2] = b as u64;
@@ -163,10 +141,7 @@ fn values_of_every_type_arrive() -> mibri::Result<()> {
     let device = Devices::tested();
     let out = device.buffer::<u64>(9)?;
     let (small, wide) = (Vector4::new(200, 1, 2, 250), Vector2::new(u64::MAX - 5, 1 << 40));
-    device.run(
-        every_type(small, -100, 60_000, -30_000, wide, 4_000_000_000, -2_000_000_000, i64::MIN + 7, -1.5, &out),
-        1,
-    )?;
+    device.run(every_type(small, -100, 60_000, -30_000, wide, 4_000_000_000, -2_000_000_000, i64::MIN + 7, -1.5, &out), 1)?;
     let expected = [
         200 + (250 << 8),
         -100i64 as u64,
@@ -263,13 +238,7 @@ fn shift(samples: &mut [Sample], bytes: &mut [u8], shorts: &mut [i16], by: u32) 
 #[test]
 fn slices_begin_at_their_first_element() -> mibri::Result<()> {
     let device = Devices::tested();
-    let sample = |i: u32| Sample {
-        time: i as u64 * 1000,
-        level: i as f32,
-        channel: i as u16,
-        flags: i as u8,
-        kind: i as i8 - 20,
-    };
+    let sample = |i: u32| Sample { time: i as u64 * 1000, level: i as f32, channel: i as u16, flags: i as u8, kind: i as i8 - 20 };
     let before: Vec<Sample> = (0..40).map(sample).collect();
     let samples = device.buffer_from(&before)?;
     let bytes = device.buffer_from(&[10u8; 40])?;
@@ -284,8 +253,7 @@ fn slices_begin_at_their_first_element() -> mibri::Result<()> {
         flags: sample.flags ^ 0xff,
         kind: -sample.kind,
     };
-    let after =
-        before.iter().enumerate().map(|(i, sample)| if (13..20).contains(&i) { moved(i, *sample) } else { *sample });
+    let after = before.iter().enumerate().map(|(i, sample)| if (13..20).contains(&i) { moved(i, *sample) } else { *sample });
     assert_eq!(samples.read()?, after.collect::<Vec<_>>());
     assert_eq!(samples.slice(13..15).read()?, [moved(13, before[13]), moved(14, before[14])]);
     assert_eq!(bytes.read()?, (0..40).map(|i| if (5..12).contains(&i) { 11 } else { 10 }).collect::<Vec<u8>>());
@@ -558,10 +526,7 @@ fn atomic_operations_hold_under_contention() -> mibri::Result<()> {
     let signed = device.buffer_from(&[i32::MAX, i32::MIN, 0])?;
     device.run(contend(&counters, &signed), invocations)?;
     let counted = counters.read()?;
-    assert_eq!(
-        counted[..6],
-        [invocations, invocations - 1, 5, (0..invocations).fold(0, |all, i| all ^ i), u32::MAX, u32::MAX << 8]
-    );
+    assert_eq!(counted[..6], [invocations, invocations - 1, 5, (0..invocations).fold(0, |all, i| all ^ i), u32::MAX, u32::MAX << 8]);
     assert!((1..=invocations).contains(&counted[6]), "one invocation won: {}", counted[6]);
     // Every number was put there once and taken out once, but for the last.
     let all = (0..invocations).fold(0u32, |all, i| all.wrapping_add(i));

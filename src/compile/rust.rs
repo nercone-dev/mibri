@@ -1,8 +1,5 @@
 use crate::error::{Error, Result};
-use crate::ir::{
-    Access, AtomicOp, Axis, BinaryOp, Block, Bound, Kernel, Operation, Parameter, Scalar, Shape, Statement, UnaryOp,
-    Value,
-};
+use crate::ir::{Access, AtomicOp, Axis, BinaryOp, Block, Bound, Kernel, Operation, Parameter, Scalar, Shape, Statement, UnaryOp, Value};
 use std::fmt::Write;
 
 /// Writes a kernel for rows as a Rust function, which the compiler of a program
@@ -119,9 +116,7 @@ unsafe fn {name}_body({parameters}) {{
         if access.checked {
             return Err(Error::Compile("the checks of the kernel are not lowered".to_owned()));
         }
-        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else {
-            unreachable!("validated: the parameter is a buffer")
-        };
+        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else { unreachable!("validated: the parameter is a buffer") };
         let (buffer, index, offset) = (access.buffer, Self::value(access.index), access.offset);
         // (Plain sums and differences: the element was shown to exist, and the
         // compiler sees which elements are neighbours.)
@@ -215,9 +210,7 @@ unsafe fn {name}_body({parameters}) {{
         Ok(match *operation {
             Operation::Constant(scalar, bits) => Self::constant(scalar, bits),
             Operation::Parameter(parameter) => {
-                let Parameter::Value(scalar) = self.kernel.parameters[parameter as usize] else {
-                    unreachable!("validated: the parameter is a value")
-                };
+                let Parameter::Value(scalar) = self.kernel.parameters[parameter as usize] else { unreachable!("validated: the parameter is a value") };
                 let bits = format!("(slot({}) as {})", self.slots[parameter as usize], scalar.unsigned().name());
                 match scalar {
                     Scalar::Bool => format!("(slot({}) & 1 != 0)", self.slots[parameter as usize]),
@@ -273,11 +266,8 @@ unsafe fn {name}_body({parameters}) {{
                 let scalar = self.scalar(new);
                 let atomic = self.atomic(&access, scalar, false)?;
                 let order = "core::sync::atomic::Ordering::Relaxed";
-                let exchange = format!(
-                    "match {atomic}.compare_exchange({}, {}, {order}, {order}) {{ Ok(old) | Err(old) => old }}",
-                    self.bits(expected),
-                    self.bits(new)
-                );
+                let exchange =
+                    format!("match {atomic}.compare_exchange({}, {}, {order}, {order}) {{ Ok(old) | Err(old) => old }}", self.bits(expected), self.bits(new));
                 Self::from_bits(scalar, &format!("({exchange})"))
             }
         })

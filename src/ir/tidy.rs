@@ -46,11 +46,7 @@ impl Tidy {
             let mut statement = statement;
             statement.operands_mut(|value| *value = tidy.resolve(*value));
             match &statement {
-                Statement::StoreLocal(local, _) | Statement::Compute(_, Operation::LoadLocal(local))
-                    if single(local) =>
-                {
-                    None
-                }
+                Statement::StoreLocal(local, _) | Statement::Compute(_, Operation::LoadLocal(local)) if single(local) => None,
                 _ => Some(statement),
             }
         });
@@ -144,8 +140,7 @@ impl Tidy {
             statement.blocks_mut().for_each(|inner| Self::sweep(inner, uses));
             let unused = match &statement {
                 Statement::Compute(value, operation) => {
-                    !matches!(operation, Operation::Atomic { .. } | Operation::CompareExchange { .. })
-                        && uses[value.index()] == 0
+                    !matches!(operation, Operation::Atomic { .. } | Operation::CompareExchange { .. }) && uses[value.index()] == 0
                 }
                 Statement::If(_, then, otherwise) => then.is_empty() && otherwise.is_empty(),
                 _ => false,
@@ -179,8 +174,7 @@ impl Tidy {
                 }
             }
         });
-        let value =
-            |value: &mut Value| *value = Value(self.values[value.index()].expect("a value is defined before its use"));
+        let value = |value: &mut Value| *value = Value(self.values[value.index()].expect("a value is defined before its use"));
         let local = |local: &mut Local| *local = Local(self.locals[local.0 as usize].expect("counted above"));
         Blocks::edit(&mut kernel.body, &mut |mut statement| {
             statement.operands_mut(value);

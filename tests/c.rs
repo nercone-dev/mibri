@@ -36,14 +36,7 @@ fn refused(kernel: &Kernel, dialect: Dialect) -> bool {
 fn the_same_kernel_gives_the_same_source() {
     for seed in 0..50 {
         let abilities = Abilities { float64: false, atomic64: false, ..Abilities::ALL };
-        let target = Target {
-            shape: Shape::Invocation,
-            float64: false,
-            atomic64: false,
-            buffers: 30,
-            arrays: 1 << 16,
-            loops: false,
-        };
+        let target = Target { shape: Shape::Invocation, float64: false, atomic64: false, buffers: 30, arrays: 1 << 16, loops: false };
         let lowered = || {
             let mut kernel = Random::recorded(seed, abilities);
             kernel.lower(&target);
@@ -82,13 +75,11 @@ fn checks_that_are_not_lowered_are_refused() {
     store.body[2] = Statement::Store { access: checked, value: Value(1) };
     assert!(refused(&store, Dialect::MSL));
 
-    let mut array =
-        kernel(4, Scalar::U32, Operation::LoadElement { array: mibri::ir::Array(0), index: Value(0), checked: true });
+    let mut array = kernel(4, Scalar::U32, Operation::LoadElement { array: mibri::ir::Array(0), index: Value(0), checked: true });
     array.arrays.push((Scalar::U32, 4));
     assert!(refused(&array, Dialect::MSL));
     array.body[1] = Statement::Compute(Value(1), Operation::Constant(Scalar::U32, 7));
-    array.body[2] =
-        Statement::StoreElement { array: mibri::ir::Array(0), index: Value(0), value: Value(1), checked: true };
+    array.body[2] = Statement::StoreElement { array: mibri::ir::Array(0), index: Value(0), value: Value(1), checked: true };
     assert!(refused(&array, Dialect::MSL));
 }
 
@@ -109,8 +100,7 @@ fn what_metal_lacks_is_refused() {
     atomic.types.push(Scalar::U64);
     atomic.body[2] = Statement::Compute(Value(2), Operation::Atomic { op: AtomicOp::Add, access, value: Value(1) });
     assert!(refused(&atomic, Dialect::MSL));
-    atomic.body[2] =
-        Statement::Compute(Value(2), Operation::CompareExchange { access, expected: Value(1), new: Value(1) });
+    atomic.body[2] = Statement::Compute(Value(2), Operation::CompareExchange { access, expected: Value(1), new: Value(1) });
     assert!(refused(&atomic, Dialect::MSL));
 
     // More buffers than Metal binds.
@@ -126,14 +116,8 @@ fn scalars_that_are_not_aligned_are_refused() {
     // A `u32` in elements of 6 bytes lies at odd places.
     assert!(refused(&kernel(6, Scalar::U32, Operation::Constant(Scalar::U32, 7)), Dialect::MSL));
     let mut shifted = kernel(8, Scalar::U32, Operation::Constant(Scalar::U32, 7));
-    shifted.body[2] = Statement::Store {
-        access: Access { buffer: 0, index: Value(0), displacement: 0, offset: 2, checked: false },
-        value: Value(1),
-    };
+    shifted.body[2] = Statement::Store { access: Access { buffer: 0, index: Value(0), displacement: 0, offset: 2, checked: false }, value: Value(1) };
     assert!(refused(&shifted, Dialect::MSL));
-    shifted.body[2] = Statement::Store {
-        access: Access { buffer: 0, index: Value(0), displacement: 0, offset: 4, checked: false },
-        value: Value(1),
-    };
+    shifted.body[2] = Statement::Store { access: Access { buffer: 0, index: Value(0), displacement: 0, offset: 4, checked: false }, value: Value(1) };
     assert!(Writer::msl(&shifted).is_ok());
 }

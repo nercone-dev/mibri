@@ -56,10 +56,7 @@ fn reduced<T: Sample>(values: &[T], fold: Fold) -> T {
     while !level.is_empty() {
         let chunks = level.chunks(Reduce::CHUNK as usize).map(|chunk| {
             let mut lanes = [fold.identity::<T>(); Reduce::LANES];
-            chunk
-                .iter()
-                .enumerate()
-                .for_each(|(at, value)| lanes[at % Reduce::LANES] = combine(lanes[at % Reduce::LANES], *value));
+            chunk.iter().enumerate().for_each(|(at, value)| lanes[at % Reduce::LANES] = combine(lanes[at % Reduce::LANES], *value));
             lanes.into_iter().reduce(combine).expect("there are lanes")
         });
         level = chunks.collect();
@@ -105,13 +102,9 @@ fn reductions<T: Sample>() -> Result<()> {
         for (fold, result) in [(Fold::Min, Reduce::min(&buffer)?), (Fold::Max, Reduce::max(&buffer)?)] {
             let expected = (length > 0).then(|| reduced(&values, fold));
             assert!(result.is_some() == expected.is_some(), "{fold:?} of {length}");
-            assert!(
-                result.zip(expected).is_none_or(|(result, expected)| result.same(expected)),
-                "{fold:?} of {length}: {result:?}"
-            );
+            assert!(result.zip(expected).is_none_or(|(result, expected)| result.same(expected)), "{fold:?} of {length}: {result:?}");
             // And what it means: no number is beyond it, and it is one of them.
-            let beyond =
-                |value: &T| if fold == Fold::Min { value < &result.unwrap() } else { value > &result.unwrap() };
+            let beyond = |value: &T| if fold == Fold::Min { value < &result.unwrap() } else { value > &result.unwrap() };
             assert!(!values.iter().any(beyond), "{fold:?} of {length}: {result:?}");
             assert!(result.is_none_or(|result| values.contains(&result)), "{fold:?} of {length}: {result:?}");
         }
@@ -311,8 +304,7 @@ fn scans_of_integers_are_running_sums_and_scans_of_floats_come_close() -> Result
             let sums = target.read()?;
             let falls = |pair: &[f32]| pair[1] < pair[0] - pair[0] * 1e-5;
             assert!(!sums.windows(2).any(falls), "a scan of {length} falls by more than a rounding error");
-            let exact: f64 =
-                floats.iter().take(length.saturating_sub(!inclusive as usize)).map(|value| *value as f64).sum();
+            let exact: f64 = floats.iter().take(length.saturating_sub(!inclusive as usize)).map(|value| *value as f64).sum();
             let last = sums.last().copied().unwrap_or(0.0) as f64;
             assert!((last - exact).abs() <= exact * 1e-3, "{last} is far from {exact}");
         }
@@ -384,36 +376,14 @@ fn sorts_are_stable_and_in_the_order_of_the_keys() -> Result<()> {
 fn special_floats_have_their_place_in_a_sort() -> Result<()> {
     let device = Devices::tested();
     let negative_nan = f32::from_bits(0xffc0_0001);
-    let keys = [
-        f32::NAN,
-        1.0,
-        -0.0,
-        f32::INFINITY,
-        negative_nan,
-        0.0,
-        f32::NEG_INFINITY,
-        -1.0,
-        f32::MIN_POSITIVE,
-        -f32::MIN_POSITIVE / 2.0,
-    ];
+    let keys = [f32::NAN, 1.0, -0.0, f32::INFINITY, negative_nan, 0.0, f32::NEG_INFINITY, -1.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE / 2.0];
     let buffer = device.buffer_from(&keys)?;
     let values = device.buffer_from(&[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9])?;
     Sort::sort_by_key(&buffer, &values, Order::Ascending)?;
     // Negative zero before zero, and the NaNs last in the order they had, whatever their sign.
     assert_eq!(values.read()?, [6, 7, 9, 2, 5, 8, 1, 3, 0, 4]);
     let bits = |keys: &[f32]| keys.iter().map(|key| key.to_bits()).collect::<Vec<_>>();
-    let expected = [
-        f32::NEG_INFINITY,
-        -1.0,
-        -f32::MIN_POSITIVE / 2.0,
-        -0.0,
-        0.0,
-        f32::MIN_POSITIVE,
-        1.0,
-        f32::INFINITY,
-        f32::NAN,
-        negative_nan,
-    ];
+    let expected = [f32::NEG_INFINITY, -1.0, -f32::MIN_POSITIVE / 2.0, -0.0, 0.0, f32::MIN_POSITIVE, 1.0, f32::INFINITY, f32::NAN, negative_nan];
     assert_eq!(bits(&buffer.read()?), bits(&expected));
     Sort::sort_by_key(&buffer, &values, Order::Descending)?;
     assert_eq!(values.read()?, [0, 4, 3, 1, 8, 5, 2, 9, 7, 6]);
@@ -433,12 +403,8 @@ struct Record {
 fn structures_are_moved_whole() -> Result<()> {
     let device = Devices::tested();
     let mut random = Random::new(7);
-    let record = |random: &mut Random| Record {
-        weight: random.next() as i64,
-        name: random.next() as u32,
-        kind: random.next() as u16,
-        tag: random.next() as u16,
-    };
+    let record =
+        |random: &mut Random| Record { weight: random.next() as i64, name: random.next() as u32, kind: random.next() as u16, tag: random.next() as u16 };
     let records: Vec<Record> = (0..5000).map(|_| record(&mut random)).collect();
     let keys: Vec<u16> = records.iter().map(|record| record.kind % 50).collect();
 
@@ -461,8 +427,7 @@ fn structures_are_moved_whole() -> Result<()> {
     let indices: Vec<u32> = (0..5000).map(|_| random.below(5100) as u32).collect();
     let gathered = device.buffer::<Record>(5000)?;
     Permute::gather(&copy, &device.buffer_from(&indices)?, &gathered)?;
-    let expected: Vec<Record> =
-        indices.iter().map(|index| records.get(*index as usize).copied().unwrap_or(zero)).collect();
+    let expected: Vec<Record> = indices.iter().map(|index| records.get(*index as usize).copied().unwrap_or(zero)).collect();
     assert_eq!(gathered.read()?, expected);
     Ok(())
 }
@@ -533,15 +498,11 @@ fn numbers_are_counted() -> Result<()> {
         let bins = device.buffer_from(&[1u32; 200])?;
         Histogram::count(&device.buffer_from(&bytes)?, &bins)?;
         // The counts are added to what the bins hold; bytes from 200 on have no bin.
-        let expected: Vec<u32> =
-            (0..200).map(|bin| 1 + bytes.iter().filter(|byte| **byte == bin).count() as u32).collect();
+        let expected: Vec<u32> = (0..200).map(|bin| 1 + bytes.iter().filter(|byte| **byte == bin).count() as u32).collect();
         assert_eq!(bins.read()?, expected);
     }
     let bins = device.buffer::<u32>(4)?;
-    Histogram::count(
-        &device.buffer_from(&[-1i64, 0, 3, 3, 4, i64::MIN, 1 << 32, (1 << 32) + 3, u32::MAX as i64])?,
-        &bins,
-    )?;
+    Histogram::count(&device.buffer_from(&[-1i64, 0, 3, 3, 4, i64::MIN, 1 << 32, (1 << 32) + 3, u32::MAX as i64])?, &bins)?;
     assert_eq!(bins.read()?, [1, 0, 0, 2]);
     Histogram::count(&device.buffer_from(&[-1i8, 1, -128, 127, 2])?, &bins)?;
     assert_eq!(bins.read()?, [1, 1, 1, 2]);
@@ -553,9 +514,7 @@ fn numbers_are_counted() -> Result<()> {
 /// The product as the documentation says: each element from zero, product after
 /// product.
 fn multiplied<T: Sample>(a: &[T], b: &[T], [rows, inner, columns]: [usize; 3]) -> Vec<T> {
-    let element = |row: usize, column: usize| {
-        (0..inner).fold(T::from_f64(0.0), |sum, k| sum.plus(a[row * inner + k].times(b[k * columns + column])))
-    };
+    let element = |row: usize, column: usize| (0..inner).fold(T::from_f64(0.0), |sum, k| sum.plus(a[row * inner + k].times(b[k * columns + column])));
     (0..rows * columns).map(|at| element(at / columns, at % columns)).collect()
 }
 
@@ -567,9 +526,7 @@ fn products<T: Sample>() -> Result<()> {
     let mut random = Random::new(11);
     // The last one is more than a processor takes in one pass.
     let wide = (1 << 19) / size_of::<T>() / 100;
-    for [rows, inner, columns] in
-        [[0, 0, 0], [1, 1, 1], [3, 0, 2], [0, 4, 2], [2, 4, 0], [5, 7, 3], [17, 33, 9], [3, 250, wide]]
-    {
+    for [rows, inner, columns] in [[0, 0, 0], [1, 1, 1], [3, 0, 2], [0, 4, 2], [2, 4, 0], [5, 7, 3], [17, 33, 9], [3, 250, wide]] {
         let a: Vec<T> = (0..rows * inner).map(|_| T::moderate(&mut random)).collect();
         let b: Vec<T> = (0..inner * columns).map(|_| T::moderate(&mut random)).collect();
         let guard = T::moderate(&mut random);
@@ -578,11 +535,7 @@ fn products<T: Sample>() -> Result<()> {
         // The product takes the place of what the target held.
         let (whole, c_buffer) = inside(&device, &vec![guard; rows * columns], guard)?;
         Matrix::product(&a_buffer, [rows as u32, inner as u32], &b_buffer, [inner as u32, columns as u32], &c_buffer)?;
-        same(
-            &c_buffer.read()?,
-            &multiplied(&a, &b, [rows, inner, columns]),
-            &format!("{rows} by {inner} by {columns}"),
-        );
+        same(&c_buffer.read()?, &multiplied(&a, &b, [rows, inner, columns]), &format!("{rows} by {inner} by {columns}"));
         guarded(&whole, guard)?;
     }
     Ok(())
@@ -640,15 +593,9 @@ fn arguments_that_do_not_fit_are_refused() -> Result<()> {
     refused(Matrix::product(&buffer, [3, 3], &buffer, [3, 2], &c), "a factor of another size than its buffer");
     refused(Matrix::product(&buffer, [2, 3], &buffer, [3, 3], &c), "a second factor of another size than its buffer");
     refused(Matrix::product(&buffer, [2, 3], &buffer, [3, 2], &device.buffer::<f32>(5)?), "a product of another size");
-    refused(
-        Matrix::product(&buffer, [2, 3], &buffer, [3, 2], &buffer.slice(1..5)),
-        "a product in the place of a factor",
-    );
+    refused(Matrix::product(&buffer, [2, 3], &buffer, [3, 2], &buffer.slice(1..5)), "a product in the place of a factor");
     refused(Matrix::product(&buffer, [1 << 31, 1 << 31], &buffer, [1 << 31, 2], &c), "sizes beyond what is counted");
-    refused(
-        Matrix::product(&buffer, [2, 3], &foreign, [3, 1], &device.buffer::<f32>(2)?),
-        "a factor of another device",
-    );
+    refused(Matrix::product(&buffer, [2, 3], &foreign, [3, 1], &device.buffer::<f32>(2)?), "a factor of another device");
     Matrix::product(&buffer, [2, 3], &buffer, [3, 2], &c)?;
     Ok(())
 }
@@ -659,25 +606,12 @@ fn arguments_that_do_not_fit_are_refused() -> Result<()> {
 fn products_in_any_order_are_near_the_exact_ones() -> Result<()> {
     let device = Devices::tested();
     let mut random = Random::new(12);
-    let sizes = [
-        [0, 0, 0],
-        [1, 1, 1],
-        [3, 0, 2],
-        [0, 4, 2],
-        [2, 4, 0],
-        [5, 7, 3],
-        [6, 256, 16],
-        [7, 257, 17],
-        [13, 600, 33],
-        [100, 3, 130],
-    ];
+    let sizes = [[0, 0, 0], [1, 1, 1], [3, 0, 2], [0, 4, 2], [2, 4, 0], [5, 7, 3], [6, 256, 16], [7, 257, 17], [13, 600, 33], [100, 3, 130]];
     for [rows, inner, columns] in sizes {
         for whole in [true, false] {
             let mut factor = |count: usize| -> Vec<f32> {
                 let number = |random: &mut Random| random.below(2001) as f32 - 1000.0;
-                (0..count)
-                    .map(|_| if whole { number(&mut random) / 125.0 } else { number(&mut random) * 0.0123 })
-                    .collect()
+                (0..count).map(|_| if whole { number(&mut random) / 125.0 } else { number(&mut random) * 0.0123 }).collect()
             };
             let (a, b) = (factor(rows * inner), factor(inner * columns));
             let ((_, a_buffer), (_, b_buffer)) = (inside(&device, &a, 7.0)?, inside(&device, &b, 7.0)?);
@@ -686,9 +620,7 @@ fn products_in_any_order_are_near_the_exact_ones() -> Result<()> {
             Matrix::product_in_any_order(&a_buffer, a_size, &b_buffer, b_size, &c_buffer)?;
             // The sum of the sizes of all products bounds how far rounding goes.
             let sizes = multiplied(&absolute(&a), &absolute(&b), [rows, inner, columns]);
-            for ((got, exact), size) in
-                c_buffer.read()?.into_iter().zip(multiplied(&a, &b, [rows, inner, columns])).zip(sizes)
-            {
+            for ((got, exact), size) in c_buffer.read()?.into_iter().zip(multiplied(&a, &b, [rows, inner, columns])).zip(sizes) {
                 let bound = size * (inner as f32 + 2.0) * f32::EPSILON;
                 assert!((got - exact).abs() <= bound, "{rows} by {inner} by {columns}: {got}, not {exact}");
             }
@@ -698,10 +630,7 @@ fn products_in_any_order_are_near_the_exact_ones() -> Result<()> {
     let (a, c) = (device.buffer::<f32>(6)?, device.buffer::<f32>(4)?);
     refused(Matrix::product_in_any_order(&a, [2, 3], &a, [2, 3], &c), "factors whose sizes do not meet");
     refused(Matrix::product_in_any_order(&a, [2, 3], &a, [3, 2], &a.slice(..4)), "a product in the place of a factor");
-    refused(
-        Matrix::product_in_any_order(&a, [2, 3], &Devices::reference().buffer(6)?, [3, 2], &c),
-        "matrices of two devices",
-    );
+    refused(Matrix::product_in_any_order(&a, [2, 3], &Devices::reference().buffer(6)?, [3, 2], &c), "matrices of two devices");
     Ok(())
 }
 

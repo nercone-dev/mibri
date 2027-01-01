@@ -47,24 +47,18 @@ fn fragment(color: Float3, _view: View) -> Float4 {
 
 /// The handles of a window, in the way that Mibri takes them.
 fn handles(window: &winit::window::Window) -> Option<Window> {
-    let pointer =
-        |pointer: Option<std::ptr::NonNull<std::ffi::c_void>>| pointer.map_or(null_mut(), |pointer| pointer.as_ptr());
+    let pointer = |pointer: Option<std::ptr::NonNull<std::ffi::c_void>>| pointer.map_or(null_mut(), |pointer| pointer.as_ptr());
     let display = window.display_handle().ok()?.as_raw();
     Some(match (window.window_handle().ok()?.as_raw(), display) {
         (RawWindowHandle::AppKit(handle), _) => Window::AppKit { view: handle.ns_view.as_ptr() },
         (RawWindowHandle::Wayland(handle), RawDisplayHandle::Wayland(display)) => {
             Window::Wayland { display: display.display.as_ptr(), surface: handle.surface.as_ptr() }
         }
-        (RawWindowHandle::Xlib(handle), RawDisplayHandle::Xlib(display)) => {
-            Window::Xlib { display: pointer(display.display), window: handle.window }
+        (RawWindowHandle::Xlib(handle), RawDisplayHandle::Xlib(display)) => Window::Xlib { display: pointer(display.display), window: handle.window },
+        (RawWindowHandle::Xcb(handle), RawDisplayHandle::Xcb(display)) => Window::Xcb { connection: pointer(display.connection), window: handle.window.get() },
+        (RawWindowHandle::Win32(handle), _) => {
+            Window::Win32 { instance: handle.hinstance.map_or(null_mut(), |instance| instance.get() as *mut _), window: handle.hwnd.get() as *mut _ }
         }
-        (RawWindowHandle::Xcb(handle), RawDisplayHandle::Xcb(display)) => {
-            Window::Xcb { connection: pointer(display.connection), window: handle.window.get() }
-        }
-        (RawWindowHandle::Win32(handle), _) => Window::Win32 {
-            instance: handle.hinstance.map_or(null_mut(), |instance| instance.get() as *mut _),
-            window: handle.hwnd.get() as *mut _,
-        },
         _ => return None,
     })
 }

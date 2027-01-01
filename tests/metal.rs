@@ -100,11 +100,7 @@ fn kernels_come_with_the_program_as_source() -> mibri::Result<()> {
         Box::leak(Box::new(unsafe { Precompiled::new(table.leak()) }))
     };
 
-    let options = DeviceOptions {
-        engines: Engines::only(Engine::Precompiled),
-        precompiled: vec![precompiled],
-        ..DeviceOptions::default()
-    };
+    let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), precompiled: vec![precompiled], ..DeviceOptions::default() };
     let device = device(options).expect("the GPU is still there");
     let values = device.buffer_from(&[1u32, 2, 3])?;
     device.run(scale(&values, 3), 3)?;
@@ -125,19 +121,14 @@ fn source_that_metal_refuses_is_passed_over() -> mibri::Result<()> {
     let idle = Device::from_backend(Box::new(IdleBackend::new(info, target, kernels.clone())));
     idle.run(scale(&idle.buffer::<u32>(1)?, 5), 1)?;
     let kernel = kernels.lock().expect("no thread panicked").pop().expect("the device was asked for the kernel");
-    let table =
-        vec![(Format::MSL.fingerprint(&kernel).0, Code::Bytes(b"kernel void mibri_kernel() { this is no source; }"))];
+    let table = vec![(Format::MSL.fingerprint(&kernel).0, Code::Bytes(b"kernel void mibri_kernel() { this is no source; }"))];
     let precompiled: &'static Precompiled = {
         // SAFETY: the table holds what the kernels were written to.
         Box::leak(Box::new(unsafe { Precompiled::new(table.leak()) }))
     };
 
     // Alone it is an error, which names what Metal said.
-    let options = DeviceOptions {
-        engines: Engines::only(Engine::Precompiled),
-        precompiled: vec![precompiled],
-        ..DeviceOptions::default()
-    };
+    let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), precompiled: vec![precompiled], ..DeviceOptions::default() };
     let device = self::device(options).expect("the GPU is still there");
     let values = device.buffer_from(&[1u32, 2, 3])?;
     match device.run(scale(&values, 5), 3) {

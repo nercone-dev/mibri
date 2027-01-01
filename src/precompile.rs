@@ -68,8 +68,7 @@ pub struct Profile {
 impl Profile {
     fn new(backend: BackendKind, target: Target, format: Format) -> Self {
         let name = format!("{backend} (rehearsal)");
-        let info =
-            DeviceInfo { backend, name, index: 0, memory: 0, float64: target.float64, atomic64: target.atomic64 };
+        let info = DeviceInfo { backend, name, index: 0, memory: 0, float64: target.float64, atomic64: target.atomic64 };
         Self { info, target, format, architecture: None }
     }
 
@@ -224,8 +223,7 @@ impl Precompiler {
         let bytes = format.write(kernel, &name)?;
         match (format, kernel.shape) {
             (Format::Rust, Shape::Row) => {
-                let source =
-                    String::from_utf8(bytes).map_err(|_| Error::Compile("the kernel is no text".to_owned()))?;
+                let source = String::from_utf8(bytes).map_err(|_| Error::Compile("the kernel is no text".to_owned()))?;
                 self.kernels.insert(fingerprint, (format, source));
                 Ok(())
             }
@@ -245,9 +243,7 @@ impl Precompiler {
                     functions.push('\n');
                     format!("::mibri::precompile::Code::Row(kernel_{fingerprint})")
                 }
-                _ => format!(
-                    "::mibri::precompile::Code::Bytes(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/mibri/{code}\")))"
-                ),
+                _ => format!("::mibri::precompile::Code::Bytes(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/mibri/{code}\")))"),
             };
             let _ = writeln!(table, "        ({:?}, {code}),", fingerprint.0);
         }

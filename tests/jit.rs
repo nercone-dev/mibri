@@ -8,8 +8,8 @@ mod common;
 use common::Devices;
 use mibri::compile::{interpreter, jit};
 use mibri::ir::{
-    Access, Arithmetic, Array, AtomicOp, Axis, BinaryOp, Block, Bound, Builder, Kernel, Local, Operation, Parameter,
-    Repeat, Scalar, Shape, Statement, Target, Validator, Value,
+    Access, Arithmetic, Array, AtomicOp, Axis, BinaryOp, Block, Bound, Builder, Kernel, Local, Operation, Parameter, Repeat, Scalar, Shape, Statement, Target,
+    Validator, Value,
 };
 use mibri::{Buffer, Device, Engine, Error, Invocation};
 
@@ -29,8 +29,7 @@ impl Mix {
 struct Record;
 
 impl Record {
-    const ATOMIC: [AtomicOp; 7] =
-        [AtomicOp::Add, AtomicOp::And, AtomicOp::Or, AtomicOp::Xor, AtomicOp::Min, AtomicOp::Max, AtomicOp::Exchange];
+    const ATOMIC: [AtomicOp; 7] = [AtomicOp::Add, AtomicOp::And, AtomicOp::Or, AtomicOp::Xor, AtomicOp::Min, AtomicOp::Max, AtomicOp::Exchange];
 
     fn with<R>(work: impl FnOnce(&mut Builder) -> R) -> R {
         Builder::with(work)
@@ -217,8 +216,7 @@ impl Call {
                 Argument::Buffer(memory, length) => slots.extend([memory.as_mut_ptr() as u64, *length as u64]),
             }
         }
-        let code =
-            (engine == Engine::JIT).then(|| jit::Code::new(&self.kernel).expect("the kernel becomes machine code"));
+        let code = (engine == Engine::JIT).then(|| jit::Code::new(&self.kernel).expect("the kernel becomes machine code"));
         let steps = interpreter::Program::new(&self.kernel).expect("the interpreter takes every kernel");
         // Rows come in pieces, as from the threads of a device.
         let middle = width / 3;
@@ -299,8 +297,7 @@ fn arguments_arrive_from_every_slot() {
     const BEFORE: usize = 5000;
     let read = [Scalar::Bool, Scalar::U8, Scalar::I8, Scalar::U16, Scalar::I16, Scalar::U32, Scalar::I32];
     let read: Vec<Scalar> = read.into_iter().chain([Scalar::U64, Scalar::I64, Scalar::F32, Scalar::F64]).collect();
-    let values: Vec<u64> =
-        read.iter().enumerate().map(|(number, scalar)| Mix::of(number as u64) & scalar.mask()).collect();
+    let values: Vec<u64> = read.iter().enumerate().map(|(number, scalar)| Mix::of(number as u64) & scalar.mask()).collect();
     for before in [0, BEFORE] {
         let kinds = read.clone();
         let record = move || {
@@ -369,8 +366,7 @@ fn many_values_at_once_keep_their_bits() {
     let arguments = vec![Argument::words(&inputs), Argument::words(&[0; 2 * INVOCATIONS as usize])];
     let results = Call::new(record, arguments, INVOCATIONS).buffers().remove(1);
     for (i, results) in results.chunks(2).enumerate() {
-        let integers: Vec<u64> =
-            inputs.iter().enumerate().map(|(number, x)| (x ^ i as u64).wrapping_add(number as u64)).collect();
+        let integers: Vec<u64> = inputs.iter().enumerate().map(|(number, x)| (x ^ i as u64).wrapping_add(number as u64)).collect();
         let floats: Vec<f64> = inputs.iter().map(|x| ((x ^ i as u64) as u16) as f64 * 1.5).collect();
         let (mut sum, mut total) = (integers[LIVE - 1], floats[LIVE - 1]);
         for number in (0..LIVE - 1).rev() {
@@ -418,11 +414,7 @@ fn loops_carry_more_variables_than_there_are_registers() {
         });
         let (mut sum, mut total) = (variables[0], variables[1]);
         for number in (2..VARIABLES).step_by(2) {
-            sum = Record::binary(
-                BinaryOp::Xor,
-                Record::binary(BinaryOp::Shl, sum, Record::constant(Scalar::U64, 1)),
-                variables[number],
-            );
+            sum = Record::binary(BinaryOp::Xor, Record::binary(BinaryOp::Shl, sum, Record::constant(Scalar::U64, 1)), variables[number]);
             total = Record::binary(BinaryOp::Add, total, variables[number + 1]);
         }
         let first = Record::binary(BinaryOp::Mul, i, Record::index(2));
@@ -663,11 +655,7 @@ fn arrays_hold_every_type_and_fill_the_stack() {
                 Record::set(other, j, Record::constant(Scalar::U64, 9));
             });
             let element = |j: Value| {
-                let mixed = Record::binary(
-                    BinaryOp::Mul,
-                    Record::binary(BinaryOp::Add, Record::cast(j, Scalar::U64), seed),
-                    seed,
-                );
+                let mixed = Record::binary(BinaryOp::Mul, Record::binary(BinaryOp::Add, Record::cast(j, Scalar::U64), seed), seed);
                 Record::from_bits(mixed, scalar)
             };
             Record::count(Record::index(0), Record::index(length), &mut [], |j, _, _| {
@@ -706,17 +694,12 @@ fn live(live: u32) -> Kernel {
         let wide = Record::cast(i, Scalar::U64);
         // SAFETY: every index of the kernel is inside of its buffer.
         Record::with(|builder| unsafe { builder.set_unchecked(true) });
-        let load =
-            |number: u32| Record::binary(BinaryOp::Add, Record::load(x, Record::index(number), 0, Scalar::U64), wide);
+        let load = |number: u32| Record::binary(BinaryOp::Add, Record::load(x, Record::index(number), 0, Scalar::U64), wide);
         let values: Vec<Value> = (0..live).map(load).collect();
         Record::set(array, Record::index(0), values[0]);
         let mut sum = Record::get(array, Record::index(0));
         for value in values.into_iter().skip(1) {
-            sum = Record::binary(
-                BinaryOp::Add,
-                Record::binary(BinaryOp::Mul, sum, Record::constant(Scalar::U64, 3)),
-                value,
-            );
+            sum = Record::binary(BinaryOp::Add, Record::binary(BinaryOp::Mul, sum, Record::constant(Scalar::U64, 3)), value);
         }
         Record::store(out, i, 0, sum);
     });
@@ -731,9 +714,7 @@ fn frames_have_a_bound() {
     // Values without a register take 8 bytes each. Up to the bound the kernel is
     // translated, and beyond it refused.
     let fits = (jit::Code::FRAME - arrays) / 8;
-    let expected = |live: u32, i: u64| {
-        (0..live as u64).fold(0u64, |sum, x| sum.wrapping_mul(3).wrapping_add(Mix::of(x).wrapping_add(i)))
-    };
+    let expected = |live: u32, i: u64| (0..live as u64).fold(0u64, |sum, x| sum.wrapping_mul(3).wrapping_add(Mix::of(x).wrapping_add(i)));
     let inputs: Vec<u64> = (0..2 * fits as u64).map(Mix::of).collect();
     let arguments = vec![Argument::words(&inputs), Argument::words(&[0; 3])];
 
@@ -744,10 +725,7 @@ fn frames_have_a_bound() {
     let call = Call { kernel: live(too_many), arguments, size: [3, 1, 1] };
     let refused = jit::Code::new(&call.kernel);
     assert!(matches!(refused, Err(Error::Compile(_))), "{:?}", refused.map(|_| "translated"));
-    assert_eq!(
-        call.run(Engine::Interpreter).remove(1),
-        [expected(too_many, 0), expected(too_many, 1), expected(too_many, 2)]
-    );
+    assert_eq!(call.run(Engine::Interpreter).remove(1), [expected(too_many, 0), expected(too_many, 1), expected(too_many, 2)]);
 }
 
 #[test]
@@ -806,8 +784,7 @@ fn kernels_may_be_longer_than_short_jumps_reach() {
             Record::repeat(&mut variables, |variables, repeat| {
                 let (three, one) = (Record::constant(Scalar::U8, 3), Record::constant(Scalar::U8, 1));
                 for _ in 0..STEPS {
-                    variables[0] =
-                        Record::binary(BinaryOp::Add, Record::binary(BinaryOp::Mul, variables[0], three), one);
+                    variables[0] = Record::binary(BinaryOp::Add, Record::binary(BinaryOp::Mul, variables[0], three), one);
                 }
                 variables[1] = Record::binary(BinaryOp::Add, variables[1], Record::index(1));
                 let done = Record::binary(BinaryOp::Eq, variables[1], Record::index(2));
@@ -890,9 +867,7 @@ fn atomic_operations_lose_nothing_between_threads() -> mibri::Result<()> {
         };
         let of = |scalar: Scalar| start.map(|bits| bits & scalar.mask());
         contend(&device, (op, Scalar::U32), &of(Scalar::U32), &start.map(|bits| bits as u32), |cell| *cell as u64)?;
-        contend(&device, (op, Scalar::I32), &of(Scalar::I32), &start.map(|bits| bits as i32), |cell| {
-            *cell as u32 as u64
-        })?;
+        contend(&device, (op, Scalar::I32), &of(Scalar::I32), &start.map(|bits| bits as i32), |cell| *cell as u32 as u64)?;
         contend(&device, (op, Scalar::U64), &start, &start, |cell| *cell)?;
         contend(&device, (op, Scalar::I64), &start, &start.map(|bits| bits as i64), |cell| *cell as u64)?;
     }
@@ -931,11 +906,7 @@ fn an_exchange_gives_every_value_to_one_invocation() -> mibri::Result<()> {
         let mut seen = out.read()?;
         seen.push(last);
         seen.sort_unstable();
-        assert!(
-            seen.into_iter().eq(0..=INVOCATIONS as u64),
-            "an exchange of {} lost or doubled a value",
-            scalar.name()
-        );
+        assert!(seen.into_iter().eq(0..=INVOCATIONS as u64), "an exchange of {} lost or doubled a value", scalar.name());
     }
     Ok(())
 }
@@ -1025,14 +996,7 @@ fn compare_exchange_compares_bits_and_gives_the_old_value() {
         for number in 0..count {
             let stored = if cells[number] == expected[number] { 0x1234 } else { cells[number] };
             let seen = (old[number], left[number]);
-            assert_eq!(
-                seen,
-                (cells[number], stored),
-                "{}: {:#x} for {:#x}",
-                scalar.name(),
-                cells[number],
-                expected[number]
-            );
+            assert_eq!(seen, (cells[number], stored), "{}: {:#x} for {:#x}", scalar.name(), cells[number], expected[number]);
         }
     }
 }
@@ -1050,17 +1014,12 @@ fn a_value_that_was_loaded_does_not_change() -> mibri::Result<()> {
         Record::atomic(AtomicOp::Add, cell, Record::index(0), Record::index(1));
         let loaded = Record::load(cell, Record::index(0), 0, Scalar::U32);
         // More values than registers stay needed between two uses of it.
-        let others: Vec<Value> =
-            (0..64).map(|number| Record::binary(BinaryOp::Add, i, Record::index(number + 1))).collect();
+        let others: Vec<Value> = (0..64).map(|number| Record::binary(BinaryOp::Add, i, Record::index(number + 1))).collect();
         // The same sum in two orders, which the builder takes for two values.
         let first = others.iter().fold(loaded, |sum, other| Record::binary(BinaryOp::Add, sum, *other));
         let again = others.iter().rev().fold(loaded, |sum, other| Record::binary(BinaryOp::Add, sum, *other));
         let twice = Record::binary(BinaryOp::Sub, Record::binary(BinaryOp::Add, loaded, loaded), loaded);
-        let differ = Record::binary(
-            BinaryOp::Or,
-            Record::binary(BinaryOp::Xor, first, again),
-            Record::binary(BinaryOp::Xor, twice, loaded),
-        );
+        let differ = Record::binary(BinaryOp::Or, Record::binary(BinaryOp::Xor, first, again), Record::binary(BinaryOp::Xor, twice, loaded));
         Record::store(out, i, 0, differ);
     });
     device.run(invocation, INVOCATIONS)?;
@@ -1082,15 +1041,7 @@ impl Hand {
     const MANY: u32 = 40;
 
     fn new(parameters: Vec<Parameter>) -> Self {
-        let mut kernel = Kernel {
-            shape: Shape::Row,
-            parameters,
-            types: Vec::new(),
-            locals: Vec::new(),
-            arrays: Vec::new(),
-            body: Block::new(),
-            trusted: true,
-        };
+        let mut kernel = Kernel { shape: Shape::Row, parameters, types: Vec::new(), locals: Vec::new(), arrays: Vec::new(), body: Block::new(), trusted: true };
         let i = kernel.value(Scalar::U32);
         Self { kernel, i }
     }
@@ -1183,8 +1134,7 @@ impl Hand {
 fn variables_keep_what_was_stored_in_an_earlier_round() {
     const ROUNDS: u64 = 6;
     let elements: Vec<u64> = (0..Hand::MANY as u64).map(Mix::of).collect();
-    let buffers =
-        vec![Parameter::Buffer { stride: 8, writable: false }, Parameter::Buffer { stride: 8, writable: true }];
+    let buffers = vec![Parameter::Buffer { stride: 8, writable: false }, Parameter::Buffer { stride: 8, writable: true }];
     let fold = |values: &[u64]| values.iter().fold(0u64, |sum, value| sum.wrapping_mul(31).wrapping_add(*value));
     let crowded = |round: u64| Hand::crowded(&elements, round);
     let run = |kernel: Kernel| {
@@ -1251,8 +1201,7 @@ fn variables_keep_what_was_stored_in_an_earlier_round() {
         let crowd = hand.crowd(block, 0, round);
         hand.collect(block, 1, crowd);
     });
-    let expected =
-        |i: u64| (0..ROUNDS).flat_map(|round| [if i % 2 == 0 { 5 } else { 100 }, crowded(round)]).collect::<Vec<u64>>();
+    let expected = |i: u64| (0..ROUNDS).flat_map(|round| [if i % 2 == 0 { 5 } else { 100 }, crowded(round)]).collect::<Vec<u64>>();
     let results = run(hand.rows(body));
     assert_eq!(results, [0, 1, 2, 3].map(|i| fold(&expected(i))), "a store in a loop before");
 }
@@ -1265,13 +1214,11 @@ fn elements_are_reached_from_an_index_and_a_distance() {
     const INVOCATIONS: u32 = 5;
     let distances: [i32; 15] = [-70_000, -4097, -300, -129, -33, -5, -1, 0, 1, 7, 31, 300, 4096, 5000, 70_000];
     // (the size of a scalar, the stride of the elements, the offset in them)
-    let layouts: [(u32, u32, u32); 7] =
-        [(1, 1, 0), (2, 2, 0), (4, 4, 0), (8, 8, 0), (4, 24, 8), (8, 40, 16), (8, 65536, 256)];
+    let layouts: [(u32, u32, u32); 7] = [(1, 1, 0), (2, 2, 0), (4, 4, 0), (8, 8, 0), (4, 24, 8), (8, 40, 16), (8, 65536, 256)];
     for (bytes, stride, offset) in layouts {
         // Strides that take the constant part of the address beyond 2^24 are
         // tried with few distances: their buffers are large.
-        let distances: Vec<i32> =
-            distances.into_iter().filter(|distance| stride < 65536 || distance.abs() <= 300).collect();
+        let distances: Vec<i32> = distances.into_iter().filter(|distance| stride < 65536 || distance.abs() <= 300).collect();
         let far = if stride < 65536 { FAR } else { 300 };
         let scalar = [Scalar::U8, Scalar::U16, Scalar::U32, Scalar::U64][bytes.trailing_zeros() as usize];
         let length = far + INVOCATIONS;
@@ -1286,8 +1233,7 @@ fn elements_are_reached_from_an_index_and_a_distance() {
             body.push(Statement::Store { access: access(1), value: loaded });
             // Atomic operations take the same places.
             if bytes >= 4 {
-                let old =
-                    hand.compute(&mut body, Operation::Atomic { op: AtomicOp::Add, access: access(2), value: loaded });
+                let old = hand.compute(&mut body, Operation::Atomic { op: AtomicOp::Add, access: access(2), value: loaded });
                 let sum = hand.binary(&mut body, BinaryOp::Add, old, loaded);
                 let one = hand.constant(&mut body, scalar, 1);
                 let new = hand.binary(&mut body, BinaryOp::Add, sum, one);
@@ -1302,15 +1248,10 @@ fn elements_are_reached_from_an_index_and_a_distance() {
             let value = |element: u32| Mix::of(element as u64) & scalar.mask();
             for element in 0..length {
                 let at = element as usize * stride as usize + offset as usize;
-                source[at..at + bytes as usize]
-                    .copy_from_slice(&value(element).to_ne_bytes()[low..low + bytes as usize]);
+                source[at..at + bytes as usize].copy_from_slice(&value(element).to_ne_bytes()[low..low + bytes as usize]);
             }
             let source = source.chunks(8).map(|chunk| u64::from_ne_bytes(chunk.try_into().expect("whole words")));
-            let arguments = vec![
-                Argument::Buffer(source.collect(), length),
-                Argument::bytes(stride, length, 0xa5),
-                Argument::bytes(stride, length, 0),
-            ];
+            let arguments = vec![Argument::Buffer(source.collect(), length), Argument::bytes(stride, length, 0xa5), Argument::bytes(stride, length, 0)];
             let mut results = Call { kernel, arguments, size: [INVOCATIONS, 1, 1] }.buffers();
             let (changed, stored) = (results.remove(2), results.remove(1));
             let bytes_of = |words: Vec<u64>| words.into_iter().flat_map(u64::to_ne_bytes).collect::<Vec<u8>>();
@@ -1319,14 +1260,12 @@ fn elements_are_reached_from_an_index_and_a_distance() {
             for element in far..far + INVOCATIONS {
                 let at = element as usize * stride as usize + offset as usize;
                 let bits = value(element);
-                expected_stored[at..at + bytes as usize]
-                    .copy_from_slice(&bits.to_ne_bytes()[low..low + bytes as usize]);
+                expected_stored[at..at + bytes as usize].copy_from_slice(&bits.to_ne_bytes()[low..low + bytes as usize]);
                 if bytes >= 4 {
                     // Zero plus the value, which is what was expected there: so
                     // one more is stored.
                     let bits = Arithmetic::binary(BinaryOp::Add, scalar, bits, 1).expect("integers are added");
-                    expected_changed[at..at + bytes as usize]
-                        .copy_from_slice(&bits.to_ne_bytes()[low..low + bytes as usize]);
+                    expected_changed[at..at + bytes as usize].copy_from_slice(&bits.to_ne_bytes()[low..low + bytes as usize]);
                 }
             }
             let layout = (bytes, stride, offset, distance);

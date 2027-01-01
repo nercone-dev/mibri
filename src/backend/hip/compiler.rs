@@ -5,14 +5,7 @@ use std::ptr::{null, null_mut};
 
 /// HIPRTC, the compiler for C++ that comes with HIP.
 pub struct Compiler {
-    create: unsafe extern "C" fn(
-        *mut *mut c_void,
-        *const c_char,
-        *const c_char,
-        c_int,
-        *const *const c_char,
-        *const *const c_char,
-    ) -> c_int,
+    create: unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int,
     compile: unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int,
     log_size: unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int,
     log: unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int,
@@ -101,11 +94,9 @@ impl Compiler {
     /// Compiles source to machine code for an architecture, such as `gfx1201`, or for
     /// the device that the calling thread works with.
     pub fn compile(&self, source: String, architecture: Option<&str>) -> Result<Vec<u8>> {
-        let source =
-            CString::new(source).map_err(|_| Error::Compile("the source of the kernel has a zero".to_owned()))?;
+        let source = CString::new(source).map_err(|_| Error::Compile("the source of the kernel has a zero".to_owned()))?;
         let target = architecture.map(|name| CString::new(format!("--offload-arch={name}")));
-        let target =
-            target.transpose().map_err(|_| Error::Invalid("the name of the architecture has a zero".to_owned()))?;
+        let target = target.transpose().map_err(|_| Error::Invalid("the name of the architecture has a zero".to_owned()))?;
         let options: Vec<_> = Self::OPTIONS.into_iter().chain(target.as_deref()).map(CStr::as_ptr).collect();
         let mut program = null_mut();
         // SAFETY: the source lives until the call returns; there is no name and no

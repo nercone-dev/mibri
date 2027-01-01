@@ -105,12 +105,7 @@ impl Sort {
 
     /// Counts how often each digit occurs in each block.
     #[kernel]
-    fn count<K: Key, const DIGITS: usize, const BLOCK: u32>(
-        keys: &[K],
-        counts: &mut [u32],
-        shift: K::Rank,
-        flip: K::Rank,
-    ) {
+    fn count<K: Key, const DIGITS: usize, const BLOCK: u32>(keys: &[K], counts: &mut [u32], shift: K::Rank, flip: K::Rank) {
         let found = Array::<u32, DIGITS>::filled(0);
         let first = Grid::id().x * BLOCK;
         let count = (keys.len() - first).min(BLOCK);
@@ -181,11 +176,7 @@ impl Sort {
         }
     }
 
-    fn passes<K: Key, V: KernelType, const DIGITS: usize, const BLOCK: u32>(
-        keys: &Buffer<K>,
-        values: Option<&Buffer<V>>,
-        order: Order,
-    ) -> Result<()> {
+    fn passes<K: Key, V: KernelType, const DIGITS: usize, const BLOCK: u32>(keys: &Buffer<K>, values: Option<&Buffer<V>>, order: Order) -> Result<()> {
         let device = keys.device();
         let blocks = keys.count()?.div_ceil(BLOCK);
         let counts = device.buffer::<u32>(blocks as usize * DIGITS)?;
@@ -203,8 +194,7 @@ impl Sort {
             device.run(Self::count::<K, DIGITS, BLOCK>(&keys[0], &counts, shift, flip), blocks)?;
             Scan::exclusive(&counts, &starts)?;
             let ([from, to], [values_from, values_to]) = (&keys, &values);
-            let scatter =
-                Self::scatter::<K, V, DIGITS, BLOCK>(from, values_from, &starts, to, values_to, shift, flip, pairs);
+            let scatter = Self::scatter::<K, V, DIGITS, BLOCK>(from, values_from, &starts, to, values_to, shift, flip, pairs);
             device.run(scatter, blocks)?;
             keys.swap(0, 1);
             values.swap(0, 1);

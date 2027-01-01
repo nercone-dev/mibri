@@ -125,18 +125,12 @@ impl Driver {
     ///
     /// The library has the functions of `names`, with the arguments that
     /// [`Functions`] says.
-    pub unsafe fn load(
-        kind: BackendKind,
-        libraries: &[&str],
-        names: &Names,
-        vendor: impl FnOnce(&Library) -> Result<Box<dyn Vendor>>,
-    ) -> Result<Self> {
+    pub unsafe fn load(kind: BackendKind, libraries: &[&str], names: &Names, vendor: impl FnOnce(&Library) -> Result<Box<dyn Vendor>>) -> Result<Self> {
         let library = Library::open(libraries)?;
         // SAFETY: as the caller says.
         let functions = unsafe { Functions::load(&library, names) }?;
         let vendor = vendor(&library)?;
-        let driver =
-            Self { kind, functions, vendor, lost: Mutex::default(), queues: Mutex::default(), _library: library };
+        let driver = Self { kind, functions, vendor, lost: Mutex::default(), queues: Mutex::default(), _library: library };
         // SAFETY: zero is the only flag that there is.
         driver.check(unsafe { (functions.initialize)(0) }, "starting the driver")?;
         Ok(driver)

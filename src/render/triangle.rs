@@ -268,24 +268,11 @@ impl Triangle {
 
     /// The triangle of each three indices, or of each three vertices.
     #[kernel]
-    pub(super) fn setup(
-        indices: &[u32],
-        corners: &[Corner],
-        triangles: &mut [Triangle],
-        start: u32,
-        size: UInt2,
-        faces: UInt2,
-        #[constant] indexed: bool,
-    ) {
+    pub(super) fn setup(indices: &[u32], corners: &[Corner], triangles: &mut [Triangle], start: u32, size: UInt2, faces: UInt2, #[constant] indexed: bool) {
         let number = Grid::id().x;
         let first = (start + number) * 3;
-        let vertices = if indexed {
-            Vector3::of(indices[first], indices[first + 1], indices[first + 2])
-        } else {
-            Vector3::of(first, first + 1, first + 2)
-        };
-        triangles[number] =
-            Self::new(corners[vertices.x], corners[vertices.y], corners[vertices.z], vertices, size, faces);
+        let vertices = if indexed { Vector3::of(indices[first], indices[first + 1], indices[first + 2]) } else { Vector3::of(first, first + 1, first + 2) };
+        triangles[number] = Self::new(corners[vertices.x], corners[vertices.y], corners[vertices.z], vertices, size, faces);
     }
 
     /// Counts each triangle in the bins of the tiles that it reaches, or adds it to
@@ -293,14 +280,7 @@ impl Triangle {
     /// [`Tile::FEW`] tiles goes to blocks of tiles instead: `tiles` is how many tiles
     /// the picture has along x and y, and the bins of the blocks lie behind theirs.
     #[kernel]
-    pub(super) fn bin(
-        triangles: &[Triangle],
-        bins: &mut [u32],
-        lists: &mut [u32],
-        tile: u32,
-        tiles: UInt2,
-        #[constant] append: bool,
-    ) {
+    pub(super) fn bin(triangles: &[Triangle], bins: &mut [u32], lists: &mut [u32], tile: u32, tiles: UInt2, #[constant] append: bool) {
         let number = Grid::id().x;
         let triangle = triangles[number];
         if triangle.first.x > triangle.last.x {

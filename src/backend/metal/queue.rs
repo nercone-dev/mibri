@@ -89,11 +89,7 @@ impl Queue {
 
     /// Adds a run of `invocations`: `encode` writes it with the encoder, and is
     /// told the number of its batch.
-    pub fn run(
-        &self,
-        invocations: u64,
-        encode: impl FnOnce(&MTLComputeCommandEncoder, u64) -> Result<()>,
-    ) -> Result<()> {
+    pub fn run(&self, invocations: u64, encode: impl FnOnce(&MTLComputeCommandEncoder, u64) -> Result<()>) -> Result<()> {
         let mut state = self.state();
         state.settle(0);
         if state.open.is_none() {

@@ -51,10 +51,7 @@ impl<P: Pixel> Target<P> {
     pub fn new(color: &Image<P>) -> Result<Self> {
         if color.width().max(color.height()) > Self::LIMIT {
             let (width, height) = (color.width(), color.height());
-            return Err(Error::Invalid(format!(
-                "triangles are drawn into at most {0} by {0} pixels, not {width} by {height}",
-                Self::LIMIT
-            )));
+            return Err(Error::Invalid(format!("triangles are drawn into at most {0} by {0} pixels, not {width} by {height}", Self::LIMIT)));
         }
         Ok(Self { color: color.clone(), depth: None })
     }

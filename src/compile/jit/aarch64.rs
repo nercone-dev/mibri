@@ -389,13 +389,7 @@ impl AArch64 {
             return self.three(Opcode::ADD | Opcode::WIDE | shift << 10, to, place.base, place.index);
         }
         self.immediate(to, place.stride as u64);
-        self.emit(
-            Opcode::UMADDL
-                | (to.0 as u32) << 16
-                | (place.base.0 as u32) << 10
-                | (place.index.0 as u32) << 5
-                | to.0 as u32,
-        );
+        self.emit(Opcode::UMADDL | (to.0 as u32) << 16 | (place.base.0 as u32) << 10 | (place.index.0 as u32) << 5 | to.0 as u32);
     }
 
     /// A load or store of a scalar of a buffer.
@@ -575,8 +569,7 @@ impl Machine for AArch64 {
         // A function saves the registers 19 to 28 for integers, and the low
         // halves of 8 to 15 for floats.
         let integers = frame.integers.iter().filter(|register| register.0 >= 19).map(|register| (*register, false));
-        let floats =
-            frame.floats.iter().filter(|register| (8..16).contains(&register.0)).map(|register| (*register, true));
+        let floats = frame.floats.iter().filter(|register| (8..16).contains(&register.0)).map(|register| (*register, true));
         let saved: Vec<(Register, bool)> = integers.chain(floats).collect();
         let slots = Self::INPUTS + 8 * saved.len() as u32;
         let first = (slots + 8 * frame.slots).next_multiple_of(16);
@@ -781,16 +774,7 @@ impl Machine for AArch64 {
                 self.set(Self::condition(op, scalar), to);
             }
         }
-        if matches!(
-            op,
-            BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Rem
-                | BinaryOp::Shl
-                | BinaryOp::Shr
-        ) {
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Shl | BinaryOp::Shr) {
             self.wrap(scalar, to);
         }
     }

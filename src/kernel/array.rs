@@ -111,9 +111,7 @@ where
     fn lift(self) -> Array<T, N> {
         match self.split_first() {
             // (By their bits: `0.0 == -0.0`, and they are not the same.)
-            Some((first, rest)) if rest.iter().all(|value| Layout::bits(value) == Layout::bits(first)) => {
-                Array::filled(*first)
-            }
+            Some((first, rest)) if rest.iter().all(|value| Layout::bits(value) == Layout::bits(first)) => Array::filled(*first),
             _ => Array::from_values(self),
         }
     }

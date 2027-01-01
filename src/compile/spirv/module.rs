@@ -150,9 +150,7 @@ impl Module {
                 // Without these a device may round to either side, and take
                 // every float for a number.
                 self.capabilities.extend([Capability::RoundingModeRTE, Capability::SignedZeroInfNanPreserve]);
-                self.modes.extend(
-                    [ExecutionMode::RoundingModeRTE, ExecutionMode::SignedZeroInfNanPreserve].map(|mode| (mode, bits)),
-                );
+                self.modes.extend([ExecutionMode::RoundingModeRTE, ExecutionMode::SignedZeroInfNanPreserve].map(|mode| (mode, bits)));
             }
             Type::Block(_) => {
                 self.decorate(id, Decoration::Block, &[]);

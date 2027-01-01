@@ -95,11 +95,7 @@ impl Engines {
 
     /// One engine alone: every kernel that it cannot run is an error.
     pub const fn only(engine: Engine) -> Self {
-        Self {
-            precompiled: matches!(engine, Engine::Precompiled),
-            jit: matches!(engine, Engine::JIT),
-            interpreter: matches!(engine, Engine::Interpreter),
-        }
+        Self { precompiled: matches!(engine, Engine::Precompiled), jit: matches!(engine, Engine::JIT), interpreter: matches!(engine, Engine::Interpreter) }
     }
 }
 
@@ -343,15 +339,12 @@ impl Device {
         for (number, (parameter, argument)) in parameters.iter().zip(arguments).enumerate() {
             match (*parameter, argument) {
                 (Parameter::Value(scalar), Argument::Scalar(given, bits)) if scalar == given => slots.push(bits),
-                (Parameter::Buffer { stride, writable }, Argument::Buffer(binding))
-                    if stride == binding.stride && writable == binding.writable =>
-                {
+                (Parameter::Buffer { stride, writable }, Argument::Buffer(binding)) if stride == binding.stride && writable == binding.writable => {
                     if !binding.device.is(self) {
                         return Err(Error::Invalid(format!("argument {number} is a buffer of another device")));
                     }
-                    let length = u32::try_from(binding.length).map_err(|_| {
-                        Error::Invalid(format!("argument {number} has more than 2^32 elements, which kernels count to"))
-                    })?;
+                    let length = u32::try_from(binding.length)
+                        .map_err(|_| Error::Invalid(format!("argument {number} has more than 2^32 elements, which kernels count to")))?;
                     // Kernels read element 0 in the place of one outside. An empty slice may
                     // lie at the end of the memory, where there is none: any other place does.
                     let offset = if length == 0 { 0 } else { binding.offset };

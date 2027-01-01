@@ -92,8 +92,7 @@ impl<T: KernelType> Lift for T {
     /// The value as constants.
     fn lift(self) -> T::Value {
         let scalars = Layout::of::<T>().into_iter().zip(Layout::bits(&self));
-        let constants =
-            scalars.map(|((_, scalar), bits)| crate::ir::Builder::with(|builder| builder.constant(scalar, bits)));
+        let constants = scalars.map(|((_, scalar), bits)| crate::ir::Builder::with(|builder| builder.constant(scalar, bits)));
         Layout::value::<T>(constants.collect::<Vec<_>>())
     }
 }

@@ -144,11 +144,7 @@ impl Work {
         let source = device.buffer_from(&values)?;
         let target = device.buffer::<T>(Self::LENGTH)?;
 
-        let reduced = [
-            Reduce::sum(&source)?,
-            Reduce::min(&source)?.unwrap_or(values[0]),
-            Reduce::max(&source)?.unwrap_or(values[0]),
-        ];
+        let reduced = [Reduce::sum(&source)?, Reduce::min(&source)?.unwrap_or(values[0]), Reduce::max(&source)?.unwrap_or(values[0])];
         results.extend(Self::bits(&reduced));
         results.extend(Self::bits(&[Reduce::sum(&Products(source.clone(), source.slice(7..)))?]));
         Scan::inclusive(&source, &target)?;
@@ -162,8 +158,7 @@ impl Work {
         Matrix::product(&a, [rows as u32, inner as u32], &b, [inner as u32, columns as u32], &product)?;
         results.extend(Self::bits(&product.read()?));
 
-        let keys: Vec<T> =
-            (0..Self::LENGTH).map(|at| if at % 2 == 0 { T::any(&mut random) } else { T::few(&mut random) }).collect();
+        let keys: Vec<T> = (0..Self::LENGTH).map(|at| if at % 2 == 0 { T::any(&mut random) } else { T::few(&mut random) }).collect();
         let places: Vec<u32> = (0..Self::LENGTH as u32).collect();
         for order in [Order::Ascending, Order::Descending] {
             let (keys, places) = (device.buffer_from(&keys)?, device.buffer_from(&places)?);

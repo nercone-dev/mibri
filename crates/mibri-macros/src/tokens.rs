@@ -51,8 +51,7 @@ impl Code {
             match tree {
                 TokenTree::Punct(punct) if punct.as_char() == '$' => {
                     let number = trees.next().map(|tree| tree.to_string());
-                    let part =
-                        number.and_then(|number| number.parse::<usize>().ok()).and_then(|number| parts.get(number));
+                    let part = number.and_then(|number| number.parse::<usize>().ok()).and_then(|number| parts.get(number));
                     out.extend((*part.expect("a template names parts that it was given")).clone());
                 }
                 TokenTree::Group(group) => {
@@ -107,10 +106,8 @@ pub struct Cursor {
 
 impl Cursor {
     /// The operators of more than one character, the longest first.
-    const OPERATORS: [&'static str; 24] = [
-        "<<=", ">>=", "..=", "...", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=",
-        "<<", ">>", "..", "::", "->", "=>",
-    ];
+    const OPERATORS: [&'static str; 24] =
+        ["<<=", ">>=", "..=", "...", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<", ">>", "..", "::", "->", "=>"];
 
     pub fn new(stream: TokenStream, end: Span) -> Self {
         Self { tokens: stream.into_iter().collect(), at: 0, end }
@@ -284,9 +281,7 @@ impl Cursor {
         loop {
             if self.is_operator("<") {
                 self.skip_generics()?;
-            } else if self.is_operator("::")
-                && (self.ident_at(2).is_some() || self.operator_at(2).is_some_and(|next| next == "<"))
-            {
+            } else if self.is_operator("::") && (self.ident_at(2).is_some() || self.operator_at(2).is_some_and(|next| next == "<")) {
                 self.at += 2;
                 if self.ident().is_some() {
                     self.at += 1;

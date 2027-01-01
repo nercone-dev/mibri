@@ -53,8 +53,7 @@ impl Tested for f32 {
     }
 
     fn distance(self, other: Self) -> u64 {
-        let line =
-            |value: f32| if value < 0.0 { -((value.to_bits() & 0x7fff_ffff) as i64) } else { value.to_bits() as i64 };
+        let line = |value: f32| if value < 0.0 { -((value.to_bits() & 0x7fff_ffff) as i64) } else { value.to_bits() as i64 };
         line(self).abs_diff(line(other))
     }
 }
@@ -114,13 +113,7 @@ fn range(low: f64, high: f64, count: usize) -> Vec<(f64, f64)> {
 }
 
 /// Checks a function of one argument for both float types.
-fn check(
-    function: &'static str,
-    arguments: &[(f64, f64)],
-    limit: u64,
-    single: fn(f32, f32) -> f32,
-    double: fn(f64, f64) -> f64,
-) {
+fn check(function: &'static str, arguments: &[(f64, f64)], limit: u64, single: fn(f32, f32) -> f32, double: fn(f64, f64) -> f64) {
     let worst_single = worst::<f32>(function, arguments, single);
     let worst_double = worst::<f64>(function, arguments, double);
     // The last places of quotients are open on GPUs, and most functions divide once.
@@ -129,8 +122,7 @@ fn check(
     assert!(worst_double <= limit, "{function} of f64 is off by {worst_double} units in the last place");
 }
 
-const EDGES: [(f64, f64); 7] =
-    [(0.0, 0.0), (-0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (f64::INFINITY, 0.0), (f64::NEG_INFINITY, 0.0), (f64::NAN, 0.0)];
+const EDGES: [(f64, f64); 7] = [(0.0, 0.0), (-0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (f64::INFINITY, 0.0), (f64::NEG_INFINITY, 0.0), (f64::NAN, 0.0)];
 
 #[test]
 fn exponentials() {
@@ -165,13 +157,7 @@ fn powers() {
         }
     }
     arguments.extend([(-2.0, 3.0), (-2.0, 2.0), (-8.0, -1.0), (-2.0, 0.5), (0.0, 2.0), (0.0, -2.0), (0.0, 0.0)]);
-    arguments.extend([
-        (f64::NAN, 0.0),
-        (1.0, f64::NAN),
-        (f64::INFINITY, 2.0),
-        (f64::INFINITY, -2.0),
-        (2.0, f64::INFINITY),
-    ]);
+    arguments.extend([(f64::NAN, 0.0), (1.0, f64::NAN), (f64::INFINITY, 2.0), (f64::INFINITY, -2.0), (2.0, f64::INFINITY)]);
     check("powf", &arguments, 16, |x, y| x.powf(y), |x, y| x.powf(y));
     check("powi", &range(-3.0, 3.0, 61)[1..], 4, |x, _| x.powi(-3), |x, _| x.powi(-3));
 }
@@ -221,19 +207,10 @@ fn hyperbolic_functions() {
 fn parts_of_numbers() {
     let mut arguments = range(-5.0, 5.0, 81);
     arguments.extend(EDGES);
-    arguments.extend([
-        (0.5, 0.0),
-        (-0.5, 0.0),
-        (1.5, 0.0),
-        (2.5, 0.0),
-        (-2.5, 0.0),
-        (0.49999997, 0.0),
-        (8388609.0, 0.0),
-    ]);
+    arguments.extend([(0.5, 0.0), (-0.5, 0.0), (1.5, 0.0), (2.5, 0.0), (-2.5, 0.0), (0.49999997, 0.0), (8388609.0, 0.0)]);
     check("round", &arguments, 0, |x, _| x.round(), |x, _| x.round());
     check("fract", &arguments, 0, |x, _| x.fract(), |x, _| x.fract());
-    let signs: Vec<_> =
-        arguments.iter().map(|(x, _)| (*x, -1.0)).chain(arguments.iter().map(|(x, _)| (*x, 0.0))).collect();
+    let signs: Vec<_> = arguments.iter().map(|(x, _)| (*x, -1.0)).chain(arguments.iter().map(|(x, _)| (*x, 0.0))).collect();
     check("copysign", &signs, 0, |x, y| x.copysign(y), |x, y| x.copysign(y));
     // The sign of a zero is its own, where Rust says 1 or -1.
     let numbers: Vec<_> = arguments.iter().copied().filter(|(x, _)| *x != 0.0).collect();
@@ -288,22 +265,15 @@ fn halves_are_converted_exactly() -> mibri::Result<()> {
     let near = |at: usize| {
         let (this, next) = (half(at as u16) as f32, half((at as u16).wrapping_add(1)) as f32);
         let middle = if next.is_finite() { (this + next) / 2.0 } else { this * 1.0002 };
-        [this, middle, f32::from_bits(middle.to_bits() ^ 1), f32::from_bits((at as u32).wrapping_mul(0x9e37_79b9))]
-            [at % 4]
+        [this, middle, f32::from_bits(middle.to_bits() ^ 1), f32::from_bits((at as u32).wrapping_mul(0x9e37_79b9))][at % 4]
     };
     let normal = |number: f32| if number.is_subnormal() { 0.0 } else { number };
     let numbers: Vec<f32> = (0..bits.len()).map(|at| normal(near(at / 4 * 4 + at % 4))).collect();
     let (unpacked, packed) = (device.buffer::<f32>(bits.len())?, device.buffer::<u16>(bits.len())?);
-    device.run(
-        halves(&device.buffer_from(&bits)?, &device.buffer_from(&numbers)?, &unpacked, &packed),
-        bits.len() as u32,
-    )?;
+    device.run(halves(&device.buffer_from(&bits)?, &device.buffer_from(&numbers)?, &unpacked, &packed), bits.len() as u32)?;
     for (bits, number) in bits.iter().zip(unpacked.read()?) {
         let exact = half(*bits) as f32;
-        assert!(
-            number.to_bits() == exact.to_bits() || (number.is_nan() && exact.is_nan()),
-            "{bits:#x}: {number}, not {exact}"
-        );
+        assert!(number.to_bits() == exact.to_bits() || (number.is_nan() && exact.is_nan()), "{bits:#x}: {number}, not {exact}");
     }
     for (number, bits) in numbers.iter().zip(packed.read()?) {
         let exact = nearest(*number);

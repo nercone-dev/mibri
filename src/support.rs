@@ -4,9 +4,7 @@
 //! `mibri-macros` has to be of the same version as `mibri`.
 
 use crate::ir::{self, Branch, Builder, Repeat, Statement, UnaryOp, Value};
-use crate::kernel::{
-    Array, Expr, Integer, KernelType, Layout, Lift, Merge, Number, Primitive, Vector2, Vector3, Vector4, View, ViewMut,
-};
+use crate::kernel::{Array, Expr, Integer, KernelType, Layout, Lift, Merge, Number, Primitive, Vector2, Vector3, Vector4, View, ViewMut};
 use std::ops::Index;
 
 pub use crate::device::{Constant, Invocation, Key, Resource};
@@ -81,10 +79,7 @@ impl Support {
     ///
     /// If variables stand for other arrays or buffers than before.
     fn stay(places: &[u32], variables: &[&mut dyn Merge]) {
-        assert!(
-            places == Self::places(variables),
-            "which array or buffer a variable is cannot depend on a value of the kernel"
-        );
+        assert!(places == Self::places(variables), "which array or buffer a variable is cannot depend on a value of the kernel");
     }
 
     fn assign(variables: &mut [&mut dyn Merge], scalars: &[Value]) {
@@ -115,11 +110,7 @@ impl Support {
     }
 
     /// Starts a `for` over a range, and gives its counter.
-    pub fn count<T: Integer>(
-        start: impl Into<Expr<T>>,
-        end: impl Into<Expr<T>>,
-        variables: &mut [&mut dyn Merge],
-    ) -> (Loop, Expr<T>) {
+    pub fn count<T: Integer>(start: impl Into<Expr<T>>, end: impl Into<Expr<T>>, variables: &mut [&mut dyn Merge]) -> (Loop, Expr<T>) {
         let (start, end) = (start.into().value(), end.into().value());
         let mut scalars = Self::scalars(variables);
         let repeat = Builder::with(|builder| Repeat::counted(builder, start, end, &mut scalars));

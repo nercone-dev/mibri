@@ -83,8 +83,7 @@ impl Surface {
             Err(Error::Unavailable(refusal)) => refusal,
             other => return other,
         };
-        let others =
-            [BackendKind::Metal, BackendKind::Vulkan].into_iter().filter(|kind| *kind != device.info().backend);
+        let others = [BackendKind::Metal, BackendKind::Vulkan].into_iter().filter(|kind| *kind != device.info().backend);
         let mut others = others.filter_map(|kind| Device::with_backend(kind, DeviceOptions::default()).ok());
         others.find_map(|other| connect(other).ok()).ok_or(Error::Unavailable(refusal))
     }
@@ -119,10 +118,7 @@ impl Surface {
             true => image,
             false => {
                 let frame = Self::image(&self.device, &mut self.frame, screen.size)?;
-                self.device.run(
-                    Self::convert(image, frame, image.size() != screen.size, screen.order == PixelOrder::BGRA),
-                    screen.size,
-                )?;
+                self.device.run(Self::convert(image, frame, image.size() != screen.size, screen.order == PixelOrder::BGRA), screen.size)?;
                 frame
             }
         };
@@ -154,13 +150,8 @@ impl Surface {
 
     fn scaled(source: Plane<Rgba8>, target: PlaneMut<Rgba8>) -> Vector4<Expr<u8>> {
         let id = Grid::id();
-        let place = |at: Expr<u32>, from: Expr<u32>, to: Expr<u32>| {
-            (at.cast::<f32>() + 0.5) * from.cast::<f32>() / to.cast::<f32>()
-        };
-        let position: Vector2<Expr<f32>> = Vector2 {
-            x: place(id.x, source.width(), target.width()),
-            y: place(id.y, source.height(), target.height()),
-        };
+        let place = |at: Expr<u32>, from: Expr<u32>, to: Expr<u32>| (at.cast::<f32>() + 0.5) * from.cast::<f32>() / to.cast::<f32>();
+        let position: Vector2<Expr<f32>> = Vector2 { x: place(id.x, source.width(), target.width()), y: place(id.y, source.height(), target.height()) };
         source.sample(position).map(|part| (part + 0.5).cast())
     }
 }

@@ -200,10 +200,7 @@ impl<'a> Loops<'a> {
         let mut places = Vec::new();
         Blocks::each(&body, &mut |statement| Self::checked(self.kernel, statement, &mut places));
         for (container, index) in places {
-            if groups
-                .iter()
-                .any(|group| group.container == container && group.indices.iter().any(|(known, _)| *known == index))
-            {
+            if groups.iter().any(|group| group.container == container && group.indices.iter().any(|(known, _)| *known == index)) {
                 continue;
             }
             let Some(form) = self.index(index, counter, &inside, &mut known, 0) else { continue };
@@ -213,9 +210,7 @@ impl<'a> Loops<'a> {
             if form.scale >= 1 << 31 || (form.number().is_some() && matches!(container, Container::Array(..))) {
                 continue;
             }
-            let same = |group: &Group| {
-                group.container == container && group.form.scale == form.scale && group.form.terms == form.terms
-            };
+            let same = |group: &Group| group.container == container && group.form.scale == form.scale && group.form.terms == form.terms;
             let Some(at) = groups.iter().position(same) else {
                 if groups.len() < Self::QUESTIONS {
                     groups.push(Group { container, form, least: 0, greatest: 0, indices: vec![(index, 0)] });
@@ -304,14 +299,7 @@ impl<'a> Loops<'a> {
 
     /// The form of an index, if it is a sum of the counter and of what the loop
     /// does not change, each times a constant.
-    fn index(
-        &self,
-        value: Value,
-        counter: Value,
-        inside: &HashSet<Value>,
-        known: &mut Known,
-        depth: u32,
-    ) -> Option<Index> {
+    fn index(&self, value: Value, counter: Value, inside: &HashSet<Value>, known: &mut Known, depth: u32) -> Option<Index> {
         if value == counter {
             return Some(Index { scale: 1, constant: 0, terms: Vec::new() });
         }
@@ -351,13 +339,7 @@ impl<'a> Loops<'a> {
 
     /// A value that the loop does not change, computed before the loop: itself if
     /// it is from before the loop, else a copy of the operations that give it.
-    fn before(
-        &mut self,
-        out: &mut Block,
-        value: Value,
-        inside: &HashSet<Value>,
-        copies: &mut HashMap<Value, Value>,
-    ) -> Value {
+    fn before(&mut self, out: &mut Block, value: Value, inside: &HashSet<Value>, copies: &mut HashMap<Value, Value>) -> Value {
         if !inside.contains(&value) {
             return value;
         }
@@ -367,11 +349,7 @@ impl<'a> Loops<'a> {
         let mut operation = self.definitions[value.index()].expect("a fixed value has an operation");
         let mut operands = Vec::new();
         operation.operands(|operand| operands.push(operand));
-        let mut operands = operands
-            .into_iter()
-            .map(|operand| self.before(out, operand, inside, copies))
-            .collect::<Vec<_>>()
-            .into_iter();
+        let mut operands = operands.into_iter().map(|operand| self.before(out, operand, inside, copies)).collect::<Vec<_>>().into_iter();
         operation.operands_mut(|operand| *operand = operands.next().expect("as many as were taken"));
         let copy = self.compute(out, operation);
         copies.insert(value, copy);
@@ -388,13 +366,7 @@ impl<'a> Loops<'a> {
     /// The question is asked for the least index of the group, and for a container
     /// that is shorter by the distance to the greatest: then the others, which lie
     /// between the two, are inside as well, and none of them wraps.
-    fn rounds(
-        &mut self,
-        out: &mut Block,
-        group: &Group,
-        inside: &HashSet<Value>,
-        copies: &mut HashMap<Value, Value>,
-    ) -> (Value, Value) {
+    fn rounds(&mut self, out: &mut Block, group: &Group, inside: &HashSet<Value>, copies: &mut HashMap<Value, Value>) -> (Value, Value) {
         // What the loop does not change, as the kernel computes it: with 32 bits.
         let least = group.form.constant.wrapping_add(group.least as u32);
         let mut rest = self.constant(out, Scalar::U32, least as u64);
@@ -441,8 +413,7 @@ impl<'a> Loops<'a> {
         let below = self.binary(out, BinaryOp::Sub, whole, rest);
         let (to_length, to_zero) = (self.binary(out, BinaryOp::Sub, length, rest), below);
         let to_length_from_below = self.binary(out, BinaryOp::Add, length, below);
-        let (up, from_below, up_from_below) =
-            (steps(self, out, to_length), steps(self, out, to_zero), steps(self, out, to_length_from_below));
+        let (up, from_below, up_from_below) = (steps(self, out, to_length), steps(self, out, to_zero), steps(self, out, to_length_from_below));
         let from = self.compute(out, Operation::Select(starts_inside, zero, from_below));
         let to = self.compute(out, Operation::Select(starts_inside, up, up_from_below));
         (from, to)
@@ -462,13 +433,7 @@ impl<'a> Loops<'a> {
 
     /// `top` says whether the block is the body of the loop itself: what it
     /// computes can be used in all that follows.
-    fn copy_block(
-        &mut self,
-        block: &Block,
-        names: &mut HashMap<Value, Value>,
-        proven: &mut Proven,
-        top: bool,
-    ) -> Block {
+    fn copy_block(&mut self, block: &Block, names: &mut HashMap<Value, Value>, proven: &mut Proven, top: bool) -> Block {
         let mut out = Block::with_capacity(block.len());
         for statement in block {
             let length = |array: Array| self.kernel.arrays[array.0 as usize].1;
@@ -488,23 +453,19 @@ impl<'a> Loops<'a> {
                 Statement::Compute(value, operation) => {
                     let mut operation = *operation;
                     match &mut operation {
-                        Operation::Load { access, .. }
-                        | Operation::Atomic { access, .. }
-                        | Operation::CompareExchange { access, .. } => *access = proven.access(*access),
+                        Operation::Load { access, .. } | Operation::Atomic { access, .. } | Operation::CompareExchange { access, .. } => {
+                            *access = proven.access(*access)
+                        }
                         Operation::LoadElement { array, index, checked } => {
-                            *checked &=
-                                !proven.places.contains_key(&(Container::Array(*array, length(*array)), *index));
+                            *checked &= !proven.places.contains_key(&(Container::Array(*array, length(*array)), *index));
                         }
                         _ => {}
                     }
                     Statement::Compute(*value, operation)
                 }
-                Statement::Store { access, value } => {
-                    Statement::Store { access: proven.access(*access), value: *value }
-                }
+                Statement::Store { access, value } => Statement::Store { access: proven.access(*access), value: *value },
                 Statement::StoreElement { array, index, value, checked } => {
-                    let checked =
-                        *checked && !proven.places.contains_key(&(Container::Array(*array, length(*array)), *index));
+                    let checked = *checked && !proven.places.contains_key(&(Container::Array(*array, length(*array)), *index));
                     Statement::StoreElement { array: *array, index: *index, value: *value, checked }
                 }
                 other => other.clone(),
@@ -555,9 +516,7 @@ impl Proven {
         };
         match self.anchors.get(group) {
             // (The distance fits: the indices of a group lie less than 2^31 apart.)
-            Some((anchor, from)) => {
-                Access { index: *anchor, displacement: (offset - from) as i32, checked: false, ..access }
-            }
+            Some((anchor, from)) => Access { index: *anchor, displacement: (offset - from) as i32, checked: false, ..access },
             None => Access { checked: false, ..access },
         }
     }

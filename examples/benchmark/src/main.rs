@@ -53,8 +53,7 @@ fn main() -> Result<()> {
     let single = DeviceOptions { precompiled: vec![&KERNELS], threads: Some(1), ..DeviceOptions::default() };
     add("cpu, Precompiled, one thread".to_owned(), &|| Device::with_backend(BackendKind::CPU, single.clone()));
     for engine in [Engine::Precompiled, Engine::JIT, Engine::Interpreter] {
-        let options =
-            DeviceOptions { engines: Engines::only(engine), precompiled: vec![&KERNELS], ..DeviceOptions::default() };
+        let options = DeviceOptions { engines: Engines::only(engine), precompiled: vec![&KERNELS], ..DeviceOptions::default() };
         add(format!("cpu, {engine:?}"), &|| Device::with_backend(BackendKind::CPU, options.clone()));
     }
     for info in Device::list().into_iter().filter(|info| info.backend != BackendKind::CPU) {

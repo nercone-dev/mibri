@@ -95,15 +95,7 @@ impl<'a> Writer<'a> {
             return Self::refuse("only kernels of one invocation are written as PTX");
         }
         let (slots, count) = kernel.slots();
-        let mut writer = Self {
-            kernel,
-            slots,
-            bytes: count as usize * 8,
-            out: String::new(),
-            registers: [0; Class::ALL.len()],
-            labels: 0,
-            loops: Vec::new(),
-        };
+        let mut writer = Self { kernel, slots, bytes: count as usize * 8, out: String::new(), registers: [0; Class::ALL.len()], labels: 0, loops: Vec::new() };
         // The body first: it shows how many registers there are to declare.
         writer.start();
         writer.block(&kernel.body)?;
@@ -249,8 +241,7 @@ impl<'a> Writer<'a> {
             self.line(format!("mov.{} %l{number}, 0;", Self::bits(*scalar)));
         }
         for (number, (scalar, length)) in self.kernel.arrays.iter().enumerate() {
-            let (place, end, goes_on) =
-                (self.register(Class::Long), self.register(Class::Long), self.register(Class::Predicate));
+            let (place, end, goes_on) = (self.register(Class::Long), self.register(Class::Long), self.register(Class::Predicate));
             let head = self.new_label();
             self.line(format!("mov.u64 {place}, a{number};"));
             self.line(format!("add.u64 {end}, {place}, {};", Self::room(*scalar, *length)));

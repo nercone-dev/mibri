@@ -62,8 +62,7 @@ fn advance(particles: &mut [Particle], time: f32) {
 #[test]
 fn structures_are_read_and_written_by_field() -> mibri::Result<()> {
     let device = Devices::tested();
-    let particle =
-        Particle { position: Float3::new(1.0, 2.0, 3.0), mass: 5.0, velocity: Float3::new(1.0, 0.0, -1.0), age: 0.5 };
+    let particle = Particle { position: Float3::new(1.0, 2.0, 3.0), mass: 5.0, velocity: Float3::new(1.0, 0.0, -1.0), age: 0.5 };
     let particles = device.buffer_from(&[particle; 3])?;
     device.run(advance(&particles, 2.0), 3)?;
     let moved = Particle { position: Float3::new(3.0, 2.0, 1.0), age: 2.5, ..particle };
@@ -250,11 +249,7 @@ fn arrays_keep_each_of_their_literals() -> mibri::Result<()> {
 
 /// Types of parameters with generics in each other, and bounds that have an arrow.
 #[function]
-fn first<F: Fn(Expr<u32>) -> Expr<u32>>(
-    #[constant] numbers: Option<Vec<u32>>,
-    #[constant] change: F,
-    value: u32,
-) -> u32 {
+fn first<F: Fn(Expr<u32>) -> Expr<u32>>(#[constant] numbers: Option<Vec<u32>>, #[constant] change: F, value: u32) -> u32 {
     change(value + numbers.map_or(0, |numbers| numbers[0]))
 }
 

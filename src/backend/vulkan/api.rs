@@ -35,12 +35,7 @@ pub type DebugUtilsMessenger = u64;
 pub type VoidFunction = unsafe extern "system" fn();
 
 /// What the layers call with a message.
-pub type MessengerCallback = unsafe extern "system" fn(
-    severity: Flags,
-    kinds: Flags,
-    data: *const MessengerCallbackData,
-    user: *mut c_void,
-) -> Bool32;
+pub type MessengerCallback = unsafe extern "system" fn(severity: Flags, kinds: Flags, data: *const MessengerCallbackData, user: *mut c_void) -> Bool32;
 
 /// `VkResult`: how a function ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

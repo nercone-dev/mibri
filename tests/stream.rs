@@ -149,11 +149,7 @@ fn text_that_the_driver_refuses_is_passed_over() -> mibri::Result<()> {
         let kernel = scale_by(&info, 5)?;
         let broken = precompiled(&kernel, format, "this is no kernel".to_owned());
         // Alone it is an error.
-        let options = DeviceOptions {
-            engines: Engines::only(Engine::Precompiled),
-            precompiled: vec![broken],
-            ..DeviceOptions::default()
-        };
+        let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), precompiled: vec![broken], ..DeviceOptions::default() };
         let device = Device::open(&info, options)?;
         let values = device.buffer_from(&[1u32, 2, 3])?;
         let refused = device.run(scale(&values, 5), 3);
@@ -247,10 +243,7 @@ fn stray(out: &Buffer<u64>) -> Invocation {
 #[ignore = "makes the GPU fault"]
 fn a_device_that_failed_is_lost_for_everybody() -> mibri::Result<()> {
     for (kind, _) in backends() {
-        let (device, other) = (
-            Device::with_backend(kind, DeviceOptions::default())?,
-            Device::with_backend(kind, DeviceOptions::default())?,
-        );
+        let (device, other) = (Device::with_backend(kind, DeviceOptions::default())?, Device::with_backend(kind, DeviceOptions::default())?);
         let (values, others) = (device.buffer_from(&[1u64, 2, 3])?, other.buffer_from(&[1u32, 2, 3])?);
         // The fault shows at the latest when something waits for the work.
         let started = device.run(stray(&values), 3);

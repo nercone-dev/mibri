@@ -1,8 +1,5 @@
 use crate::error::{Error, Result};
-use crate::ir::{
-    Access, Arithmetic, AtomicOp, Axis, BinaryOp, Block, Bound, Kernel, Operation, Parameter, Scalar, Shape, Statement,
-    UnaryOp, Value,
-};
+use crate::ir::{Access, Arithmetic, AtomicOp, Axis, BinaryOp, Block, Bound, Kernel, Operation, Parameter, Scalar, Shape, Statement, UnaryOp, Value};
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -151,17 +148,8 @@ impl Translator<'_> {
     }
 
     fn place(&self, access: &Access, scalar: Scalar) -> Place {
-        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else {
-            unreachable!("validated: the parameter is a buffer")
-        };
-        Place {
-            slot: self.slots[access.buffer as usize],
-            index: access.index.0,
-            displacement: access.displacement,
-            stride,
-            offset: access.offset,
-            scalar,
-        }
+        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else { unreachable!("validated: the parameter is a buffer") };
+        Place { slot: self.slots[access.buffer as usize], index: access.index.0, displacement: access.displacement, stride, offset: access.offset, scalar }
     }
 
     fn unchecked(checked: bool) -> Result<()> {
@@ -191,11 +179,7 @@ impl Translator<'_> {
             }
             Statement::StoreElement { array, index, value, checked } => {
                 Self::unchecked(*checked)?;
-                self.steps.push(Step::StoreElement {
-                    base: self.arrays[array.0 as usize],
-                    index: index.0,
-                    value: value.0,
-                });
+                self.steps.push(Step::StoreElement { base: self.arrays[array.0 as usize], index: index.0, value: value.0 });
             }
             Statement::Store { access, value } => {
                 Self::unchecked(access.checked)?;
@@ -322,8 +306,7 @@ impl Program {
         if registers > u32::MAX as u64 {
             return Err(Error::Compile("the kernel has too many values".to_owned()));
         }
-        let mut translator =
-            Translator { kernel, steps: Vec::new(), slots: kernel.slots().0, arrays, loops: Vec::new() };
+        let mut translator = Translator { kernel, steps: Vec::new(), slots: kernel.slots().0, arrays, loops: Vec::new() };
         translator.block(&kernel.body)?;
         translator.steps.push(Step::End);
         Ok(Self { steps: translator.steps, registers: registers as usize })
@@ -384,12 +367,7 @@ impl Program {
     /// # Safety
     ///
     /// As [`Program::run`].
-    unsafe fn update(
-        place: &Place,
-        arguments: *const u64,
-        registers: &[u64],
-        mut change: impl FnMut(u64) -> Option<u64>,
-    ) -> Result<u64> {
+    unsafe fn update(place: &Place, arguments: *const u64, registers: &[u64], mut change: impl FnMut(u64) -> Option<u64>) -> Result<u64> {
         macro_rules! update {
             ($atomic:ty, $bits:ty) => {{
                 // SAFETY: as `load`; the validator only lets atomic operations
@@ -451,9 +429,7 @@ impl Program {
                     registers[to as usize] = Arithmetic::cast(from, scalar, registers[a as usize]).unwrap_or(0);
                 }
                 // SAFETY: the caller's promise.
-                Step::Load { to, place } => {
-                    registers[to as usize] = unsafe { Self::load(&place, arguments, &registers) }
-                }
+                Step::Load { to, place } => registers[to as usize] = unsafe { Self::load(&place, arguments, &registers) },
                 Step::Store { place, value } => {
                     // SAFETY: the caller's promise.
                     unsafe { Self::store(&place, arguments, &registers, registers[value as usize]) };

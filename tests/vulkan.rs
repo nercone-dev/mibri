@@ -54,10 +54,7 @@ fn scale(values: &mut [u32], #[constant] factor: u32) {
 fn the_validation_layer_finds_nothing_in_random_kernels() {
     let Some(device) = checked() else { return };
     let wrong = Comparison::check(&device, &Devices::reference(), 0..150);
-    assert!(
-        wrong.is_empty(),
-        "the kernels of these seeds differ from the reference, or the layer complains: {wrong:?}"
-    );
+    assert!(wrong.is_empty(), "the kernels of these seeds differ from the reference, or the layer complains: {wrong:?}");
     device.wait().expect("the layer has nothing to say");
 }
 
@@ -247,10 +244,7 @@ fn every_device_runs_what_its_info_says() -> mibri::Result<()> {
 
 /// What a build script does: the kernel that a device of this kind is asked for,
 /// written without the device.
-fn compiled(
-    invocation: impl FnOnce(&Device) -> mibri::Result<Invocation>,
-    bytes: Option<&'static [u8]>,
-) -> mibri::Result<&'static Precompiled> {
+fn compiled(invocation: impl FnOnce(&Device) -> mibri::Result<Invocation>, bytes: Option<&'static [u8]>) -> mibri::Result<&'static Precompiled> {
     let profile = Profile::vulkan(true, true);
     let kernels = Arc::new(Mutex::new(Vec::new()));
     let idle = Device::from_backend(Box::new(IdleBackend::new(profile.info, profile.target, kernels.clone())));
@@ -266,11 +260,7 @@ fn compiled(
 #[test]
 fn kernels_come_with_the_program_as_modules() -> mibri::Result<()> {
     let precompiled = compiled(|idle| Ok(scale(&idle.buffer::<u32>(1)?, 3)), None)?;
-    let options = DeviceOptions {
-        engines: Engines::only(Engine::Precompiled),
-        precompiled: vec![precompiled],
-        ..DeviceOptions::default()
-    };
+    let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), precompiled: vec![precompiled], ..DeviceOptions::default() };
     let Some(device) = device(options) else { return Ok(()) };
     let values = device.buffer_from(&[1u32, 2, 3])?;
     device.run(scale(&values, 3), 3)?;
@@ -287,19 +277,14 @@ fn bytes_that_are_no_module_are_passed_over() -> mibri::Result<()> {
     // Not a whole number of words. (What only looks like a module is the driver's
     // to judge, and Vulkan lets it do anything with one that is wrong.)
     let precompiled = compiled(|idle| Ok(scale(&idle.buffer::<u32>(1)?, 5)), Some(b"no words"[..7].as_ref()))?;
-    let options = DeviceOptions {
-        engines: Engines::only(Engine::Precompiled),
-        precompiled: vec![precompiled],
-        ..DeviceOptions::default()
-    };
+    let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), precompiled: vec![precompiled], ..DeviceOptions::default() };
     let Some(device) = device(options) else { return Ok(()) };
     let values = device.buffer_from(&[1u32, 2, 3])?;
     let refused = device.run(scale(&values, 5), 3);
     assert!(matches!(refused, Err(Error::Compile(_))), "{refused:?}");
 
     // With the other engines the kernel is compiled when it is first used.
-    let Some(device) = self::device(DeviceOptions { precompiled: vec![precompiled], ..DeviceOptions::default() })
-    else {
+    let Some(device) = self::device(DeviceOptions { precompiled: vec![precompiled], ..DeviceOptions::default() }) else {
         return Ok(());
     };
     let values = device.buffer_from(&[1u32, 2, 3])?;

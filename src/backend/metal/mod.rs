@@ -67,8 +67,7 @@ impl MetalBackend {
         Pool::with(|| {
             let device = MTLDevice::all().into_iter().nth(info.index as usize);
             let device = device.filter(|device| Self::is_supported(device) && device.name() == info.name);
-            let device = device
-                .ok_or_else(|| Error::Unavailable(format!("Metal has no device {}: {}", info.index, info.name)))?;
+            let device = device.ok_or_else(|| Error::Unavailable(format!("Metal has no device {}: {}", info.index, info.name)))?;
             Ok(Self {
                 info: info.clone(),
                 target: Dialect::MSL.target(),
@@ -98,8 +97,7 @@ impl MetalBackend {
             return Ok(());
         }
         let buffer = self.device.new_buffer_with_bytes(bytes);
-        let buffer =
-            buffer.ok_or_else(|| Error::OutOfMemory("the GPU has no room for the arguments of a kernel".to_owned()))?;
+        let buffer = buffer.ok_or_else(|| Error::OutOfMemory("the GPU has no room for the arguments of a kernel".to_owned()))?;
         // (The command buffer keeps it alive.)
         encoder.set_buffer(&buffer, 0, 0);
         Ok(())
@@ -130,8 +128,7 @@ impl Backend for MetalBackend {
     }
 
     fn compile(&self, kernel: Kernel) -> Result<Arc<dyn Program>> {
-        let buffers =
-            kernel.parameters.iter().filter(|parameter| matches!(parameter, Parameter::Buffer { .. })).count();
+        let buffers = kernel.parameters.iter().filter(|parameter| matches!(parameter, Parameter::Buffer { .. })).count();
         let program = |source: &str, engine: Engine| -> Result<Arc<dyn Program>> {
             let pipeline = Pool::with(|| self.device.new_compute_pipeline_state(source, Writer::ENTRY))?;
             Ok(Arc::new(MetalProgram { pipeline, engine, buffers }))
@@ -149,9 +146,7 @@ impl Backend for MetalBackend {
                 Code::Row(_) => Err(Error::Compile("what came with the program is for processors".to_owned())),
             }) {
                 Some(Ok(program)) => return Ok(program),
-                Some(Err(error)) => {
-                    refusals.push(format!("Metal refused what was compiled with the program: {}", reason(error)))
-                }
+                Some(Err(error)) => refusals.push(format!("Metal refused what was compiled with the program: {}", reason(error))),
                 None => refusals.push(format!("it was not compiled with the program (fingerprint {fingerprint})")),
             }
         }
@@ -161,8 +156,7 @@ impl Backend for MetalBackend {
                 Err(error) => refusals.push(reason(error)),
             }
         } else {
-            refusals
-                .push("the device may compile nothing while the program runs, and a GPU interprets nothing".to_owned());
+            refusals.push("the device may compile nothing while the program runs, and a GPU interprets nothing".to_owned());
         }
         Err(Error::Compile(refusals.join("; ")))
     }
@@ -173,19 +167,14 @@ impl Backend for MetalBackend {
         let given = std::mem::take(&mut arguments.buffers);
         let buffers = given.iter().map(MetalMemory::of).collect::<Result<Vec<_>>>()?;
         if buffers.len() != program.buffers {
-            return Err(Error::Invalid(format!(
-                "the kernel takes {} buffers, and was given {}",
-                program.buffers,
-                buffers.len()
-            )));
+            return Err(Error::Invalid(format!("the kernel takes {} buffers, and was given {}", program.buffers, buffers.len())));
         }
         // (Metal binds buffers itself. Kernels add what the slot holds to the address.)
         for buffer in &given {
             let slot = arguments.slots.get_mut(buffer.slot);
             *slot.ok_or_else(|| Error::Invalid("a buffer has no slot".to_owned()))? = 0;
         }
-        let group =
-            Self::group(size, program.pipeline.max_total_threads_per_threadgroup().min(u32::MAX as usize) as u32);
+        let group = Self::group(size, program.pipeline.max_total_threads_per_threadgroup().min(u32::MAX as usize) as u32);
         let invocations = size.iter().fold(1u64, |all, length| all.saturating_mul(*length as u64));
         Pool::with(|| {
             self.queue.run(invocations, |encoder, batch| {
@@ -278,8 +267,7 @@ impl Memory for MetalMemory {
             let part = self.part(offset, data.len())?;
             // SAFETY: `part` checked the range. The work that used the memory is
             // over, and the queue starts no other during the copy.
-            self.queue
-                .after(&self.used, || unsafe { std::ptr::copy_nonoverlapping(part, data.as_mut_ptr(), data.len()) })
+            self.queue.after(&self.used, || unsafe { std::ptr::copy_nonoverlapping(part, data.as_mut_ptr(), data.len()) })
         })
     }
 

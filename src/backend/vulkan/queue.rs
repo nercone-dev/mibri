@@ -23,8 +23,7 @@ impl Semaphore {
         let info = api::SemaphoreCreateInfo { structure: StructureType::SEMAPHORE_CREATE_INFO, next: null(), flags: 0 };
         let mut handle = 0;
         // SAFETY: the structure lives until the call returns.
-        unsafe { (context.functions.create_semaphore)(context.device, &info, null(), &mut handle) }
-            .check("vkCreateSemaphore")?;
+        unsafe { (context.functions.create_semaphore)(context.device, &info, null(), &mut handle) }.check("vkCreateSemaphore")?;
         Ok(Self { context: context.clone(), handle })
     }
 }
@@ -102,15 +101,10 @@ impl Batch {
             pipeline: 0,
             serial: 0,
         };
-        let info = api::CommandPoolCreateInfo {
-            structure: StructureType::COMMAND_POOL_CREATE_INFO,
-            next: null(),
-            flags: 0,
-            queue_family_index: context.family,
-        };
+        let info =
+            api::CommandPoolCreateInfo { structure: StructureType::COMMAND_POOL_CREATE_INFO, next: null(), flags: 0, queue_family_index: context.family };
         // SAFETY: the structure lives until the call returns.
-        unsafe { (functions.create_command_pool)(device, &info, null(), &mut batch.pool) }
-            .check("vkCreateCommandPool")?;
+        unsafe { (functions.create_command_pool)(device, &info, null(), &mut batch.pool) }.check("vkCreateCommandPool")?;
         let info = api::CommandBufferAllocateInfo {
             structure: StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
             next: null(),
@@ -120,8 +114,7 @@ impl Batch {
         };
         // SAFETY: the pool is new and only used here, and there is room for the
         // one command buffer that is asked for.
-        unsafe { (functions.allocate_command_buffers)(device, &info, &mut batch.commands) }
-            .check("vkAllocateCommandBuffers")?;
+        unsafe { (functions.allocate_command_buffers)(device, &info, &mut batch.commands) }.check("vkAllocateCommandBuffers")?;
         let info = api::FenceCreateInfo { structure: StructureType::FENCE_CREATE_INFO, next: null(), flags: 0 };
         // SAFETY: the structure lives until the call returns.
         unsafe { (functions.create_fence)(device, &info, null(), &mut batch.fence) }.check("vkCreateFence")?;
@@ -196,20 +189,7 @@ impl Batch {
         };
         // SAFETY: the command buffer is being recorded, and the barrier lives
         // until the call returns.
-        unsafe {
-            (self.context.functions.cmd_pipeline_barrier)(
-                self.commands,
-                before,
-                stages,
-                0,
-                1,
-                &barrier,
-                0,
-                null(),
-                0,
-                null(),
-            )
-        };
+        unsafe { (self.context.functions.cmd_pipeline_barrier)(self.commands, before, stages, 0, 1, &barrier, 0, null(), 0, null()) };
         self.length += 1;
     }
 
@@ -226,14 +206,7 @@ impl Batch {
                 self.pipeline = pipeline;
             }
             let (layout, stage) = (self.context.layout, Constant::SHADER_STAGE_COMPUTE);
-            (functions.cmd_push_constants)(
-                self.commands,
-                layout,
-                stage,
-                0,
-                Context::PUSHED,
-                (&raw const arguments).cast(),
-            );
+            (functions.cmd_push_constants)(self.commands, layout, stage, 0, Context::PUSHED, (&raw const arguments).cast());
             (functions.cmd_dispatch)(self.commands, groups[0], groups[1], groups[2]);
         }
         self.length += 1;
@@ -505,9 +478,7 @@ impl Queue {
                     arguments.set_grid(size, base.map(|start| start as u32));
                     // SAFETY: `reserve` gave room for the blocks of all parts,
                     // which the host reaches and nothing else uses.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(arguments.slots.as_ptr().cast::<u8>(), pointer, block as usize)
-                    };
+                    unsafe { std::ptr::copy_nonoverlapping(arguments.slots.as_ptr().cast::<u8>(), pointer, block as usize) };
                     let groups = [count[0].div_ceil(Module::GROUP as u64), count[1], count[2]];
                     batch.dispatch(pipeline, address, groups.map(|groups| groups as u32));
                     // SAFETY: as above: the next block, or the end of the last one.

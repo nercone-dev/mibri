@@ -60,14 +60,7 @@ unsafe extern "C" {
 #[cfg(all(
     target_arch = "aarch64",
     target_pointer_width = "64",
-    any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    )
+    any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")
 ))]
 impl Memory {
     /// Tells every processor that the code at some addresses is new: what its

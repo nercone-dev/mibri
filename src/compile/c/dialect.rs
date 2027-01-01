@@ -122,9 +122,7 @@ impl Dialect {
         match self {
             Self::MSL => {
                 let mut head = format!("kernel void {entry}(constant ulong* arguments [[buffer(0)]], ");
-                let buffers = (0..)
-                    .zip(&kernel.parameters)
-                    .filter(|(_, parameter)| matches!(parameter, Parameter::Buffer { .. }));
+                let buffers = (0..).zip(&kernel.parameters).filter(|(_, parameter)| matches!(parameter, Parameter::Buffer { .. }));
                 for (binding, (number, _)) in (1..).zip(buffers) {
                     let _ = write!(head, "device uchar* p{number} [[buffer({binding})]], ");
                 }
@@ -134,10 +132,7 @@ impl Dialect {
                 // to see where the pointers come from: the slot of the address holds zero.
                 for (number, (parameter, slot)) in kernel.parameters.iter().zip(kernel.slots().0).enumerate() {
                     if let Parameter::Buffer { .. } = parameter {
-                        let _ = writeln!(
-                            head,
-                            "    device uchar* b{number} = (device uchar*)((ulong)p{number} + arguments[{slot}]);"
-                        );
+                        let _ = writeln!(head, "    device uchar* b{number} = (device uchar*)((ulong)p{number} + arguments[{slot}]);");
                     }
                 }
                 head

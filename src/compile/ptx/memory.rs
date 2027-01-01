@@ -46,9 +46,7 @@ impl Writer<'_> {
         if access.checked {
             return Self::refuse("the checks of the kernel are not lowered");
         }
-        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else {
-            unreachable!("validated: the parameter is a buffer")
-        };
+        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else { unreachable!("validated: the parameter is a buffer") };
         // The hardware takes no address that is not a multiple of the size.
         let bytes = scalar.bytes();
         if !stride.is_multiple_of(bytes) || !access.offset.is_multiple_of(bytes) {

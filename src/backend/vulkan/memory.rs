@@ -102,9 +102,7 @@ impl Allocator {
         let shared = size <= Self::SHARED;
         if shared {
             let fitting = blocks.iter_mut().enumerate().filter_map(|(number, block)| Some((number, block.as_mut()?)));
-            let found = fitting
-                .filter(|(_, block)| !block.single)
-                .find_map(|(number, block)| Some((number, block.take(size)?)));
+            let found = fitting.filter(|(_, block)| !block.single).find_map(|(number, block)| Some((number, block.take(size)?)));
             if let Some((number, offset)) = found {
                 return Ok(self.allocation(&blocks, number, offset, size));
             }
@@ -132,15 +130,7 @@ impl Allocator {
         // SAFETY: the range lies inside of the block, which the host reaches from
         // `pointer` on if that is not null.
         let pointer = if block.pointer.is_null() { null_mut() } else { unsafe { block.pointer.add(offset as usize) } };
-        Allocation {
-            allocator: self.clone(),
-            block: number,
-            buffer: block.buffer,
-            offset,
-            size,
-            address: block.address + offset,
-            pointer,
-        }
+        Allocation { allocator: self.clone(), block: number, buffer: block.buffer, offset, size, address: block.address + offset, pointer }
     }
 
     /// The types of memory that suit the place, the best first.
@@ -181,8 +171,7 @@ impl Allocator {
             queue_family_index_count: 0,
             queue_family_indices: null(),
         };
-        let mut block =
-            Block { memory: 0, buffer: 0, address: 0, pointer: null_mut(), size, free: vec![(0, size)], single };
+        let mut block = Block { memory: 0, buffer: 0, address: 0, pointer: null_mut(), size, free: vec![(0, size)], single };
         // SAFETY: the structure lives until the call returns.
         unsafe { (functions.create_buffer)(device, &info, null(), &mut block.buffer) }.check("vkCreateBuffer")?;
         let filled = self.back(&mut block);
@@ -213,9 +202,7 @@ impl Allocator {
                 memory_type_index: memory_type,
             };
             // SAFETY: the structures live until the call returns.
-            match unsafe { (functions.allocate_memory)(device, &info, null(), &mut block.memory) }
-                .check("vkAllocateMemory")
-            {
+            match unsafe { (functions.allocate_memory)(device, &info, null(), &mut block.memory) }.check("vkAllocateMemory") {
                 Ok(()) => break,
                 Err(error) => failure = error,
             }
@@ -226,19 +213,14 @@ impl Allocator {
         // SAFETY: the memory is new, of a type that the buffer takes, and as
         // large as the buffer needs.
         unsafe { (functions.bind_buffer_memory)(device, block.buffer, block.memory, 0) }.check("vkBindBufferMemory")?;
-        let info = api::BufferDeviceAddressInfo {
-            structure: StructureType::BUFFER_DEVICE_ADDRESS_INFO,
-            next: null(),
-            buffer: block.buffer,
-        };
+        let info = api::BufferDeviceAddressInfo { structure: StructureType::BUFFER_DEVICE_ADDRESS_INFO, next: null(), buffer: block.buffer };
         // SAFETY: the buffer was made for addresses, and has its memory.
         block.address = unsafe { (functions.get_buffer_device_address)(device, &info) };
         if self.place == Place::Host {
             let mut pointer = null_mut();
             // SAFETY: the memory is of a type that the host can map, and is mapped
             // once, as a whole, until it is freed.
-            unsafe { (functions.map_memory)(device, block.memory, 0, requirements.size, 0, &mut pointer) }
-                .check("vkMapMemory")?;
+            unsafe { (functions.map_memory)(device, block.memory, 0, requirements.size, 0, &mut pointer) }.check("vkMapMemory")?;
             block.pointer = pointer.cast();
         }
         Ok(())

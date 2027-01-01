@@ -122,8 +122,7 @@ impl MTLDevice {
         // SAFETY: Metal gave null or an `NSError`, which describes itself with an
         // `NSString`.
         unsafe {
-            let description =
-                Object::shared(error).and_then(|error| error.send_for_shared(c"localizedDescription", ()));
+            let description = Object::shared(error).and_then(|error| error.send_for_shared(c"localizedDescription", ()));
             description.map_or_else(|| "Metal gave no reason".to_owned(), |description| Text::read(&description))
         }
     }
@@ -149,8 +148,7 @@ impl MTLDevice {
             let library = self.0.send_for_owned(c"newLibraryWithSource:options:error:", arguments);
             let library = library.ok_or_else(|| Error::Compile(Self::message(error)))?;
             let function = library.send_for_owned(c"newFunctionWithName:", (entry.as_ptr(),));
-            let function =
-                function.ok_or_else(|| Error::Compile("the source has no function for the kernel".to_owned()))?;
+            let function = function.ok_or_else(|| Error::Compile("the source has no function for the kernel".to_owned()))?;
             let arguments = (function.as_ptr(), &raw mut error);
             let pipeline = self.0.send_for_owned(c"newComputePipelineStateWithFunction:error:", arguments);
             pipeline.map(MTLComputePipelineState).ok_or_else(|| Error::Compile(Self::message(error)))

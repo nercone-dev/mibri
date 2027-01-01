@@ -3,9 +3,7 @@ use crate::ir::{Scalar, Value};
 use std::ops;
 
 /// A number with a square root: a float of the host or of a kernel.
-pub trait Real:
-    Copy + ops::Add<Output = Self> + ops::Sub<Output = Self> + ops::Mul<Output = Self> + ops::Div<Output = Self>
-{
+pub trait Real: Copy + ops::Add<Output = Self> + ops::Sub<Output = Self> + ops::Mul<Output = Self> + ops::Div<Output = Self> {
     fn sqrt(self) -> Self;
 }
 
@@ -182,11 +180,7 @@ vector!(Vector4 4: x y z w);
 
 impl<T: Copy + ops::Sub<Output = T> + ops::Mul<Output = T>> Vector3<T> {
     pub fn cross(self, other: Self) -> Self {
-        Self {
-            x: self.y * other.z - self.z * other.y,
-            y: self.z * other.x - self.x * other.z,
-            z: self.x * other.y - self.y * other.x,
-        }
+        Self { x: self.y * other.z - self.z * other.y, y: self.z * other.x - self.x * other.z, z: self.x * other.y - self.y * other.x }
     }
 }
 

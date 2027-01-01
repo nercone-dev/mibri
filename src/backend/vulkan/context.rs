@@ -33,12 +33,7 @@ impl Reports {
 
     /// What the layer calls with each message: it is written to the standard
     /// error stream, and kept.
-    unsafe extern "system" fn receive(
-        _: api::Flags,
-        _: api::Flags,
-        data: *const api::MessengerCallbackData,
-        user: *mut c_void,
-    ) -> api::Bool32 {
+    unsafe extern "system" fn receive(_: api::Flags, _: api::Flags, data: *const api::MessengerCallbackData, user: *mut c_void) -> api::Bool32 {
         if data.is_null() || user.is_null() {
             return 0;
         }
@@ -155,9 +150,8 @@ impl Instance {
         let name = "vkEnumerateInstanceExtensionProperties";
         // SAFETY: `list` gives the places that the function writes to; no name
         // asks for what the system has without layers.
-        let installed = Code::list(name, api::ExtensionProperties::EMPTY, |count, place| unsafe {
-            (global.enumerate_instance_extension_properties)(null(), count, place)
-        });
+        let installed =
+            Code::list(name, api::ExtensionProperties::EMPTY, |count, place| unsafe { (global.enumerate_instance_extension_properties)(null(), count, place) });
         let installed = installed.unwrap_or_default();
         let known = Constant::SURFACE_EXTENSIONS.into_iter();
         known.filter(|name| installed.iter().any(|extension| extension.is(name))).map(CStr::as_ptr).collect()
@@ -174,12 +168,7 @@ impl Instance {
         // SAFETY: the loader takes a name that ends with zero, and the instance
         // for its functions.
         let create = unsafe { (self.find)(self.handle, name.as_ptr()) };
-        let create = create.ok_or_else(|| {
-            Error::Unavailable(format!(
-                "the drivers of Vulkan reach no windows of this kind ({})",
-                name.to_string_lossy()
-            ))
-        })?;
+        let create = create.ok_or_else(|| Error::Unavailable(format!("the drivers of Vulkan reach no windows of this kind ({})", name.to_string_lossy())))?;
         let mut surface = 0;
         // SAFETY: all functions that make surfaces have this type, but for the
         // structure behind the pointer, which the caller says is the right one.
@@ -210,25 +199,15 @@ impl Instance {
 
     /// The name of the validation layer, if it is installed.
     fn validation_layer(global: &api::GlobalFunctions) -> Result<&'static CStr> {
-        let empty = api::LayerProperties {
-            layer_name: [0; 256],
-            spec_version: 0,
-            implementation_version: 0,
-            description: [0; 256],
-        };
+        let empty = api::LayerProperties { layer_name: [0; 256], spec_version: 0, implementation_version: 0, description: [0; 256] };
         // SAFETY: `list` gives the places that the function writes to.
-        let layers = Code::list("vkEnumerateInstanceLayerProperties", empty, |count, place| unsafe {
-            (global.enumerate_instance_layer_properties)(count, place)
-        })?;
+        let layers =
+            Code::list("vkEnumerateInstanceLayerProperties", empty, |count, place| unsafe { (global.enumerate_instance_layer_properties)(count, place) })?;
         // SAFETY: the name of a layer is text in the array that ends with zero.
-        let installed = layers
-            .iter()
-            .any(|layer| unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) } == Constant::VALIDATION_LAYER);
+        let installed = layers.iter().any(|layer| unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) } == Constant::VALIDATION_LAYER);
         match installed {
             true => Ok(Constant::VALIDATION_LAYER),
-            false => Err(Error::Unavailable(
-                "Vulkan's validation layer (VK_LAYER_KHRONOS_validation) is not installed".to_owned(),
-            )),
+            false => Err(Error::Unavailable("Vulkan's validation layer (VK_LAYER_KHRONOS_validation) is not installed".to_owned())),
         }
     }
 
@@ -244,8 +223,7 @@ impl Instance {
             structure: StructureType::DEBUG_UTILS_MESSENGER_CREATE_INFO,
             next: null(),
             flags: 0,
-            message_severity: Constant::DEBUG_UTILS_MESSAGE_SEVERITY_WARNING
-                | Constant::DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+            message_severity: Constant::DEBUG_UTILS_MESSAGE_SEVERITY_WARNING | Constant::DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
             message_type: Constant::DEBUG_UTILS_MESSAGE_TYPE_VALIDATION,
             callback: Reports::receive,
             user_data: (&raw const *self.reports).cast_mut().cast(),
@@ -253,8 +231,7 @@ impl Instance {
         let mut messenger = 0;
         // SAFETY: the reports stay where they are until the messenger is destroyed,
         // which `drop` does first.
-        unsafe { (functions.create_debug_utils_messenger)(handle, &info, null(), &mut messenger) }
-            .check("vkCreateDebugUtilsMessengerEXT")?;
+        unsafe { (functions.create_debug_utils_messenger)(handle, &info, null(), &mut messenger) }.check("vkCreateDebugUtilsMessengerEXT")?;
         self.messenger = Some((functions, messenger));
         Ok(())
     }
@@ -330,11 +307,8 @@ impl Description {
         // SAFETY: zeros are a value of every member.
         let mut floats: api::FloatControlsProperties = unsafe { std::mem::zeroed() };
         floats.structure = StructureType::PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
-        let mut properties = api::PhysicalDeviceProperties2 {
-            structure: StructureType::PHYSICAL_DEVICE_PROPERTIES_2,
-            next: (&raw mut floats).cast(),
-            properties,
-        };
+        let mut properties =
+            api::PhysicalDeviceProperties2 { structure: StructureType::PHYSICAL_DEVICE_PROPERTIES_2, next: (&raw mut floats).cast(), properties };
         // SAFETY: the chain is made of structures that version 1.2 knows, which
         // live until the call returns.
         unsafe { (functions.get_physical_device_properties2)(handle, &mut properties) };
@@ -345,13 +319,10 @@ impl Description {
         let has = |feature: api::Bool32| feature == Constant::TRUE;
         // A module asks for the floats that its kernel has to be rounded to the
         // nearest. Some devices want to hear the same about all others then.
-        let independent = |value: u32| {
-            [Constant::SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY, Constant::SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL]
-                .contains(&value)
-        };
+        let independent =
+            |value: u32| [Constant::SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY, Constant::SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL].contains(&value);
         let together = !independent(floats.rounding_mode_independence);
-        let rounds_all =
-            [floats.rounding_mode_rte_float16, floats.rounding_mode_rte_float32, floats.rounding_mode_rte_float64];
+        let rounds_all = [floats.rounding_mode_rte_float16, floats.rounding_mode_rte_float32, floats.rounding_mode_rte_float64];
         let mut modes = Vec::new();
         if together {
             modes.extend([16, 32, 64].map(|bits| (ExecutionMode::RoundingModeRTE, bits)));
@@ -408,16 +379,10 @@ impl Description {
         unsafe { (instance.functions.get_physical_device_queue_family_properties)(handle, &mut count, null_mut()) };
         let mut families = vec![api::QueueFamilyProperties::default(); count as usize];
         // SAFETY: there is room for `count` families.
-        unsafe {
-            (instance.functions.get_physical_device_queue_family_properties)(handle, &mut count, families.as_mut_ptr())
-        };
+        unsafe { (instance.functions.get_physical_device_queue_family_properties)(handle, &mut count, families.as_mut_ptr()) };
         families.truncate(count as usize);
-        let computes = |family: &api::QueueFamilyProperties| {
-            family.queue_flags & Constant::QUEUE_COMPUTE != 0 && family.queue_count > 0
-        };
-        let alone = |family: &api::QueueFamilyProperties| {
-            computes(family) && family.queue_flags & Constant::QUEUE_GRAPHICS == 0
-        };
+        let computes = |family: &api::QueueFamilyProperties| family.queue_flags & Constant::QUEUE_COMPUTE != 0 && family.queue_count > 0;
+        let alone = |family: &api::QueueFamilyProperties| computes(family) && family.queue_flags & Constant::QUEUE_GRAPHICS == 0;
         let family = families.iter().position(alone).or_else(|| families.iter().position(computes));
         family.map(|family| family as u32)
     }
@@ -426,13 +391,9 @@ impl Description {
     fn has(&self, instance: &Instance, name: &CStr) -> bool {
         // SAFETY: `list` gives the places that the function writes to, and the
         // device is one of the instance.
-        let extensions = Code::list(
-            "vkEnumerateDeviceExtensionProperties",
-            api::ExtensionProperties::EMPTY,
-            |count, place| unsafe {
-                (instance.functions.enumerate_device_extension_properties)(self.handle, null(), count, place)
-            },
-        );
+        let extensions = Code::list("vkEnumerateDeviceExtensionProperties", api::ExtensionProperties::EMPTY, |count, place| unsafe {
+            (instance.functions.enumerate_device_extension_properties)(self.handle, null(), count, place)
+        });
         extensions.is_ok_and(|extensions| extensions.iter().any(|extension| extension.is(name)))
     }
 
@@ -515,13 +476,7 @@ impl Features {
         self.addresses.next = (&raw mut self.small).cast();
         self.small.next = (&raw mut self.atomics).cast();
         let result = work(&mut self.core);
-        for next in [
-            &mut self.core.next,
-            &mut self.storage16.next,
-            &mut self.storage8.next,
-            &mut self.addresses.next,
-            &mut self.small.next,
-        ] {
+        for next in [&mut self.core.next, &mut self.storage16.next, &mut self.storage8.next, &mut self.addresses.next, &mut self.small.next] {
             *next = null_mut();
         }
         result
@@ -581,10 +536,8 @@ impl Context {
 
     /// Opens the device `index` of those that the instance lists.
     pub fn new(instance: Instance, index: u32, name: &str) -> Result<Self> {
-        let description =
-            instance.devices().into_iter().nth(index as usize).filter(|description| description.name == name);
-        let description = description
-            .ok_or_else(|| Error::Unavailable(format!("this machine has no device {index} named {name}")))?;
+        let description = instance.devices().into_iter().nth(index as usize).filter(|description| description.name == name);
+        let description = description.ok_or_else(|| Error::Unavailable(format!("this machine has no device {index} named {name}")))?;
 
         let presents = instance.surfaces.is_some() && description.has(&instance, Constant::SWAPCHAIN_EXTENSION);
         let extensions = if presents { vec![Constant::SWAPCHAIN_EXTENSION.as_ptr()] } else { Vec::new() };
@@ -642,8 +595,7 @@ impl Context {
         // SAFETY: the device was made with one queue of this family.
         unsafe { (functions.get_device_queue)(device, context.family, 0, &mut context.queue) };
 
-        let range =
-            api::PushConstantRange { stage_flags: Constant::SHADER_STAGE_COMPUTE, offset: 0, size: Self::PUSHED };
+        let range = api::PushConstantRange { stage_flags: Constant::SHADER_STAGE_COMPUTE, offset: 0, size: Self::PUSHED };
         let info = api::PipelineLayoutCreateInfo {
             structure: StructureType::PIPELINE_LAYOUT_CREATE_INFO,
             next: null(),
@@ -655,8 +607,7 @@ impl Context {
         };
         // SAFETY: the structures live until the call returns. (If it fails, `drop`
         // destroys the device.)
-        unsafe { (functions.create_pipeline_layout)(device, &info, null(), &mut context.layout) }
-            .check("vkCreatePipelineLayout")?;
+        unsafe { (functions.create_pipeline_layout)(device, &info, null(), &mut context.layout) }.check("vkCreatePipelineLayout")?;
         Ok(context)
     }
 

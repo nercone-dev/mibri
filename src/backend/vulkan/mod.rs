@@ -65,12 +65,7 @@ impl VulkanBackend {
         let context = Arc::new(Context::new(Instance::new(options.validation)?, info.index, &info.name)?);
         let description = &context.description;
         let target = Target::gpu(description.float64, description.atomic64);
-        let info = DeviceInfo {
-            float64: target.float64,
-            atomic64: target.atomic64,
-            memory: description.memory,
-            ..info.clone()
-        };
+        let info = DeviceInfo { float64: target.float64, atomic64: target.atomic64, memory: description.memory, ..info.clone() };
         let memory = Arc::new(Allocator::new(context.clone(), Place::Device));
         let host = Arc::new(Allocator::new(context.clone(), Place::Host));
         let queue = Arc::new(Queue::new(context.clone(), host));
@@ -128,12 +123,7 @@ impl Backend for VulkanBackend {
         let allocation = Arc::new(self.memory.allocate(bytes)?);
         // What the driver gives may hold what was there before.
         self.queue.clear(&allocation)?;
-        Ok(Arc::new(VulkanMemory {
-            allocation,
-            bytes: bytes.max(1),
-            queue: self.queue.clone(),
-            context: self.context.clone(),
-        }))
+        Ok(Arc::new(VulkanMemory { allocation, bytes: bytes.max(1), queue: self.queue.clone(), context: self.context.clone() }))
     }
 
     fn compile(&self, kernel: Kernel) -> Result<Arc<dyn Program>> {
@@ -147,10 +137,7 @@ impl Backend for VulkanBackend {
         let mut memory = Vec::with_capacity(arguments.buffers.len());
         for buffer in &arguments.buffers {
             let own = VulkanMemory::of(buffer, &self.queue)?;
-            let slot = arguments
-                .slots
-                .get_mut(buffer.slot)
-                .ok_or_else(|| Error::Invalid("a buffer has no slot".to_owned()))?;
+            let slot = arguments.slots.get_mut(buffer.slot).ok_or_else(|| Error::Invalid("a buffer has no slot".to_owned()))?;
             *slot = own.address + buffer.offset;
             memory.push(own.clone());
         }

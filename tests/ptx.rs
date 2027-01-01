@@ -7,15 +7,12 @@ mod common;
 use common::random::{Abilities, Kernel as Random};
 use mibri::Error;
 use mibri::compile::ptx::Writer;
-use mibri::ir::{
-    Access, Array, AtomicOp, Axis, Bound, Kernel, Operation, Parameter, Scalar, Shape, Statement, Target, Value,
-};
+use mibri::ir::{Access, Array, AtomicOp, Axis, Bound, Kernel, Operation, Parameter, Scalar, Shape, Statement, Target, Value};
 
 use std::path::Path;
 use std::process::Command;
 
-const TARGET: Target =
-    Target { shape: Shape::Invocation, float64: true, atomic64: true, buffers: 1 << 16, arrays: 1 << 16, loops: false };
+const TARGET: Target = Target { shape: Shape::Invocation, float64: true, atomic64: true, buffers: 1 << 16, arrays: 1 << 16, loops: false };
 
 /// A kernel that stores what `operation` gives, a `scalar`, into its one buffer of
 /// elements of `stride` bytes. `Value(0)` is the position along x.
@@ -27,11 +24,7 @@ fn kernel(stride: u32, scalar: Scalar, operation: Operation) -> Kernel {
         types: vec![Scalar::U32, scalar],
         locals: Vec::new(),
         arrays: Vec::new(),
-        body: vec![
-            Statement::Compute(Value(0), Operation::Id(Axis::X)),
-            Statement::Compute(Value(1), operation),
-            Statement::Store { access, value: Value(1) },
-        ],
+        body: vec![Statement::Compute(Value(0), Operation::Id(Axis::X)), Statement::Compute(Value(1), operation), Statement::Store { access, value: Value(1) }],
         trusted: true,
     }
 }
@@ -81,10 +74,9 @@ fn checks_that_are_not_lowered_are_refused() {
         kernel.arrays.push((Scalar::U32, 4));
         assert!(refused(&kernel), "{operation:?}");
     }
-    for statement in [
-        Statement::Store { access, value: Value(1) },
-        Statement::StoreElement { array: Array(0), index: Value(0), value: Value(1), checked: true },
-    ] {
+    for statement in
+        [Statement::Store { access, value: Value(1) }, Statement::StoreElement { array: Array(0), index: Value(0), value: Value(1), checked: true }]
+    {
         let mut kernel = kernel(4, Scalar::U32, Operation::Constant(Scalar::U32, 7));
         kernel.arrays.push((Scalar::U32, 4));
         kernel.body.push(statement);
@@ -216,8 +208,7 @@ fn the_assembler_of_nvidia_takes_every_kernel() {
     let seeds = std::env::var("MIBRI_SEEDS").ok();
     let seeds = seeds.as_deref().and_then(|seeds| seeds.split_once(".."));
     let seeds = seeds.and_then(|(first, last)| Some(first.parse::<u64>().ok()?..last.parse().ok()?)).unwrap_or(0..100);
-    let texts =
-        every_operation().iter().map(|kernel| Writer::write(kernel).expect("it is written")).collect::<Vec<_>>();
+    let texts = every_operation().iter().map(|kernel| Writer::write(kernel).expect("it is written")).collect::<Vec<_>>();
     let texts: Vec<String> = texts.into_iter().chain(seeds.map(random)).collect();
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let refused = |number: usize, text: &str| {

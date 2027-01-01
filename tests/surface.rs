@@ -167,9 +167,7 @@ fn drivers_take_frames() -> Result<()> {
         Err(Error::Unavailable(_)) => return Ok(()),
         other => other?,
     };
-    for (frame, size) in
-        [[64, 64], [64, 64], [200, 100], [31, 77], [64, 64], [64, 64], [64, 64], [64, 64]].into_iter().enumerate()
-    {
+    for (frame, size) in [[64, 64], [64, 64], [200, 100], [31, 77], [64, 64], [64, 64], [64, 64], [64, 64]].into_iter().enumerate() {
         let image = Image::new(&device, size[0], size[1])?;
         device.run(plain(&image, frame as u32 * 30), size)?;
         surface.show(&image)?;

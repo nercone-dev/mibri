@@ -38,11 +38,7 @@ type Shading<V, A, B> = Box<dyn Fn(&Buffer<V>, &B, &Buffer<Corner>, &Buffer<A>, 
 
 /// Makes the kernel of the tiles: the bins, the lists, the triangles, what the
 /// vertices carry, the bindings, the target, the state, and the size of a tile.
-type Rastering<A, B, P> = Box<
-    dyn Fn(&Buffer<u32>, &Buffer<u32>, &Buffer<Triangle>, &Buffer<A>, &B, &Target<P>, &State, u32) -> Invocation
-        + Send
-        + Sync,
->;
+type Rastering<A, B, P> = Box<dyn Fn(&Buffer<u32>, &Buffer<u32>, &Buffer<Triangle>, &Buffer<A>, &B, &Target<P>, &State, u32) -> Invocation + Send + Sync>;
 
 /// Draws triangles with two shaders.
 ///
@@ -131,12 +127,7 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
     {
         // A device keeps a kernel by the type of its shader: what a shader
         // captured, or a pointer to a function, would be mistaken for another.
-        const {
-            assert!(
-                size_of::<VS>() + size_of::<FS>() == 0,
-                "a shader is a function, or a closure that captures nothing"
-            )
-        };
+        const { assert!(size_of::<VS>() + size_of::<FS>() == 0, "a shader is a function, or a closure that captures nothing") };
         let shade: Shading<V, A, B> = Box::new(move |vertices, bindings, corners, varyings, size| {
             let invocation = Invocation::new::<Shade<(V, A, B, VS)>>().read(vertices).shared(bindings);
             invocation.write(corners).write(varyings).value(size).body(move || {
@@ -149,31 +140,26 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
                 varyings.set(number, carried);
             })
         });
-        let raster: Rastering<A, B, P> =
-            Box::new(move |bins, lists, triangles, varyings, bindings, target, state, tile| {
-                let depth = target.depth();
-                let blend = state.blend;
-                let (test, write) = (depth.is_some() && state.depth_test, depth.is_some() && state.depth_write);
-                let invocation = Invocation::new::<Raster<(A, B, P, FS)>>().constant(&blend).constant(&(
-                    depth.is_some(),
-                    test,
-                    write,
-                ));
-                let invocation = invocation.read(bins).read(lists).read(triangles).read(varyings).shared(bindings);
-                let invocation = invocation.exclusive(target.color());
-                let invocation = depth.iter().fold(invocation, |invocation, depth| invocation.exclusive(*depth));
-                let depth = depth.is_some();
-                invocation.value(tile).body(move || {
-                    let (bins, lists) = (Support::view::<u32>(), Support::view::<u32>());
-                    let (triangles, varyings) = (Support::view::<Triangle>(), Support::view::<A>());
-                    let bindings = Support::shared::<B>();
-                    let color = Support::exclusive::<Image<P>>();
-                    let depth = depth.then(Support::exclusive::<Image<f32>>);
-                    let tile = Support::value::<u32>();
-                    let fragment = move |carried| fragment(carried, bindings);
-                    Tile::draw(bins, lists, triangles, varyings, color, depth, tile, blend, test, write, fragment);
-                })
-            });
+        let raster: Rastering<A, B, P> = Box::new(move |bins, lists, triangles, varyings, bindings, target, state, tile| {
+            let depth = target.depth();
+            let blend = state.blend;
+            let (test, write) = (depth.is_some() && state.depth_test, depth.is_some() && state.depth_write);
+            let invocation = Invocation::new::<Raster<(A, B, P, FS)>>().constant(&blend).constant(&(depth.is_some(), test, write));
+            let invocation = invocation.read(bins).read(lists).read(triangles).read(varyings).shared(bindings);
+            let invocation = invocation.exclusive(target.color());
+            let invocation = depth.iter().fold(invocation, |invocation, depth| invocation.exclusive(*depth));
+            let depth = depth.is_some();
+            invocation.value(tile).body(move || {
+                let (bins, lists) = (Support::view::<u32>(), Support::view::<u32>());
+                let (triangles, varyings) = (Support::view::<Triangle>(), Support::view::<A>());
+                let bindings = Support::shared::<B>();
+                let color = Support::exclusive::<Image<P>>();
+                let depth = depth.then(Support::exclusive::<Image<f32>>);
+                let tile = Support::value::<u32>();
+                let fragment = move |carried| fragment(carried, bindings);
+                Tile::draw(bins, lists, triangles, varyings, color, depth, tile, blend, test, write, fragment);
+            })
+        });
         Ok(Self {
             tile: if device.info().backend == BackendKind::CPU { 16 } else { 4 },
             limit: 1 << 24,
@@ -205,14 +191,7 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
     ///
     /// An index that names no vertex gives a triangle that is not drawn. The
     /// pictures of the target must not be among the bindings.
-    pub fn draw(
-        &mut self,
-        vertices: &Buffer<V>,
-        indices: Option<&Buffer<u32>>,
-        bindings: &B,
-        target: &Target<P>,
-        state: &State,
-    ) -> Result<()> {
+    pub fn draw(&mut self, vertices: &Buffer<V>, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
         let corners = indices.map_or(vertices.len(), Buffer::len);
         if corners % 3 != 0 {
             let what = if indices.is_some() { "indices" } else { "vertices" };
@@ -221,8 +200,7 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
         if self.tile == 0 {
             return Err(Error::Invalid("a tile has at least one pixel".to_owned()));
         }
-        let triangles =
-            u32::try_from(corners / 3).map_err(|_| Error::Invalid(format!("kernels count no {corners} corners")))?;
+        let triangles = u32::try_from(corners / 3).map_err(|_| Error::Invalid(format!("kernels count no {corners} corners")))?;
         let [width, height] = target.color().size();
         if triangles == 0 || width == 0 || height == 0 {
             return Ok(());
@@ -236,30 +214,14 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
     }
 
     /// Draws the first half of a range of triangles, and then the second one.
-    fn halves(
-        &mut self,
-        range: Range<u32>,
-        vertices: usize,
-        indices: Option<&Buffer<u32>>,
-        bindings: &B,
-        target: &Target<P>,
-        state: &State,
-    ) -> Result<()> {
+    fn halves(&mut self, range: Range<u32>, vertices: usize, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
         let middle = range.start + (range.end - range.start) / 2;
         self.pass(range.start..middle, vertices, indices, bindings, target, state)?;
         self.pass(middle..range.end, vertices, indices, bindings, target, state)
     }
 
     /// Draws the triangles of a range, whose vertices were shaded.
-    fn pass(
-        &mut self,
-        range: Range<u32>,
-        vertices: usize,
-        indices: Option<&Buffer<u32>>,
-        bindings: &B,
-        target: &Target<P>,
-        state: &State,
-    ) -> Result<()> {
+    fn pass(&mut self, range: Range<u32>, vertices: usize, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
         let [width, height] = target.color().size();
         let (columns, rows) = (width.div_ceil(self.tile), height.div_ceil(self.tile));
         let blocks = columns.div_ceil(Tile::BLOCK) as usize * rows.div_ceil(Tile::BLOCK) as usize;
@@ -282,8 +244,7 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
         let (size, faces) = (UInt2::new(width, height), UInt2::new(faces[0], faces[1]));
         // (Without indices the kernel reads none: any buffer stands in for them.)
         let indexed = indices.unwrap_or(&self.lists);
-        self.device
-            .run(Triangle::setup(indexed, &corners, &triangles, range.start, size, faces, indices.is_some()), count)?;
+        self.device.run(Triangle::setup(indexed, &corners, &triangles, range.start, size, faces, indices.is_some()), count)?;
         let tiled = UInt2::new(columns, rows);
         counts.fill(0)?;
         self.device.run(Triangle::bin(&triangles, &counts, &self.lists, self.tile, tiled, false), count)?;
@@ -300,8 +261,7 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
         }
         self.device.run(Triangle::bin(&triangles, &bins, &self.lists, self.tile, tiled, true), count)?;
         self.device.run(Tile::sort(&bins, &self.lists), bins.count()? - 1)?;
-        let raster =
-            (self.raster)(&bins.slice(..tiles), &self.lists, &triangles, &varyings, bindings, target, state, self.tile);
+        let raster = (self.raster)(&bins.slice(..tiles), &self.lists, &triangles, &varyings, bindings, target, state, self.tile);
         self.device.run(raster, [columns, rows])
     }
 }

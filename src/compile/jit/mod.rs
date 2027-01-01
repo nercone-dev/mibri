@@ -19,8 +19,7 @@ pub use memory::Memory;
 use crate::compile::RowFunction;
 use crate::error::{Error, Result};
 use crate::ir::{
-    Access, Arithmetic, Array, AtomicOp, Axis, BinaryOp, Block, Bound, Kernel, Local, Operation, Parameter, Scalar,
-    Shape, Statement, UnaryOp, Validator, Value,
+    Access, Arithmetic, Array, AtomicOp, Axis, BinaryOp, Block, Bound, Kernel, Local, Operation, Parameter, Scalar, Shape, Statement, UnaryOp, Validator, Value,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -473,9 +472,7 @@ impl<'a> Lives<'a> {
                 self.value(*end)?;
                 self.repeat(body, last)
             }
-            Statement::Break | Statement::Continue if self.loops.is_empty() => {
-                Self::refuse("a `break` or `continue` stands outside of loops")
-            }
+            Statement::Break | Statement::Continue if self.loops.is_empty() => Self::refuse("a `break` or `continue` stands outside of loops"),
             Statement::Break | Statement::Continue | Statement::Return => Ok(()),
         }
     }
@@ -671,10 +668,7 @@ impl Homes {
         }
         let [integers, floats] = registers.map(|registers| registers.used());
         let arrays = arrays.into_iter().map(|start| start as u32).collect();
-        Ok(Self {
-            homes,
-            frame: Frame { integers, floats, slots: slots.count, arrays, array_bytes: array_bytes as u32 },
-        })
+        Ok(Self { homes, frame: Frame { integers, floats, slots: slots.count, arrays, array_bytes: array_bytes as u32 } })
     }
 }
 

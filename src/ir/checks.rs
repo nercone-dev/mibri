@@ -18,8 +18,7 @@ pub struct Checks {
 
 impl Checks {
     pub fn lower(kernel: &mut Kernel) {
-        let mut checks =
-            Self { start: Block::new(), lengths: HashMap::new(), constants: HashMap::new(), known: HashMap::new() };
+        let mut checks = Self { start: Block::new(), lengths: HashMap::new(), constants: HashMap::new(), known: HashMap::new() };
         Blocks::each(&kernel.body, &mut |statement| {
             if let Statement::Compute(value, Operation::Constant(_, bits)) = statement {
                 checks.known.insert(*value, *bits);
@@ -64,14 +63,7 @@ impl Checks {
     }
 
     /// A load that reads element 0 where `inside` is false, and gives zero then.
-    fn guarded_load(
-        &mut self,
-        kernel: &mut Kernel,
-        out: &mut Block,
-        result: Value,
-        (index, inside): (Value, Value),
-        load: impl FnOnce(Value) -> Operation,
-    ) {
+    fn guarded_load(&mut self, kernel: &mut Kernel, out: &mut Block, result: Value, (index, inside): (Value, Value), load: impl FnOnce(Value) -> Operation) {
         let zero = self.constant(kernel, Scalar::U32, 0);
         let index = Self::compute(kernel, out, Operation::Select(inside, index, zero));
         let loaded = Self::compute(kernel, out, load(index));
@@ -82,14 +74,7 @@ impl Checks {
 
     /// An atomic operation that only happens where `inside` is true, and gives zero
     /// elsewhere.
-    fn guarded_atomic(
-        &mut self,
-        kernel: &mut Kernel,
-        out: &mut Block,
-        result: Value,
-        inside: Value,
-        operation: Operation,
-    ) {
+    fn guarded_atomic(&mut self, kernel: &mut Kernel, out: &mut Block, result: Value, inside: Value, operation: Operation) {
         let scalar = kernel.scalar(result);
         kernel.locals.push(scalar);
         let local = Local(kernel.locals.len() as u32 - 1);
@@ -123,11 +108,7 @@ impl Checks {
                     }
                     let length = self.constant(kernel, Scalar::U32, length as u64);
                     let inside = Self::inside(kernel, &mut out, index, length);
-                    self.guarded_load(kernel, &mut out, result, (index, inside), |index| Operation::LoadElement {
-                        array,
-                        index,
-                        checked: false,
-                    });
+                    self.guarded_load(kernel, &mut out, result, (index, inside), |index| Operation::LoadElement { array, index, checked: false });
                 }
                 Statement::Compute(result, Operation::Atomic { op, access, value }) if access.checked => {
                     let length = self.length(kernel, access.buffer);
@@ -183,9 +164,7 @@ impl Checks {
             Statement::Compute(value, operation) => {
                 definitions[value.index()] = Some(*operation);
                 match operation {
-                    Operation::Load { access, .. }
-                    | Operation::Atomic { access, .. }
-                    | Operation::CompareExchange { access, .. } => pending.push(access.index),
+                    Operation::Load { access, .. } | Operation::Atomic { access, .. } | Operation::CompareExchange { access, .. } => pending.push(access.index),
                     Operation::LoadElement { index, .. } => pending.push(*index),
                     _ => {}
                 }

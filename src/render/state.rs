@@ -57,13 +57,7 @@ pub struct State {
 impl Default for State {
     /// Every triangle, nearer ones in front, without blending.
     fn default() -> Self {
-        Self {
-            cull: Cull::None,
-            front: Winding::CounterClockwise,
-            blend: Blend::None,
-            depth_test: true,
-            depth_write: true,
-        }
+        Self { cull: Cull::None, front: Winding::CounterClockwise, blend: Blend::None, depth_test: true, depth_write: true }
     }
 }
 

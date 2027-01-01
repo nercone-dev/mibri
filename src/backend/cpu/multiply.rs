@@ -115,10 +115,7 @@ impl Product {
     fn tile(factors: &[[f32; Self::HEIGHT]], rows: &[[f32; Self::WIDTH]]) -> [[f32; Self::WIDTH]; Self::HEIGHT] {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "avx2,fma")]
-        fn tile(
-            factors: &[[f32; Product::HEIGHT]],
-            rows: &[[f32; Product::WIDTH]],
-        ) -> [[f32; Product::WIDTH]; Product::HEIGHT] {
+        fn tile(factors: &[[f32; Product::HEIGHT]], rows: &[[f32; Product::WIDTH]]) -> [[f32; Product::WIDTH]; Product::HEIGHT] {
             Product::sums(factors, rows)
         }
         #[cfg(target_arch = "x86_64")]
@@ -176,27 +173,11 @@ impl Accelerate {
         // (The lengths of rows have to be at least one.)
         unsafe {
             let (a, b, c) = (product.a, product.b, product.c);
-            multiply(
-                ROW_MAJOR,
-                AS_IT_IS,
-                AS_IT_IS,
-                rows,
-                columns,
-                inner,
-                1.0,
-                a,
-                inner.max(1),
-                b,
-                columns,
-                0.0,
-                c,
-                columns,
-            );
+            multiply(ROW_MAJOR, AS_IT_IS, AS_IT_IS, rows, columns, inner, 1.0, a, inner.max(1), b, columns, 0.0, c, columns);
         }
         true
     }
 }
 
 #[cfg(target_vendor = "apple")]
-type Multiply =
-    unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, f32, *const f32, i32, *const f32, i32, f32, *mut f32, i32);
+type Multiply = unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, f32, *const f32, i32, *const f32, i32, f32, *mut f32, i32);

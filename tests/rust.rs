@@ -375,12 +375,7 @@ fn chain(out: &mut [u32], #[constant] length: u32, #[constant] used: bool) {
 #[test]
 fn loops_of_the_host_unroll() {
     gives(|out| unrolled(out, 6), &[0; 2], 2, &[0, 9]);
-    gives(
-        |out| chain(out, 500, true),
-        &[0],
-        1,
-        &[(0..500u32).fold(0, |sum: u32, k| sum.wrapping_mul(3).wrapping_add(k))],
-    );
+    gives(|out| chain(out, 500, true), &[0], 1, &[(0..500u32).fold(0, |sum: u32, k| sum.wrapping_mul(3).wrapping_add(k))]);
     // What is not used is gone before a driver sees it, in time that grows with the
     // length alone.
     let begin = std::time::Instant::now();

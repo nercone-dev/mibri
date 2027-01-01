@@ -26,8 +26,7 @@ impl Rng {
         }
     }
     fn small(&mut self) -> u32 {
-        [0, 1, 2, 3, 4, 5, 7, 8, 16, u32::MAX, u32::MAX - 1, (1 << 31) - 1, 1 << 31, (1 << 31) + 1, 1 << 30, 3 << 29]
-            [self.below(16) as usize]
+        [0, 1, 2, 3, 4, 5, 7, 8, 16, u32::MAX, u32::MAX - 1, (1 << 31) - 1, 1 << 31, (1 << 31) + 1, 1 << 30, 3 << 29][self.below(16) as usize]
     }
 }
 
@@ -230,8 +229,7 @@ impl Gen {
     fn pick(&mut self) -> Value {
         let n: usize = self.pool.iter().map(Vec::len).sum();
         let recent = self.rng.below(2) == 0;
-        let k =
-            if recent { n - 1 - self.rng.below(n.min(6) as u64) as usize } else { self.rng.below(n as u64) as usize };
+        let k = if recent { n - 1 - self.rng.below(n.min(6) as u64) as usize } else { self.rng.below(n as u64) as usize };
         *self.pool.iter().flatten().nth(k).unwrap()
     }
     fn push(&mut self, v: Value) {
@@ -292,8 +290,7 @@ impl Gen {
                     self.push(v);
                 }
                 14 => {
-                    let (x, i, v) =
-                        (self.arrays[self.rng.below(self.arrays.len() as u64) as usize], self.pick(), self.pick());
+                    let (x, i, v) = (self.arrays[self.rng.below(self.arrays.len() as u64) as usize], self.pick(), self.pick());
                     if self.rng.below(2) == 0 {
                         Self::b(|b| b.store_element(x, i, v));
                     } else {
@@ -321,8 +318,7 @@ impl Gen {
                     self.block(depth + 1, loops);
                     if self.rng.below(5) == 0 {
                         let s = if loops > 0 {
-                            [Statement::Continue, Statement::Break, Statement::Return][self.rng.below(3) as usize]
-                                .clone()
+                            [Statement::Continue, Statement::Break, Statement::Return][self.rng.below(3) as usize].clone()
                         } else {
                             Statement::Return
                         };
@@ -362,15 +358,7 @@ impl Gen {
     }
     fn kernel(seed: u64) -> Kernel {
         Builder::record(|| {
-            let mut g = Gen {
-                rng: Rng(seed),
-                pool: vec![vec![]],
-                buffers: 2,
-                values: 4,
-                arrays: vec![],
-                locals: vec![],
-                statements: 45,
-            };
+            let mut g = Gen { rng: Rng(seed), pool: vec![vec![]], buffers: 2, values: 4, arrays: vec![], locals: vec![], statements: 45 };
             for _ in 0..g.buffers {
                 Self::b(|b| b.parameter(Parameter::Buffer { stride: 4, writable: true }));
             }
@@ -402,8 +390,7 @@ impl Gen {
 
 #[test]
 fn divided_loops_do_the_same() {
-    let seeds: Vec<u64> =
-        std::env::var("SEEDS").unwrap_or("0..3000".into()).split("..").map(|n| n.parse().unwrap()).collect();
+    let seeds: Vec<u64> = std::env::var("SEEDS").unwrap_or("0..3000".into()).split("..").map(|n| n.parse().unwrap()).collect();
     let (mut total, mut unchecked, mut fuel) = (0u64, 0u64, 0u64);
     for seed in seeds[0]..seeds[1] {
         let mut plain = Gen::kernel(seed);

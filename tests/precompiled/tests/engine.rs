@@ -15,19 +15,14 @@ use random::Comparison;
 mibri::precompiled!(static KERNELS);
 
 fn device(engine: Engine) -> Device {
-    let options =
-        DeviceOptions { engines: Engines::only(engine), precompiled: vec![&KERNELS], ..DeviceOptions::default() };
+    let options = DeviceOptions { engines: Engines::only(engine), precompiled: vec![&KERNELS], ..DeviceOptions::default() };
     Device::with_backend(BackendKind::CPU, options).expect("the processor opens")
 }
 
 /// The GPUs of this machine that kernels were compiled for, which may only run
 /// those kernels.
 fn gpus() -> Vec<Device> {
-    let options = || DeviceOptions {
-        engines: Engines::only(Engine::Precompiled),
-        precompiled: vec![&KERNELS],
-        ..DeviceOptions::default()
-    };
+    let options = || DeviceOptions { engines: Engines::only(Engine::Precompiled), precompiled: vec![&KERNELS], ..DeviceOptions::default() };
     let devices = [BackendKind::Metal, BackendKind::Vulkan].into_iter();
     let devices = devices.filter_map(|kind| Device::with_backend(kind, options()).ok());
     // The kernels for Vulkan use `f64` and atomic operations of 64 bits, as the
@@ -65,11 +60,7 @@ fn machine_code_runs_on_gpus_of_amd() -> mibri::Result<()> {
     if option_env!("MIBRI_HIP").is_none() {
         return Ok(());
     }
-    let options = DeviceOptions {
-        engines: Engines::only(Engine::Precompiled),
-        precompiled: vec![&KERNELS],
-        ..DeviceOptions::default()
-    };
+    let options = DeviceOptions { engines: Engines::only(Engine::Precompiled), precompiled: vec![&KERNELS], ..DeviceOptions::default() };
     let device = Device::with_backend(BackendKind::HIP, options)?;
     let y = device.buffer_from(&[10.0f32, 20.0, 30.0])?;
     let begin = std::time::Instant::now();
@@ -89,10 +80,7 @@ fn compiled_kernels_give_what_the_reference_gives() {
 
 #[test]
 fn compiled_algorithms_give_what_the_reference_gives() -> mibri::Result<()> {
-    let (compiled, reference) = (
-        algorithms::Work::run(&device(Engine::Precompiled), true)?,
-        algorithms::Work::run(&device(Engine::Interpreter), true)?,
-    );
+    let (compiled, reference) = (algorithms::Work::run(&device(Engine::Precompiled), true)?, algorithms::Work::run(&device(Engine::Interpreter), true)?);
     let differing: Vec<usize> = (0..reference.len()).filter(|at| compiled.get(*at) != Some(&reference[*at])).collect();
     assert!(differing.is_empty(), "the results {differing:?} differ from the reference");
     Ok(())

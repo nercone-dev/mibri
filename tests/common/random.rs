@@ -94,11 +94,7 @@ impl Data {
     const GUARD: usize = 24;
 
     /// A buffer with `elements` in its middle, and the part that the kernel gets.
-    fn guarded<T: mibri::kernel::KernelType>(
-        device: &Device,
-        elements: Vec<T>,
-        guard: T,
-    ) -> Result<(Buffer<T>, Buffer<T>)> {
+    fn guarded<T: mibri::kernel::KernelType>(device: &Device, elements: Vec<T>, guard: T) -> Result<(Buffer<T>, Buffer<T>)> {
         let count = elements.len();
         let mut all = vec![guard; Self::GUARD];
         all.extend(elements);
@@ -110,8 +106,7 @@ impl Data {
 
     pub fn new(device: &Device, seed: u64, invocations: usize, abilities: Abilities) -> Result<Self> {
         let mut random = Random::new(seed ^ 0xdada);
-        let special =
-            [0.0f64, -0.0, 1.0, -1.0, 0.5, 2.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 3.0e9, -7.0e18, 1.0e-30];
+        let special = [0.0f64, -0.0, 1.0, -1.0, 0.5, 2.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 3.0e9, -7.0e18, 1.0e-30];
         let float = |random: &mut Random| match random.below(4) {
             0 => random.pick(&special),
             1 if abilities.subnormals => f32::from_bits(random.next() as u32 & 0x007f_ffff) as f64,
@@ -119,9 +114,7 @@ impl Data {
             _ => f32::from_bits(random.next() as u32) as f64,
         };
         let floats: Vec<f32> = (0..Self::ELEMENTS).map(|_| float(&mut random) as f32).collect();
-        let finite = |value: &f32| {
-            abilities.subnormals || *value == 0.0 || value.abs() >= f32::MIN_POSITIVE || !value.is_finite()
-        };
+        let finite = |value: &f32| abilities.subnormals || *value == 0.0 || value.abs() >= f32::MIN_POSITIVE || !value.is_finite();
         let floats: Vec<f32> = floats.into_iter().map(|value| if finite(&value) { value } else { 0.25 }).collect();
         let doubles: Vec<f64> = (0..Self::ELEMENTS).map(|_| float(&mut random)).collect();
         let small = |random: &mut Random| match random.below(4) {
@@ -188,12 +181,8 @@ impl Kernel {
     /// The kernel of a seed with its arguments.
     pub fn invocation(seed: u64, abilities: Abilities, data: &Data) -> Invocation {
         struct Marker;
-        let invocation = Invocation::new::<Marker>().constant(&seed).constant(&[
-            abilities.float64,
-            abilities.atomic64,
-            abilities.exact_division,
-            abilities.subnormals,
-        ]);
+        let invocation =
+            Invocation::new::<Marker>().constant(&seed).constant(&[abilities.float64, abilities.atomic64, abilities.exact_division, abilities.subnormals]);
         let invocation = invocation.read(&data.bytes).read(&data.shorts).read(&data.words).read(&data.longs);
         let invocation = invocation.read(&data.floats).read(&data.doubles);
         let invocation = invocation.write(&data.counters).write(&data.own).write(&data.out);
@@ -210,17 +199,7 @@ impl Kernel {
     }
 
     fn record(seed: u64, abilities: Abilities) {
-        let elements = [
-            Scalar::U8,
-            Scalar::I16,
-            Scalar::U32,
-            Scalar::U64,
-            Scalar::F32,
-            Scalar::F64,
-            Scalar::U32,
-            Scalar::U32,
-            Scalar::U64,
-        ];
+        let elements = [Scalar::U8, Scalar::I16, Scalar::U32, Scalar::U64, Scalar::F32, Scalar::F64, Scalar::U32, Scalar::U32, Scalar::U64];
         let buffers = elements.iter().enumerate().map(|(number, scalar)| {
             let parameter = Parameter::Buffer { stride: scalar.bytes(), writable: number >= 6 };
             (Self::with(|builder| builder.parameter(parameter)), *scalar)
@@ -240,8 +219,7 @@ impl Kernel {
             array,
         };
         for index in 0..Self::ARRAY {
-            let (index, zero) =
-                (kernel.constant(Scalar::U32, index as u64), kernel.constant(Scalar::I32, index as u64 * 3));
+            let (index, zero) = (kernel.constant(Scalar::U32, index as u64), kernel.constant(Scalar::I32, index as u64 * 3));
             Self::with(|builder| builder.store_element(array, index, zero));
         }
         for _ in 0..3 {
@@ -301,8 +279,7 @@ impl Kernel {
     fn one_nan(&mut self, value: Value) -> Value {
         let scalar = Self::kind(value);
         let nan = self.binary(BinaryOp::Ne, value, value);
-        let one =
-            self.constant(scalar, if scalar == Scalar::F32 { f32::NAN.to_bits() as u64 } else { f64::NAN.to_bits() });
+        let one = self.constant(scalar, if scalar == Scalar::F32 { f32::NAN.to_bits() as u64 } else { f64::NAN.to_bits() });
         Self::with(|builder| builder.select(nan, one, value))
     }
 
@@ -323,18 +300,10 @@ impl Kernel {
     fn literal(&mut self, scalar: Scalar) -> Value {
         let bits = match scalar {
             Scalar::Bool => self.random.next() & 1,
-            Scalar::F32 => {
-                (self.random.pick(&[0.0f32, 1.0, -1.0, 0.5, 3.0, -2.5, 100.0, 1.0e10, f32::INFINITY, f32::NAN]))
-                    .to_bits() as u64
-            }
-            Scalar::F64 => {
-                (self.random.pick(&[0.0f64, 1.0, -1.0, 0.5, 3.0, -2.5, 100.0, 1.0e100, f64::NEG_INFINITY, f64::NAN]))
-                    .to_bits()
-            }
+            Scalar::F32 => (self.random.pick(&[0.0f32, 1.0, -1.0, 0.5, 3.0, -2.5, 100.0, 1.0e10, f32::INFINITY, f32::NAN])).to_bits() as u64,
+            Scalar::F64 => (self.random.pick(&[0.0f64, 1.0, -1.0, 0.5, 3.0, -2.5, 100.0, 1.0e100, f64::NEG_INFINITY, f64::NAN])).to_bits(),
             _ => match self.random.below(3) {
-                0 => {
-                    self.random.pick(&[0, 1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 255, u64::MAX, 1 << 15, 1 << 31, 1 << 63])
-                }
+                0 => self.random.pick(&[0, 1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 255, u64::MAX, 1 << 15, 1 << 31, 1 << 63]),
                 1 => self.random.next() % 16,
                 _ => self.random.next(),
             },
@@ -344,8 +313,7 @@ impl Kernel {
 
     /// A value of a type: one that exists, or a new one.
     fn value(&mut self, scalar: Scalar) -> Value {
-        let existing: Vec<Value> =
-            self.values.iter().filter(|(kind, _)| *kind == scalar).map(|(_, value)| *value).collect();
+        let existing: Vec<Value> = self.values.iter().filter(|(kind, _)| *kind == scalar).map(|(_, value)| *value).collect();
         if !existing.is_empty() && !self.random.chance(3) {
             return self.random.pick(&existing);
         }
@@ -371,8 +339,7 @@ impl Kernel {
         }
         let (unsigned, sign) = (scalar.unsigned(), 1u64 << (scalar.bits() - 1));
         let exponent = if scalar == Scalar::F32 { 0x7f80_0000 } else { 0x7ff0_0000_0000_0000 };
-        let (exponent, sign, zero) =
-            (self.constant(unsigned, exponent), self.constant(unsigned, sign), self.constant(unsigned, 0));
+        let (exponent, sign, zero) = (self.constant(unsigned, exponent), self.constant(unsigned, sign), self.constant(unsigned, 0));
         let bits = Self::with(|builder| builder.bitcast(value, unsigned));
         let exponent = self.binary(BinaryOp::And, bits, exponent);
         let small = self.binary(BinaryOp::Eq, exponent, zero);
@@ -405,22 +372,7 @@ impl Kernel {
             let scale = self.constant(Scalar::U32, scale);
             index = self.binary(BinaryOp::Mul, index, scale);
         }
-        let offsets = [
-            0u64,
-            0,
-            1,
-            2,
-            5,
-            40,
-            47,
-            48,
-            0xffff_ffff,
-            0xffff_fffe,
-            0xffff_ffd0,
-            0x8000_0000,
-            0x7fff_ffff,
-            0xffff_0000,
-        ];
+        let offsets = [0u64, 0, 1, 2, 5, 40, 47, 48, 0xffff_ffff, 0xffff_fffe, 0xffff_ffd0, 0x8000_0000, 0x7fff_ffff, 0xffff_0000];
         let offset = self.random.pick(&offsets);
         if offset != 0 {
             let offset = self.constant(Scalar::U32, offset);
@@ -453,8 +405,7 @@ impl Kernel {
                 3 => self.binary(BinaryOp::Le, a, b),
                 4 => {
                     let (a, b) = (self.value(Scalar::Bool), self.value(Scalar::Bool));
-                    let op =
-                        self.random.pick(&[BinaryOp::And, BinaryOp::Or, BinaryOp::Xor, BinaryOp::Eq, BinaryOp::Ne]);
+                    let op = self.random.pick(&[BinaryOp::And, BinaryOp::Or, BinaryOp::Xor, BinaryOp::Eq, BinaryOp::Ne]);
                     self.binary(op, a, b)
                 }
                 _ => {
@@ -515,15 +466,7 @@ impl Kernel {
                         ops.push(BinaryOp::Div);
                     }
                 } else {
-                    ops.extend([
-                        BinaryOp::Div,
-                        BinaryOp::Rem,
-                        BinaryOp::And,
-                        BinaryOp::Or,
-                        BinaryOp::Xor,
-                        BinaryOp::Shl,
-                        BinaryOp::Shr,
-                    ]);
+                    ops.extend([BinaryOp::Div, BinaryOp::Rem, BinaryOp::And, BinaryOp::Or, BinaryOp::Xor, BinaryOp::Shl, BinaryOp::Shr]);
                 }
                 let op = self.random.pick(&ops);
                 self.binary(op, a, b)

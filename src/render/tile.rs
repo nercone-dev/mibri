@@ -143,8 +143,7 @@ impl Tile {
         let id = Grid::id();
         let size = Grid::size();
         let bin = id.y * size.x + id.x;
-        let block =
-            size.x * size.y + id.y / Self::BLOCK * ((size.x + Self::BLOCK - 1) / Self::BLOCK) + id.x / Self::BLOCK;
+        let block = size.x * size.y + id.y / Self::BLOCK * ((size.x + Self::BLOCK - 1) / Self::BLOCK) + id.x / Self::BLOCK;
         // (Before the first bin there is none: reading there gives zero.)
         let (mut own, own_end) = (bins[bin - 1], bins[bin]);
         let (mut shared, shared_end) = (bins[block - 1], bins[block]);

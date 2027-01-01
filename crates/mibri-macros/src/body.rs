@@ -163,19 +163,15 @@ impl Translator {
         let mut seen = HashSet::new();
         let bindings = self.scopes.iter().rev().flat_map(|scope| scope.iter().rev());
         let innermost = bindings.filter(|binding| seen.insert(binding.name.as_str()));
-        let mut variables: Vec<_> = innermost
-            .filter(|binding| binding.mutable)
-            .map(|binding| (binding.name.clone(), binding.number, binding.reference))
-            .collect();
+        let mut variables: Vec<_> =
+            innermost.filter(|binding| binding.mutable).map(|binding| (binding.name.clone(), binding.number, binding.reference)).collect();
         variables.sort_by_key(|variable| variable.1);
         variables
     }
 
     /// `&mut [&mut a, &mut *b]`.
     fn list(variables: &[Variable]) -> TokenStream {
-        let items = variables.iter().map(|(name, _, reference)| {
-            Code::with(if *reference { "&mut *$0" } else { "&mut $0" }, &[&Code::ident(name)])
-        });
+        let items = variables.iter().map(|(name, _, reference)| Code::with(if *reference { "&mut *$0" } else { "&mut $0" }, &[&Code::ident(name)]));
         Code::with("&mut [$0]", &[&Code::list(items)])
     }
 
@@ -192,8 +188,7 @@ impl Translator {
                 TokenTree::Ident(ident) => {
                     let name = ident.to_string();
                     let path = next_is(':') && !in_braces || matches!(pattern.get(at + 1), Some(TokenTree::Group(_)));
-                    let after_path =
-                        at > 0 && matches!(&pattern[at - 1], TokenTree::Punct(punct) if punct.as_char() == ':');
+                    let after_path = at > 0 && matches!(&pattern[at - 1], TokenTree::Punct(punct) if punct.as_char() == ':');
                     let field = in_braces && next_is(':');
                     if name == "mut" {
                         mutable = true;
@@ -300,15 +295,11 @@ impl Translator {
         }
         let pattern_end = colon.unwrap_or(cursor.at);
         let pattern: TokenStream = cursor.tokens[start..pattern_end].iter().cloned().collect();
-        let annotation: Option<TokenStream> =
-            colon.map(|colon| cursor.tokens[colon + 1..cursor.at].iter().cloned().collect());
+        let annotation: Option<TokenStream> = colon.map(|colon| cursor.tokens[colon + 1..cursor.at].iter().cloned().collect());
         let mut bindings = Vec::new();
         Self::bindings(&cursor.tokens[start..pattern_end], false, &mut bindings);
         let mutable = bindings.iter().any(|binding| binding.1);
-        if cursor.tokens[start..pattern_end]
-            .iter()
-            .any(|tree| matches!(tree, TokenTree::Ident(ident) if ident.to_string() == "ref"))
-        {
+        if cursor.tokens[start..pattern_end].iter().any(|tree| matches!(tree, TokenTree::Ident(ident) if ident.to_string() == "ref")) {
             return Err(Error::new(span, "`ref` is not available in kernels: write `let r = &mut x;`"));
         }
 
@@ -334,10 +325,9 @@ impl Translator {
                 return cursor.error("expected `;`");
             }
             out.extend(match (mutable, annotation) {
-                (true, Some(annotation)) => Code::with(
-                    "let $0: <$1 as ::mibri::kernel::Lift>::Kernel = ::core::convert::Into::into($2);",
-                    &[&pattern, &annotation, &value],
-                ),
+                (true, Some(annotation)) => {
+                    Code::with("let $0: <$1 as ::mibri::kernel::Lift>::Kernel = ::core::convert::Into::into($2);", &[&pattern, &annotation, &value])
+                }
                 (true, None) => Code::with("let $0 = $1::lift($2);", &[&pattern, &Code::of(SUPPORT), &value]),
                 (false, Some(annotation)) => Code::with("let $0: $1 = $2;", &[&pattern, &annotation, &value]),
                 (false, None) => Code::with("let $0 = $1;", &[&pattern, &value]),
@@ -352,9 +342,7 @@ impl Translator {
     /// An expression, with assignments.
     fn expression(&mut self, cursor: &mut Cursor, mode: Mode) -> Result<Node> {
         let left = self.range(cursor, mode)?;
-        let assigns = |operator: &String| {
-            matches!(operator.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "<<=" | ">>=")
-        };
+        let assigns = |operator: &String| matches!(operator.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "<<=" | ">>=");
         let Some(operator) = cursor.operator().filter(assigns) else {
             return Ok(left);
         };
@@ -372,9 +360,7 @@ impl Translator {
                 let computes = Code::of(operator.trim_end_matches('='));
                 let parts = [&container, &index, &value, &fields, &operator_tokens, &computes];
                 match (fields.is_empty(), operator == "=") {
-                    (true, true) => {
-                        Code::with("{ let __mibri_value = $2; ($0).set_element($1, __mibri_value) }", &parts)
-                    }
+                    (true, true) => Code::with("{ let __mibri_value = $2; ($0).set_element($1, __mibri_value) }", &parts),
                     (true, false) => Code::with(
                         "{ let __mibri_value = $2; let __mibri_view = &($0); let __mibri_index = $1; \
                            __mibri_view.set_element(__mibri_index, __mibri_view.element(__mibri_index) $5 __mibri_value) }",
@@ -504,8 +490,7 @@ impl Translator {
                 // An `if`, so that a change happens only where the right side runs.
                 let constant = |value: &str| (Code::braced(Code::of(value)), false);
                 let right = (Code::braced(right.tokens), false);
-                let (then, other) =
-                    if operator == "&&" { (right, constant("false")) } else { (constant("true"), right) };
+                let (then, other) = if operator == "&&" { (right, constant("false")) } else { (constant("true"), right) };
                 left = Node::value(Self::branch(&handle, &self.variables(), &left.tokens, then, other).tokens);
                 continue;
             }
@@ -815,9 +800,7 @@ impl Translator {
         };
         let second = match other_diverges {
             true => "if $0.other() { let () = $6; }",
-            false => {
-                "let $7 = if $0.other() { ::core::option::Option::Some($6) } else { ::core::option::Option::None };"
-            }
+            false => "let $7 = if $0.other() { ::core::option::Option::Some($6) } else { ::core::option::Option::None };",
         };
         let last = match (then_diverges, other_diverges) {
             (false, false) => "$0.finish($2, $3, $7)",
@@ -991,9 +974,7 @@ impl Translator {
             }
             return Ok(Node::block(Code::with("match $0 { $1 }", &[&scrutinee, &out]), diverges));
         }
-        if !arms.last().is_some_and(|(pattern, ..)| wildcard(pattern))
-            || arms.iter().rev().skip(1).any(|arm| wildcard(&arm.0))
-        {
+        if !arms.last().is_some_and(|(pattern, ..)| wildcard(pattern)) || arms.iter().rev().skip(1).any(|arm| wildcard(&arm.0)) {
             return Err(Error::new(span, "a `match` on literals ends with a `_` arm, and has no other one"));
         }
         let value = self.handle("match");
@@ -1014,12 +995,7 @@ impl Translator {
 
     /// The arms of a `match` on literals as `if`s, each in the `else` of the one
     /// before.
-    fn chain(
-        &mut self,
-        value: &TokenStream,
-        arms: &[(Vec<TokenTree>, TokenStream, Span)],
-        variables: &[Variable],
-    ) -> Result<Node> {
+    fn chain(&mut self, value: &TokenStream, arms: &[(Vec<TokenTree>, TokenStream, Span)], variables: &[Variable]) -> Result<Node> {
         let [(pattern, body, end), rest @ ..] = arms else {
             unreachable!("a `match` on literals ends with `_`");
         };
@@ -1091,8 +1067,7 @@ impl Translator {
             }
             _ => {}
         }
-        let Some(TokenTree::Group(body)) = cursor.peek().cloned().filter(|_| cursor.group(Delimiter::Brace).is_some())
-        else {
+        let Some(TokenTree::Group(body)) = cursor.peek().cloned().filter(|_| cursor.group(Delimiter::Brace).is_some()) else {
             return cursor.error("expected a block");
         };
         cursor.at += 1;
@@ -1119,13 +1094,11 @@ impl Translator {
         let list = Self::list(&variables);
         let parts = [&Code::ident(&handle), &list, &body, &Code::of(SUPPORT)];
         let tokens = match (condition, range) {
-            (Some(condition), _) => Code::with(
-                "{ let $0 = $3::repeat($1); $0.test($4, $1); let () = $2; $0.end($1); }",
-                &[parts[0], parts[1], parts[2], parts[3], &condition],
-            ),
+            (Some(condition), _) => {
+                Code::with("{ let $0 = $3::repeat($1); $0.test($4, $1); let () = $2; $0.end($1); }", &[parts[0], parts[1], parts[2], parts[3], &condition])
+            }
             (None, Some((first, end))) => {
-                let single =
-                    matches!(pattern.clone().into_iter().collect::<Vec<_>>().as_slice(), [TokenTree::Ident(_)]);
+                let single = matches!(pattern.clone().into_iter().collect::<Vec<_>>().as_slice(), [TokenTree::Ident(_)]);
                 if !single {
                     return Err(Error::new(span, "a loop of a kernel counts with one name: `for i in a..b`"));
                 }
@@ -1166,15 +1139,12 @@ impl Translator {
                 Context::Loop { handle, variables } => {
                     for (name, number, _) in variables {
                         if self.resolve(name).is_none_or(|binding| binding.number != *number) {
-                            let message = format!(
-                                "`{name}` is another variable here than where the loop starts; give one of them another name"
-                            );
+                            let message = format!("`{name}` is another variable here than where the loop starts; give one of them another name");
                             return Err(Error::new(span, message));
                         }
                     }
                     let method = if leaves { "exit" } else { "next" };
-                    let tokens =
-                        Code::with(&format!("$0.{method}($1)"), &[&Code::ident(handle), &Self::list(variables)]);
+                    let tokens = Code::with(&format!("$0.{method}($1)"), &[&Code::ident(handle), &Self::list(variables)]);
                     return Ok(Node { diverges: true, ..Node::value(tokens) });
                 }
             }
@@ -1190,13 +1160,9 @@ impl Translator {
             return Err(Error::new(span, "a closure gives its value as its last expression, not with `return`"));
         }
         match self.kind {
-            Kind::Function => {
-                Err(Error::new(span, "a function gives its value as its last expression, not with `return`"))
-            }
+            Kind::Function => Err(Error::new(span, "a function gives its value as its last expression, not with `return`")),
             Kind::Kernel if !ends => Err(Error::new(span, "a kernel gives nothing")),
-            Kind::Kernel => {
-                Ok(Node { diverges: true, ..Node::value(Code::with("$0::leave()", &[&Code::of(SUPPORT)])) })
-            }
+            Kind::Kernel => Ok(Node { diverges: true, ..Node::value(Code::with("$0::leave()", &[&Code::of(SUPPORT)])) }),
         }
     }
 }

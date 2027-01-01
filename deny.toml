@@ -11,9 +11,8 @@ all-features = true
 ignore = []
 
 [licenses]
-# The licenses the dependency graph uses today, all compatible with
-# distributing this project under MIT. A dependency under any other license
-# fails the job until it is reviewed and added here.
+# The licenses the dependency graph uses today. A dependency under any other
+# license fails the job until it is reviewed and added here.
 allow = ["MIT"]
 confidence-threshold = 0.9
 # Crates that are not published need no license of their own.
@@ -25,6 +24,9 @@ private = { ignore = true }
 multiple-versions = "warn"
 # A wildcard version requirement cannot be reproduced or audited.
 wildcards = "deny"
+# Path dependencies between the crates of a workspace that are not published may
+# leave out the version.
+allow-wildcard-paths = true
 
 [sources]
 # Only crates.io: a git or third-party registry dependency would bypass the

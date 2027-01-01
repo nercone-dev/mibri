@@ -58,8 +58,7 @@ impl CAMetalLayer {
     ///
     /// `view` is an `NSView`, or null.
     pub unsafe fn attach(&self, view: *mut c_void) -> Result<()> {
-        let thread =
-            Object::class(c"NSThread").ok_or_else(|| Error::Unavailable("there is no Foundation".to_owned()))?;
+        let thread = Object::class(c"NSThread").ok_or_else(|| Error::Unavailable("there is no Foundation".to_owned()))?;
         // SAFETY: `isMainThread` takes nothing and gives a `BOOL`. The view takes a
         // layer and a `BOOL`; set in this order, the layer is the program's to
         // fill, and always as large as the view.

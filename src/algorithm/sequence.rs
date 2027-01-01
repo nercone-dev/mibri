@@ -22,8 +22,7 @@ pub trait Sequence: Resource + 'static {
     /// The length as kernels count it, which is below 2^32.
     fn count(&self) -> Result<u32> {
         let length = self.len();
-        u32::try_from(length)
-            .map_err(|_| Error::Invalid(format!("kernels count no {length} numbers: at most {}", u32::MAX)))
+        u32::try_from(length).map_err(|_| Error::Invalid(format!("kernels count no {length} numbers: at most {}", u32::MAX)))
     }
 
     /// The number at `index`, which is below [`Sequence::len`], in a kernel.

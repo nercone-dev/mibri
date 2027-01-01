@@ -6,9 +6,7 @@ mod dialect;
 pub use dialect::Dialect;
 
 use crate::error::{Error, Result};
-use crate::ir::{
-    Access, Axis, BinaryOp, Block, Kernel, Operation, Parameter, Scalar, Shape, Statement, UnaryOp, Value,
-};
+use crate::ir::{Access, Axis, BinaryOp, Block, Kernel, Operation, Parameter, Scalar, Shape, Statement, UnaryOp, Value};
 use std::fmt::Write;
 
 /// Writes a kernel of one invocation as a function in a [`Dialect`].
@@ -60,13 +58,9 @@ impl<'a> Writer<'a> {
         if self.kernel.shape != Shape::Invocation {
             return Self::refuse("only kernels of one invocation are written as C++");
         }
-        let buffers =
-            self.kernel.parameters.iter().filter(|parameter| matches!(parameter, Parameter::Buffer { .. })).count();
+        let buffers = self.kernel.parameters.iter().filter(|parameter| matches!(parameter, Parameter::Buffer { .. })).count();
         if buffers > self.dialect.target().buffers as usize {
-            return Self::refuse(format!(
-                "the kernel takes {buffers} buffers, and the language {}",
-                self.dialect.target().buffers
-            ));
+            return Self::refuse(format!("the kernel takes {buffers} buffers, and the language {}", self.dialect.target().buffers));
         }
         let arrays = self.kernel.arrays.iter().map(|(scalar, _)| scalar);
         let mut scalars = self.kernel.types.iter().chain(&self.kernel.locals).chain(arrays);
@@ -170,9 +164,7 @@ impl<'a> Writer<'a> {
         if access.checked {
             return Self::refuse("the checks of the kernel are not lowered");
         }
-        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else {
-            unreachable!("validated: the parameter is a buffer")
-        };
+        let Parameter::Buffer { stride, .. } = self.kernel.parameters[access.buffer as usize] else { unreachable!("validated: the parameter is a buffer") };
         // C++ gives a scalar that lies at no multiple of its size no meaning.
         let bytes = scalar.bytes();
         if !stride.is_multiple_of(bytes) || !access.offset.is_multiple_of(bytes) {
@@ -272,15 +264,11 @@ impl<'a> Writer<'a> {
         Ok(match *operation {
             Operation::Constant(scalar, bits) => self.constant(scalar, bits),
             Operation::Parameter(parameter) => {
-                let Parameter::Value(scalar) = self.kernel.parameters[parameter as usize] else {
-                    unreachable!("validated: the parameter is a value")
-                };
+                let Parameter::Value(scalar) = self.kernel.parameters[parameter as usize] else { unreachable!("validated: the parameter is a value") };
                 let slot = format!("arguments[{}]", self.slots[parameter as usize]);
                 match scalar {
                     Scalar::Bool => format!("({slot} & 1{}) != 0", self.dialect.suffix()),
-                    _ if scalar.is_float() => {
-                        self.dialect.bitcast(scalar, &format!("({}){slot}", self.name(scalar.unsigned())))
-                    }
+                    _ if scalar.is_float() => self.dialect.bitcast(scalar, &format!("({}){slot}", self.name(scalar.unsigned()))),
                     _ => format!("({}){slot}", self.name(scalar)),
                 }
             }
@@ -300,9 +288,7 @@ impl<'a> Writer<'a> {
                 false => format!("({}){}", self.name(to), name(a)),
             },
             Operation::Load { access, scalar, volatile: false } => self.place(&access, scalar, self.name(scalar))?,
-            Operation::Load { access, scalar, volatile: true } => {
-                self.place(&access, scalar, &format!("volatile {}", self.name(scalar)))?
-            }
+            Operation::Load { access, scalar, volatile: true } => self.place(&access, scalar, &format!("volatile {}", self.name(scalar)))?,
             Operation::LoadLocal(local) => format!("l{}", local.0),
             Operation::LoadElement { checked: true, .. } => {
                 return Self::refuse("the checks of the kernel are not lowered");

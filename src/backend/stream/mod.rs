@@ -105,9 +105,7 @@ impl Backend for StreamBackend {
         let vendor = &self.queue.driver.vendor;
         let mut refusals = Vec::new();
         if self.engines.precompiled {
-            let find = |fingerprint: &Fingerprint| {
-                self.precompiled.iter().find_map(|precompiled| precompiled.find(fingerprint))
-            };
+            let find = |fingerprint: &Fingerprint| self.precompiled.iter().find_map(|precompiled| precompiled.find(fingerprint));
             let machine = self.machine.as_ref().and_then(|format| find(&Fingerprint::of(&kernel, format)));
             // (Code that the driver does not take, as after an update, is passed over.)
             if let Some(Code::Bytes(code)) = machine
@@ -120,9 +118,7 @@ impl Backend for StreamBackend {
                 Some(Code::Bytes(text)) => {
                     let text = String::from_utf8_lossy(text).into_owned();
                     match StreamProgram::compile(&self.queue, text, Engine::Precompiled) {
-                        Err(Error::Compile(reason)) => {
-                            refusals.push(format!("the driver refused what was compiled with the program: {reason}"))
-                        }
+                        Err(Error::Compile(reason)) => refusals.push(format!("the driver refused what was compiled with the program: {reason}")),
                         result => return Ok(Arc::new(result?)),
                     }
                 }
@@ -135,8 +131,7 @@ impl Backend for StreamBackend {
                 result => return Ok(Arc::new(result?)),
             }
         } else {
-            refusals
-                .push("the device may compile nothing while the program runs, and a GPU interprets nothing".to_owned());
+            refusals.push("the device may compile nothing while the program runs, and a GPU interprets nothing".to_owned());
         }
         Err(Error::Compile(refusals.join("; ")))
     }

@@ -145,9 +145,7 @@ impl Function {
         let mutable = matches!(tokens.get(1), Some(TokenTree::Ident(ident)) if ident.to_string() == "mut");
         let rest = &tokens[1 + mutable as usize..];
         match rest {
-            [TokenTree::Group(group)] if group.delimiter() == Delimiter::Bracket => {
-                Takes::Buffer { element: group.stream(), writable: mutable }
-            }
+            [TokenTree::Group(group)] if group.delimiter() == Delimiter::Bracket => Takes::Buffer { element: group.stream(), writable: mutable },
             _ => Takes::Reference { to: stream(rest), mutable },
         }
     }
@@ -177,10 +175,7 @@ impl Function {
             let support = Code::of("::mibri::support::Support");
             match &parameter.takes {
                 _ if parameter.constant && parameter.mutable => {
-                    return Err(Error::new(
-                        parameter.name.span(),
-                        "a constant is a value of the host, and stays what it is",
-                    ));
+                    return Err(Error::new(parameter.name.span(), "a constant is a value of the host, and stays what it is"));
                 }
                 _ if parameter.constant => {
                     parameters.push(Code::with("$0: $1", &[&name, &parameter.kind]));
@@ -195,16 +190,14 @@ impl Function {
                     let (method, view) = if *writable { ("write", "view_mut") } else { ("read", "view") };
                     parameters.push(Code::with("$0: &::mibri::Buffer<$1>", &[&name, element]));
                     arguments.extend(Code::with(&format!(".{method}($0)"), &[&name]));
-                    declarations
-                        .extend(Code::with(&format!("let $0 = $1::{view}::<$2>();"), &[&variable, &support, element]));
+                    declarations.extend(Code::with(&format!("let $0 = $1::{view}::<$2>();"), &[&variable, &support, element]));
                 }
                 Takes::Reference { to, mutable } => {
                     // Something else of the device, as an image.
                     let method = if *mutable { "exclusive" } else { "shared" };
                     parameters.push(Code::with("$0: &$1", &[&name, to]));
                     arguments.extend(Code::with(&format!(".{method}($0)"), &[&name]));
-                    declarations
-                        .extend(Code::with(&format!("let $0 = $1::{method}::<$2>();"), &[&variable, &support, to]));
+                    declarations.extend(Code::with(&format!("let $0 = $1::{method}::<$2>();"), &[&variable, &support, to]));
                 }
             }
             translator.bind(parameter.name.to_string(), parameter.mutable && !parameter.constant);
@@ -319,8 +312,7 @@ impl Structure {
             return cursor.error("expected the name of the structure");
         };
         if !laid_out {
-            let message =
-                "a structure for kernels has `#[repr(C)]`: devices have to find its fields where the host put them";
+            let message = "a structure for kernels has `#[repr(C)]`: devices have to find its fields where the host put them";
             return Err(Error::new(name.span(), message));
         }
         if cursor.is_operator("<") {
@@ -372,9 +364,7 @@ impl Structure {
         let field = |field: &Ident| TokenStream::from(TokenTree::Ident(field.clone()));
         let each = |template: &str| -> TokenStream {
             let fields = self.fields.iter();
-            fields
-                .flat_map(|(field_name, kind)| Code::with(template, &[&field(field_name), kind, &kernel_type, &name]))
-                .collect()
+            fields.flat_map(|(field_name, kind)| Code::with(template, &[&field(field_name), kind, &kernel_type, &name])).collect()
         };
         let template = "const _: () = {
             #[derive(Clone, Copy, Debug)]
@@ -454,9 +444,7 @@ impl Structure {
             &each("$0: ::mibri::kernel::Merge::dead(),"),
             &each("<$1 as $2>::layout(offset + ::core::mem::offset_of!($3, $0) as u32, visit);"),
             &each("+ ::core::mem::size_of::<$1>()"),
-            &each(
-                "assert!(::core::mem::align_of::<$3>() >= ::core::mem::align_of::<$1>(), \"a structure for kernels is not packed\");",
-            ),
+            &each("assert!(::core::mem::align_of::<$3>() >= ::core::mem::align_of::<$1>(), \"a structure for kernels is not packed\");"),
             &kernel_type,
         ];
         Code::with(template, &parts)

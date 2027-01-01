@@ -145,11 +145,6 @@ impl Arguments {
     /// into the header.
     pub fn set_grid(&mut self, size: [u32; 3], base: [u32; 3]) {
         let pair = |low: u32, high: u32| low as u64 | (high as u64) << 32;
-        self.slots[..Kernel::HEADER as usize].copy_from_slice(&[
-            pair(size[0], size[1]),
-            pair(size[2], 0),
-            pair(base[0], base[1]),
-            pair(base[2], 0),
-        ]);
+        self.slots[..Kernel::HEADER as usize].copy_from_slice(&[pair(size[0], size[1]), pair(size[2], 0), pair(base[0], base[1]), pair(base[2], 0)]);
     }
 }

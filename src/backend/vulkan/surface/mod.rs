@@ -81,14 +81,7 @@ impl Swapchain {
 
     /// Turns an image from one layout into another: after copies before this, and
     /// before the stage `next`. `access` says what is written before and used after.
-    fn turn(
-        &self,
-        commands: api::CommandBuffer,
-        image: api::Image,
-        layouts: [u32; 2],
-        access: [api::Flags; 2],
-        next: api::Flags,
-    ) {
+    fn turn(&self, commands: api::CommandBuffer, image: api::Image, layouts: [u32; 2], access: [api::Flags; 2], next: api::Flags) {
         let barrier = api::ImageMemoryBarrier {
             structure: StructureType::IMAGE_MEMORY_BARRIER,
             next: null(),
@@ -204,8 +197,7 @@ impl VulkanPresenter {
         // (From here on `drop` destroys the surface, if something fails.)
         let (format, mode) = (api::SurfaceFormat::default(), Constant::PRESENT_MODE_FIFO);
         let acquired = Vec::new();
-        let mut presenter =
-            Self { context, queue, surfaces, swapchains, surface, format, mode, swapchain: None, acquired };
+        let mut presenter = Self { context, queue, surfaces, swapchains, surface, format, mode, swapchain: None, acquired };
         presenter.choose(vsync)?;
         Ok(presenter)
     }
@@ -267,10 +259,8 @@ impl VulkanPresenter {
         let (device, surface) = (self.context.description.handle, self.surface);
         let mut supported = 0;
         // SAFETY: the device and the surface are of one instance.
-        unsafe {
-            (self.surfaces.get_physical_device_surface_support)(device, self.context.family, surface, &mut supported)
-        }
-        .check("vkGetPhysicalDeviceSurfaceSupportKHR")?;
+        unsafe { (self.surfaces.get_physical_device_surface_support)(device, self.context.family, surface, &mut supported) }
+            .check("vkGetPhysicalDeviceSurfaceSupportKHR")?;
         if supported != Constant::TRUE {
             return Err(Error::Unavailable("the queue of the device cannot show pictures in this window".to_owned()));
         }
@@ -284,8 +274,7 @@ impl VulkanPresenter {
             (self.surfaces.get_physical_device_surface_formats)(device, surface, count, place)
         })?;
         let wanted = [Constant::FORMAT_R8G8B8A8_UNORM, Constant::FORMAT_B8G8R8A8_UNORM];
-        let wanted =
-            wanted.map(|format| api::SurfaceFormat { format, color_space: Constant::COLOR_SPACE_SRGB_NONLINEAR });
+        let wanted = wanted.map(|format| api::SurfaceFormat { format, color_space: Constant::COLOR_SPACE_SRGB_NONLINEAR });
         self.format = wanted
             .into_iter()
             .find(|format| formats.contains(format))
@@ -398,9 +387,7 @@ impl Presenter for VulkanPresenter {
         let limits = self.limits()?;
         let size = match limits.current_extent {
             // The window has no size of its own, and takes that of its pictures.
-            [u32::MAX, u32::MAX] => std::array::from_fn(|axis| {
-                size[axis].max(limits.min_image_extent[axis]).min(limits.max_image_extent[axis])
-            }),
+            [u32::MAX, u32::MAX] => std::array::from_fn(|axis| size[axis].max(limits.min_image_extent[axis]).min(limits.max_image_extent[axis])),
             extent => extent,
         };
         // The system turns pictures where it has to, if it can.
@@ -408,8 +395,7 @@ impl Presenter for VulkanPresenter {
             0 => limits.current_transform,
             identity => identity,
         };
-        let fits =
-            |swapchain: &Swapchain| swapchain.size == size && swapchain.transform == transform && !swapchain.stale;
+        let fits = |swapchain: &Swapchain| swapchain.size == size && swapchain.transform == transform && !swapchain.stale;
         if !size.contains(&0) && !self.swapchain.as_ref().is_some_and(fits) {
             self.renew(&limits, size, transform)?;
         }
