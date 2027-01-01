@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mibri</title>
+<style>
+    body { margin: 0; background: #181818; color: #ccc; font: 14px system-ui; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    p { position: fixed; left: 1em; top: 0; }
+</style>
+<canvas></canvas>
+<p></p>
+<script type="module">
+    import * as mibri from "../../src/backend/webgpu/mibri.js";
+
+    const program = fetch("../../target/wasm32-unknown-unknown/release/mibri_web.wasm");
+    const { instance } = await WebAssembly.instantiateStreaming(program, { mibri });
+    const { exports } = instance;
+    mibri.attach(exports);
+
+    const canvas = document.querySelector("canvas");
+    const text = document.querySelector("p");
+    exports.start(mibri.canvas(canvas));
+
+    const draw = (time) => {
+        const size = [canvas.clientWidth, canvas.clientHeight].map((length) => Math.max(1, Math.round(length * devicePixelRatio)));
+        exports.frame(time / 1000, ...size);
+        const said = new Uint8Array(exports.memory.buffer, exports.said(), exports.said_length());
+        text.textContent = new TextDecoder().decode(said);
+        requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
+</script>

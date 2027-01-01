@@ -113,6 +113,14 @@ impl Profile {
         Self { architecture: Some(name.to_owned()), ..profile }
     }
 
+    /// A device of WebGPU, whose kernels come with the program as WGSL.
+    ///
+    /// The kernels may take as many buffers as every browser binds.
+    #[cfg(feature = "webgpu")]
+    pub fn webgpu() -> Self {
+        Self::new(BackendKind::WebGPU, crate::compile::wgsl::Writer::target(8), Format::WGSL)
+    }
+
     /// The profile of a device that is there. (One of HIP does not tell its
     /// architecture: see [`Profile::hip`].)
     pub fn of(device: &Device) -> Result<Self> {
@@ -125,6 +133,8 @@ impl Profile {
             BackendKind::Vulkan => Ok(Self::vulkan(info.float64, info.atomic64)),
             #[cfg(feature = "cuda")]
             BackendKind::CUDA => Ok(Self::cuda()),
+            #[cfg(feature = "webgpu")]
+            BackendKind::WebGPU => Ok(Self::webgpu()),
             #[allow(unreachable_patterns)]
             backend => Err(Error::Unavailable(format!("this build has no kernels for {backend}"))),
         }

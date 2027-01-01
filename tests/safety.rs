@@ -68,6 +68,7 @@ fn values_of_nowhere_are_refused() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "a panic ends a program for WebAssembly")]
 fn slices_outside_of_a_buffer_panic() -> Result<()> {
     let buffer = Devices::tested().buffer::<u32>(4)?;
     let panics = |range: (Bound<usize>, Bound<usize>)| catch_unwind(AssertUnwindSafe(|| buffer.slice(range))).is_err();

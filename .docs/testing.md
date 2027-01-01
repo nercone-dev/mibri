@@ -15,6 +15,8 @@
 | `tests/surface.rs` | Pictures in windows, with a window that is a list of pictures |
 | `tests/render.rs` | Triangles, against a rasterizer in plain Rust that follows the documentation |
 | `tests/jit.rs`, `tests/metal.rs`, `tests/vulkan.rs`, `tests/stream.rs`, `tests/ptx.rs`, `tests/c.rs` | What is one engine's or backend's own |
+| `tests/wgsl.rs`, `tests/webgpu.rs` | The translator to WGSL, and what is WebGPU's own |
+| `tests/web/` | A page that runs the tests in a browser |
 | `tests/precompiled/` | A crate with a build script: kernels that are compiled with the program |
 | `docs/*.md` | Every example, as a doc test (`src/documentation.rs`) |
 
@@ -86,6 +88,18 @@ time limit that kills them, and leave no process behind.
 buffers of a test program beside it became zero, and two of that program's tests failed. The driver
 does this to any program that uses HIP: one that holds 64 buffers and one that calls `hipMalloc` and
 `hipFree` with 2 GB in a loop are enough to see it.
+
+**WebGPU** is tested in a browser. This builds the tests for WebAssembly and serves a page that runs them,
+each in an instance of its own; its results are printed in the terminal:
+
+```bash
+node tests/web/serve.mjs
+```
+
+Then open `http://localhost:8087/`. Several pages can share the work, and set variables:
+`/?operations`, `/?random&MIBRI_SEEDS=0..500`. With `--stay` the server goes on after the first page, and
+`--debug` builds faster. Test with two browsers: Chromium and Firefox translate WGSL with different
+compilers, and each found faults that the other did not. Firefox gives no GPU when it runs headless.
 
 Keep work for a GPU short. One batch that takes more than about two seconds is thrown away by
 the driver of an RX 9060 XT, together with the work of other programs

@@ -1,7 +1,7 @@
 # Drawing triangles
 
 `mibri::render` draws triangles into pictures. It is made of kernels, so every device draws, and
-every device draws the same picture: a GPU through Metal, Vulkan, CUDA or HIP, and the CPU.
+every device draws the same picture: a GPU through Metal, Vulkan, CUDA, HIP or WebGPU, and the CPU.
 
 ```rust
 use mibri::prelude::*;
@@ -197,6 +197,7 @@ loop {
 - **Order.** The picture can be drawn over as soon as `show` returns.
 - **Devices.** Metal and Vulkan reach windows themselves. Pictures of the CPU, of CUDA and of HIP are
   copied to such a device, and without one `Surface::new` is an `Error::Unavailable`.
+- In a browser, `Window::Canvas` is [a canvas of the page](web.md#pictures-in-a-canvas).
 - `Window::Headless` is no window: frames are thrown away. It is for tests.
 
 [examples/window](../examples/window) is a whole program.

@@ -70,6 +70,11 @@ impl<T: KernelType> Image<T> {
         self.pixels.read()
     }
 
+    /// As [`Image::read`], for programs that cannot wait: see [`Buffer::read_async`].
+    pub async fn read_async(&self) -> Result<Vec<T>> {
+        self.pixels.read_async().await
+    }
+
     /// Copies `width * height` pixels into the picture.
     pub fn write(&self, pixels: &[T]) -> Result<()> {
         self.pixels.write(pixels)

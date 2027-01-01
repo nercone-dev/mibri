@@ -8,6 +8,7 @@
 | Metal | macOS 15, iOS 18, tvOS 18 or visionOS 2, and a GPU with Metal 3 (M1, A14 and newer) |
 | Vulkan | A driver for Vulkan 1.2 with buffer addresses, integers of 8, 16 and 64 bits, storage buffers of 8 and 16 bits, and floats that round to the nearest. No extension; to show windows, the ones of the window system |
 | CUDA | A driver of NVIDIA and a GPU of Volta (compute capability 7.0) or newer. CUDA's toolkit is not needed |
+| WebGPU | A browser with WebGPU, and [`mibri.js`](web.md). To wait as programs elsewhere do, JavaScript Promise Integration |
 | HIP | `libamdhip64` and `libhiprtc` of ROCm 6 or 7. On Windows the same of the driver |
 
 A backend whose driver is missing or too old lists no devices. On Apple's systems Vulkan is not
@@ -35,17 +36,17 @@ Kernels give [the same bits](kernels.md#arithmetic) on every device, except for 
 | | |
 |---|---|
 | Which NaN an operation gives | Differs everywhere |
-| Quotients and square roots of floats | Exact on CPU, CUDA and HIP. Metal and Vulkan may be wrong in the last places. RADV also gives zero for quotients by numbers near the largest one |
-| Very small (subnormal) floats | Kept on CPU and HIP, and on Vulkan where the driver offers it (RADV does). Metal takes them for zero |
+| Quotients and square roots of floats | Exact on CPU, CUDA and HIP. Metal, Vulkan and WebGPU may be wrong in the last places. RADV also gives zero for quotients by numbers near the largest one |
+| Very small (subnormal) floats | Kept on CPU and HIP, and on Vulkan where the driver offers it (RADV does). Metal takes them for zero, and WebGPU may |
 
 And in what they can do:
 
 | | |
 |---|---|
-| `f64` | Not on Metal. On Vulkan where the device has it |
-| Atomic operations on 64 bits | Not on Metal. On Vulkan where the device has them |
-| Buffers of one kernel | 30 on Metal, 65,536 elsewhere |
-| Arrays of one kernel | 64 KiB |
+| `f64` | Not on Metal and WebGPU. On Vulkan where the device has it |
+| Atomic operations on 64 bits | Not on Metal and WebGPU. On Vulkan where the device has them |
+| Buffers of one kernel | 30 on Metal, 8 or more on WebGPU, 65,536 elsewhere |
+| Arrays of one kernel | 64 KiB, and 8 KiB on WebGPU |
 
 `DeviceInfo` says what a device has. A kernel that needs more is an `Error::Unavailable`.
 
@@ -80,8 +81,9 @@ And in what they can do:
 | CPU (all engines) | Ryzen 9 5900XT | Fedora 45 |
 | Vulkan | Radeon RX 9060 XT (RADV), and llvmpipe | Fedora 45, Mesa 26.3 |
 | HIP | Radeon RX 9060 XT | ROCm 7.2 |
+| WebGPU, and the CPU as WebAssembly | Apple M5 | macOS 27, Chromium 156; Firefox 162 without surfaces |
 | CUDA | Radeon RX 9060 XT through [ZLUDA](https://github.com/vosen/ZLUDA) v7-preview.28; NVIDIA's own assembler takes the code | ROCm 7.2 |
 
 What was only built, and never run: NVIDIA's own driver and hardware, Vulkan on Intel, NVIDIA and
-phones, everything on Windows and Android, and all other systems. Windows of the system were shown
+phones, WebGPU in Safari and on GPUs that are not Apple's, everything on Windows and Android, and all other systems. Windows of the system were shown
 on macOS only; Vulkan's were tested without a screen.

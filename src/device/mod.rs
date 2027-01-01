@@ -30,11 +30,12 @@ pub enum BackendKind {
     Vulkan,
     CUDA,
     HIP,
+    WebGPU,
 }
 
 impl BackendKind {
     /// From the one that is tried first to the one that always works.
-    pub const ALL: [Self; 5] = [Self::Metal, Self::Vulkan, Self::CUDA, Self::HIP, Self::CPU];
+    pub const ALL: [Self; 6] = [Self::Metal, Self::Vulkan, Self::CUDA, Self::HIP, Self::WebGPU, Self::CPU];
 
     /// The name in lower case, as `MIBRI_BACKEND` takes it.
     pub const fn name(self) -> &'static str {
@@ -44,6 +45,7 @@ impl BackendKind {
             Self::Vulkan => "vulkan",
             Self::CUDA => "cuda",
             Self::HIP => "hip",
+            Self::WebGPU => "webgpu",
         }
     }
 }
@@ -188,12 +190,16 @@ impl Device {
         Self::with_options(DeviceOptions::default())
     }
 
+    /// The backend that the person who runs the program chose, if any.
+    fn wanted() -> Result<Option<BackendKind>> {
+        let Some(name) = std::env::var(Self::BACKEND).ok().filter(|name| !name.is_empty()) else { return Ok(None) };
+        let kind = BackendKind::ALL.into_iter().find(|kind| kind.name() == name.to_lowercase());
+        kind.map(Some).ok_or_else(|| Error::Invalid(format!("{} names no backend: {name}", Self::BACKEND)))
+    }
+
     /// As [`Device::new`], with options.
     pub fn with_options(options: DeviceOptions) -> Result<Self> {
-        let wanted = std::env::var(Self::BACKEND).ok().filter(|name| !name.is_empty());
-        if let Some(name) = wanted {
-            let kind = BackendKind::ALL.into_iter().find(|kind| kind.name() == name.to_lowercase());
-            let kind = kind.ok_or_else(|| Error::Invalid(format!("{} names no backend: {name}", Self::BACKEND)))?;
+        if let Some(kind) = Self::wanted()? {
             return Self::with_backend(kind, options);
         }
         let mut last = Error::Unavailable("no backend is part of this build".to_owned());
@@ -208,9 +214,45 @@ impl Device {
 
     /// Opens the first device of a backend.
     pub fn with_backend(kind: BackendKind, options: DeviceOptions) -> Result<Self> {
+        // (Only its own error tells whether the browser has no GPU, or the program cannot
+        // wait for one.)
+        #[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+        if kind == BackendKind::WebGPU {
+            return crate::system::Blocking::wait(Self::with_backend_async(kind, options));
+        }
         let first = Self::list_of(kind).into_iter().next();
         let first = first.ok_or_else(|| Error::Unavailable(format!("this machine has no device for {kind}")))?;
         Self::open(&first, options)
+    }
+
+    /// As [`Device::new`], for programs that cannot wait: a browser only gives a GPU
+    /// later. Elsewhere this is the same.
+    pub async fn new_async() -> Result<Self> {
+        Self::with_options_async(DeviceOptions::default()).await
+    }
+
+    /// As [`Device::new_async`], with options.
+    pub async fn with_options_async(options: DeviceOptions) -> Result<Self> {
+        if let Some(kind) = Self::wanted()? {
+            return Self::with_backend_async(kind, options).await;
+        }
+        let mut last = Error::Unavailable("no backend is part of this build".to_owned());
+        for kind in BackendKind::ALL {
+            match Self::with_backend_async(kind, options.clone()).await {
+                Ok(device) => return Ok(device),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    /// As [`Device::with_backend`], for programs that cannot wait.
+    pub async fn with_backend_async(kind: BackendKind, options: DeviceOptions) -> Result<Self> {
+        match kind {
+            #[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+            BackendKind::WebGPU => Ok(Self::from_backend(Box::new(crate::backend::webgpu::WebGPUBackend::open_async(options).await?))),
+            _ => Self::with_backend(kind, options),
+        }
     }
 
     /// The processor, which every machine has.
@@ -235,6 +277,8 @@ impl Device {
             BackendKind::CUDA => crate::backend::cuda::CUDABackend::list(),
             #[cfg(all(feature = "hip", any(target_os = "linux", windows), target_pointer_width = "64"))]
             BackendKind::HIP => crate::backend::hip::HIPBackend::list(),
+            #[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+            BackendKind::WebGPU => crate::backend::webgpu::WebGPUBackend::list(),
             #[allow(unreachable_patterns)]
             _ => Vec::new(),
         }
@@ -252,6 +296,8 @@ impl Device {
             BackendKind::CUDA => Box::new(crate::backend::cuda::CUDABackend::open(info, options)?),
             #[cfg(all(feature = "hip", any(target_os = "linux", windows), target_pointer_width = "64"))]
             BackendKind::HIP => Box::new(crate::backend::hip::HIPBackend::open(info, options)?),
+            #[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+            BackendKind::WebGPU => Box::new(crate::backend::webgpu::WebGPUBackend::open(info, options)?),
             #[allow(unreachable_patterns)]
             kind => return Err(Error::Unavailable(format!("{kind} is no part of this build"))),
         };
@@ -308,6 +354,12 @@ impl Device {
     /// Returns when all work of the device is done.
     pub fn wait(&self) -> Result<()> {
         self.backend().wait()
+    }
+
+    /// As [`Device::wait`], for programs that cannot wait: see
+    /// [`Buffer::read_async`].
+    pub async fn wait_async(&self) -> Result<()> {
+        self.backend().wait_async().await
     }
 
     /// The compiled kernel of a key, which `body` records if the device has none.

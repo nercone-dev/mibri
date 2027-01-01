@@ -3,7 +3,8 @@
 A library for running parallel work efficiently on the cores of CPUs and on GPUs.
 
 A kernel is a Rust function in your program. Mibri runs it once for each position of a grid, on
-all cores of the CPU or on a GPU through Metal, Vulkan, CUDA or HIP (ROCm).
+all cores of the CPU or on a GPU through Metal, Vulkan, CUDA, HIP (ROCm) or,
+in a browser, WebGPU.
 
 ```rust
 use mibri::prelude::*;
@@ -63,17 +64,19 @@ Mibri needs Rust 1.98 or newer.
 | Vulkan | Linux, Windows, Android, BSDs | A driver for Vulkan 1.2 or newer |
 | CUDA | Linux, Windows (64 bits) | NVIDIA's driver |
 | HIP | Linux, Windows (64 bits) | ROCm's HIP runtime |
+| WebGPU | Browsers, as WebAssembly | [A module in JavaScript](https://github.com/nercone-dev/mibri/blob/main/docs/web.md), which comes with Mibri |
 
 [docs/platforms.md](https://github.com/nercone-dev/mibri/blob/main/docs/platforms.md) lists the
 exact requirements, the hardware that was tested, and the differences between backends.
 
 ## Cargo features
 
-All features are on by default.
+All features but `webgpu` are on by default.
 
 | Feature | |
 |---|---|
 | `metal`, `vulkan`, `cuda`, `hip` | One backend each. The CPU is always there |
+| `webgpu` | The backend for browsers. A program for WebAssembly that has it only starts together with `mibri.js` |
 | `jit` | Compiling kernels for CPUs while the program runs |
 
 ## License

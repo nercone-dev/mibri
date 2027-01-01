@@ -10,6 +10,7 @@ is for people who use it.
 | [language.md](language.md) | The macros, the kernel language and the representation of kernels |
 | [engines.md](engines.md) | What a translator and a backend have to do |
 | [vulkan.md](vulkan.md) | The Vulkan backend: what it asks of a device, and why |
+| [webgpu.md](webgpu.md) | The WebGPU backend: browsers, waiting, and how floats stay exact there |
 | [rendering.md](rendering.md) | The renderer: its passes, and why it computes as it does |
 | [testing.md](testing.md) | The tests, and how to run them on every device |
 
@@ -27,7 +28,7 @@ ir::Loops           divides          loops, so that their middle needs no checks
 ir::Checks          lowers           checked accesses to comparisons
 ir::Tidy            removes          what is left unused
       |
-compile::*          translates       to Rust, machine code, steps, MSL, SPIR-V, PTX or C++
+compile::*          translates       to Rust, machine code, steps, MSL, SPIR-V, PTX, C++ or WGSL
       |
 backend::*          runs             on the threads of the host, or through a driver
 ```

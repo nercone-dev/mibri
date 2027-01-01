@@ -62,7 +62,8 @@ kernel, and a stable compiler is enough.
 
 Considered and not chosen: compiling Rust itself for GPUs (needs a compiler backend for each
 target, tied to one nightly), a shading language (kernels would not share types and constants with
-the program), and building on wgpu (no CPU backend, no CUDA or HIP).
+the program), and building on wgpu (no CPU backend, no CUDA or HIP). In browsers Mibri talks to WebGPU
+itself ([webgpu.md](webgpu.md)).
 
 ### Values are plain Rust values, and variables are merged
 

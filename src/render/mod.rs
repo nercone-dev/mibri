@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::kernel::{Expr, Grid, KernelType, UInt2, Vector4};
 use crate::support::Support;
+use crate::system::Blocking;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -192,6 +193,13 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
     /// An index that names no vertex gives a triangle that is not drawn. The
     /// pictures of the target must not be among the bindings.
     pub fn draw(&mut self, vertices: &Buffer<V>, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
+        Blocking::wait(self.draw_async(vertices, indices, bindings, target, state))
+    }
+
+    /// As [`Renderer::draw`], for programs that cannot wait: see
+    /// [`Buffer::read_async`]. (Only many triangles make the renderer ask the device
+    /// for something. [`Renderer::draw`] draws the others everywhere.)
+    pub async fn draw_async(&mut self, vertices: &Buffer<V>, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
         let corners = indices.map_or(vertices.len(), Buffer::len);
         if corners % 3 != 0 {
             let what = if indices.is_some() { "indices" } else { "vertices" };
@@ -210,18 +218,26 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
         let (corners, varyings) = (self.corners.slice(..vertices.len()), self.varyings.slice(..vertices.len()));
         let shade = (self.shade)(vertices, bindings, &corners, &varyings, UInt2::new(width, height));
         self.device.run(shade, vertices.count()?)?;
-        self.pass(0..triangles, vertices.len(), indices, bindings, target, state)
+        self.pass(0..triangles, vertices.len(), indices, bindings, target, state).await
     }
 
     /// Draws the first half of a range of triangles, and then the second one.
-    fn halves(&mut self, range: Range<u32>, vertices: usize, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
+    async fn halves(
+        &mut self,
+        range: Range<u32>,
+        vertices: usize,
+        indices: Option<&Buffer<u32>>,
+        bindings: &B,
+        target: &Target<P>,
+        state: &State,
+    ) -> Result<()> {
         let middle = range.start + (range.end - range.start) / 2;
-        self.pass(range.start..middle, vertices, indices, bindings, target, state)?;
-        self.pass(middle..range.end, vertices, indices, bindings, target, state)
+        self.pass(range.start..middle, vertices, indices, bindings, target, state).await?;
+        self.pass(middle..range.end, vertices, indices, bindings, target, state).await
     }
 
     /// Draws the triangles of a range, whose vertices were shaded.
-    fn pass(&mut self, range: Range<u32>, vertices: usize, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
+    async fn pass(&mut self, range: Range<u32>, vertices: usize, indices: Option<&Buffer<u32>>, bindings: &B, target: &Target<P>, state: &State) -> Result<()> {
         let [width, height] = target.color().size();
         let (columns, rows) = (width.div_ceil(self.tile), height.div_ceil(self.tile));
         let blocks = columns.div_ceil(Tile::BLOCK) as usize * rows.div_ceil(Tile::BLOCK) as usize;
@@ -231,7 +247,7 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
         // as it can. Kernels count no more than 32 bits hold.
         let most = count as u64 * (Tile::FEW as u64).max(blocks as u64);
         if most > u32::MAX as u64 && count > 1 {
-            return self.halves(range, vertices, indices, bindings, target, state);
+            return Box::pin(self.halves(range, vertices, indices, bindings, target, state)).await;
         }
         Self::grow(&mut self.triangles, count as usize)?;
         Self::grow(&mut self.counts, tiles + 1)?;
@@ -253,9 +269,9 @@ impl<V: KernelType, A: KernelType, B: Resource + 'static, P: Pixel> Renderer<V, 
         // Reading waits for the device, so it is left out where the lists have
         // room in any case.
         if most > self.lists.len() as u64 {
-            let entries = bins.slice(tiles..).read()?[0] as usize;
+            let entries = bins.slice(tiles..).read_async().await?[0] as usize;
             if entries > self.limit && count > 1 {
-                return self.halves(range, vertices, indices, bindings, target, state);
+                return Box::pin(self.halves(range, vertices, indices, bindings, target, state)).await;
             }
             Self::grow(&mut self.lists, entries)?;
         }

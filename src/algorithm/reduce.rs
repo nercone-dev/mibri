@@ -4,6 +4,7 @@ use crate::error::Result;
 use crate::ir::Digest;
 use crate::kernel;
 use crate::kernel::{Array, Expr, Grid, Number};
+use crate::system::Blocking;
 
 /// How two numbers become one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -104,6 +105,12 @@ impl Reduce {
 
     /// The numbers folded into one, or the [`Fold::identity`] if there are none.
     pub fn fold<S: Sequence>(values: &S, fold: Fold) -> Result<S::Item> {
+        Blocking::wait(Self::fold_async(values, fold))
+    }
+
+    /// As [`Reduce::fold`], for programs that cannot wait: see
+    /// [`crate::Buffer::read_async`].
+    pub async fn fold_async<S: Sequence>(values: &S, fold: Fold) -> Result<S::Item> {
         let device = values.device();
         let length = values.count()?;
         let mut count = length.div_ceil(Self::CHUNK);
@@ -122,7 +129,7 @@ impl Reduce {
         }
         let mut result = [fold.identity()];
         if count == 1 {
-            partial.read_into(&mut result)?;
+            partial.read_into_async(&mut result).await?;
         }
         Ok(result[0])
     }

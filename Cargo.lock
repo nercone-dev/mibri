@@ -539,6 +539,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mibri-web"
+version = "3.0.0"
+dependencies = [
+ "mibri",
+]
+
+[[package]]
 name = "mibri-window"
 version = "3.0.0"
 dependencies = [

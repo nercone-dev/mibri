@@ -98,6 +98,7 @@ run on:
 | `Profile::metal()` | Source for Metal |
 | `Profile::vulkan(float64, atomic64)` | SPIR-V |
 | `Profile::cuda()` | PTX |
+| `Profile::webgpu()` | WGSL |
 | `Profile::hip("gfx1201")` | Machine code for this architecture of AMD's GPUs, if the machine that builds has ROCm, and source for all others |
 
 `Profile::of(&device)` gives the profile of a device that is there (but for HIP, name the architecture).

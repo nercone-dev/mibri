@@ -77,7 +77,8 @@ shaders does not promise by itself.
 ## What a backend promises
 
 - **Order.** Work happens in the order in which it was asked for. `Memory::read` and `write`
-  return after everything that was started before, and `Backend::wait` after everything.
+  return after everything that was started before, and `Backend::wait` after everything. A backend whose
+  device cannot be waited for implements `read_async` and `wait_async` and lets `Blocking::wait` wait for them.
 - **Memory is zero** when it is allocated, and is at least as large as asked for.
 - **Buffers stay alive** as long as work uses them: `run` takes the `Arc`s of its arguments.
 - **Engines.** `DeviceOptions::engines` says what is allowed. With `precompiled`, look the kernel up

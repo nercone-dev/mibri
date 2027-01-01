@@ -675,7 +675,11 @@ impl Comparison {
                 wrong.lock().expect("no thread panics here").push(seed);
             }
         };
-        std::thread::scope(|scope| (0..Self::THREADS).for_each(|_| drop(scope.spawn(work))));
+        match cfg!(target_family = "wasm") {
+            // WebAssembly starts no threads.
+            true => work(),
+            false => std::thread::scope(|scope| (0..Self::THREADS).for_each(|_| drop(scope.spawn(work)))),
+        }
         let mut wrong = wrong.into_inner().expect("no thread panicked");
         wrong.sort_unstable();
         wrong

@@ -28,6 +28,9 @@ pub enum Window {
     Win32 { instance: *mut c_void, window: *mut c_void },
     /// An `ANativeWindow` of Android.
     Android { window: *mut c_void },
+    /// A canvas of a page, by the number that `canvas` of `mibri.js` gives for it. It gets
+    /// the size of each picture, and the page shows it as large as its style says.
+    Canvas { number: u32 },
     /// No window: frames are made and thrown away, for tests.
     Headless,
 }
@@ -52,7 +55,7 @@ pub struct Screen {
 
 /// Shows pictures in a window.
 ///
-/// The pictures may be of any device. Metal and Vulkan reach windows themselves;
+/// The pictures may be of any device. Metal, Vulkan and WebGPU reach windows themselves;
 /// pictures of the CPU, of CUDA and of HIP are copied to a device that does.
 #[derive(Debug)]
 pub struct Surface {
@@ -83,7 +86,7 @@ impl Surface {
             Err(Error::Unavailable(refusal)) => refusal,
             other => return other,
         };
-        let others = [BackendKind::Metal, BackendKind::Vulkan].into_iter().filter(|kind| *kind != device.info().backend);
+        let others = [BackendKind::Metal, BackendKind::Vulkan, BackendKind::WebGPU].into_iter().filter(|kind| *kind != device.info().backend);
         let mut others = others.filter_map(|kind| Device::with_backend(kind, DeviceOptions::default()).ok());
         others.find_map(|other| connect(other).ok()).ok_or(Error::Unavailable(refusal))
     }

@@ -19,7 +19,7 @@ println!("{}: {}", device.info().backend, device.info().name);
 ```
 
 The person who runs the program can choose the backend with the environment variable
-`MIBRI_BACKEND`, whose value is `metal`, `vulkan`, `cuda`, `hip` or `cpu`.
+`MIBRI_BACKEND`, whose value is `metal`, `vulkan`, `cuda`, `hip`, `webgpu` or `cpu`.
 
 To choose yourself, list the devices and open one:
 
@@ -45,7 +45,8 @@ A `Device` is a handle. Clones share the device, and threads can use it at the s
 
 `Device::run` starts a kernel and returns; on a GPU the work may still be running then. Everything
 that a device is asked for happens in the order in which it was asked. Whatever reads results
-(`Buffer::read`) waits for the work before it, and `Device::wait` waits for all of it.
+(`Buffer::read`) waits for the work before it, and `Device::wait` waits for all of it. Programs in a browser cannot
+wait, and use [functions that end with `_async`](web.md#waiting-for-a-gpu).
 
 ## Buffers
 

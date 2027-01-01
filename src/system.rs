@@ -3,6 +3,11 @@
 use crate::error::{Error, Result};
 use loader::Loader;
 use std::ffi::{CStr, CString, c_void};
+use std::pin::pin;
+use std::sync::Arc;
+#[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
 /// A library of a driver, which is loaded while the program runs: nothing links
 /// against one, so that a program also starts where it is missing.
@@ -168,5 +173,76 @@ impl Drop for Library {
         // SAFETY: opened once, and closed once. Whoever holds functions of the
         // library holds the library.
         unsafe { Loader::close(self.handle) };
+    }
+}
+
+/// Waiting for what happens elsewhere.
+#[derive(Debug)]
+pub struct Blocking;
+
+impl Blocking {
+    /// Runs a future to its end, and holds up the thread meanwhile.
+    ///
+    /// In a browser, this works inside of `run` of `mibri.js`, and is
+    /// [`Error::Unavailable`] elsewhere: a page cannot wait.
+    pub fn wait<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut future = pin!(future);
+        let sleeper = Sleeper::new();
+        let waker = Waker::from(sleeper.clone());
+        loop {
+            match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => sleeper.sleep()?,
+            }
+        }
+    }
+}
+
+/// A thread that waits until it is woken.
+#[cfg(not(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten"))))]
+struct Sleeper(std::thread::Thread);
+
+#[cfg(not(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten"))))]
+impl Sleeper {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(std::thread::current()))
+    }
+
+    fn sleep(&self) -> Result<()> {
+        std::thread::park();
+        Ok(())
+    }
+}
+
+#[cfg(not(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten"))))]
+impl Wake for Sleeper {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// A call of `run` of `mibri.js`, and whether it was woken since it slept.
+#[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+struct Sleeper(AtomicBool);
+
+#[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+impl Sleeper {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicBool::new(false)))
+    }
+
+    fn sleep(&self) -> Result<()> {
+        match self.0.swap(false, Ordering::Relaxed) {
+            true => Ok(()),
+            false => crate::backend::webgpu::Page::sleep(),
+        }
+    }
+}
+
+#[cfg(all(feature = "webgpu", target_arch = "wasm32", not(target_os = "emscripten")))]
+impl Wake for Sleeper {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+        crate::backend::webgpu::Page::rouse();
     }
 }

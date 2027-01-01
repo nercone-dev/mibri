@@ -20,6 +20,10 @@ pub struct Algorithms;
 #[doc = include_str!("../docs/rendering.md")]
 pub struct Rendering;
 
+/// `docs/web.md`
+#[doc = include_str!("../docs/web.md")]
+pub struct Web;
+
 /// What kernels refuse when they are compiled, as the documentation says.
 ///
 /// ```compile_fail

@@ -14,13 +14,19 @@ pub mod metal;
 pub mod stream;
 #[cfg(all(feature = "vulkan", any(windows, all(unix, not(target_vendor = "apple")))))]
 pub mod vulkan;
+#[cfg(feature = "webgpu")]
+pub mod webgpu;
 
 use crate::device::{DeviceInfo, Engine, Screen, Window};
 use crate::error::{Error, Result};
 use crate::ir::{Kernel, Target};
 use std::any::Any;
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
+
+/// Something that is done later, for those who do not hold up their thread for it.
+pub type Later<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// A device that is open.
 ///
@@ -51,6 +57,12 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Returns when all work is done.
     fn wait(&self) -> Result<()>;
+
+    /// As [`Backend::wait`], without holding up the thread where the device can. (Most
+    /// wait as soon as the future is asked for the first time.)
+    fn wait_async(&self) -> Later<'_, ()> {
+        Box::pin(async { self.wait() })
+    }
 
     /// Computes a product of matrices in the fastest way that the device has, with
     /// sums in any order. Gives `false`, and does nothing, if it has none that is
@@ -107,6 +119,11 @@ pub trait Memory: Send + Sync + 'static {
 
     /// Copies to the host, after the work that was started before.
     fn read(&self, offset: u64, data: &mut [u8]) -> Result<()>;
+
+    /// As [`Memory::read`], without holding up the thread where the device can.
+    fn read_async<'a>(&'a self, offset: u64, data: &'a mut [u8]) -> Later<'a, ()> {
+        Box::pin(async move { self.read(offset, data) })
+    }
 
     /// Copies from the host, after the work that was started before.
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;

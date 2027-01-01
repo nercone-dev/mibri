@@ -152,6 +152,31 @@ impl<T: KernelType> Buffer<T> {
         self.memory.read(self.offset, bytes)
     }
 
+    /// As [`Buffer::read`], for programs that cannot wait, as those in a browser: the
+    /// future ends when the device has done what was started before it was asked for
+    /// the first time.
+    ///
+    /// Only WebGPU works like this. With all other backends the thread is held up, as
+    /// by [`Buffer::read`].
+    pub async fn read_async(&self) -> Result<Vec<T>> {
+        // SAFETY: zeros are a value of every `KernelType`.
+        let mut elements = vec![unsafe { std::mem::zeroed::<T>() }; self.length];
+        self.read_into_async(&mut elements).await?;
+        Ok(elements)
+    }
+
+    /// As [`Buffer::read_into`], for programs that cannot wait.
+    ///
+    /// # Panics
+    ///
+    /// If the lengths differ.
+    pub async fn read_into_async(&self, elements: &mut [T]) -> Result<()> {
+        assert!(elements.len() == self.length, "{} elements are read into {}", self.length, elements.len());
+        // SAFETY: as in `read_into`.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(elements.as_mut_ptr().cast::<u8>(), size_of_val(elements)) };
+        self.memory.read_async(self.offset, bytes).await
+    }
+
     /// Copies a slice of the same length into the buffer, after the work that was
     /// started before.
     ///

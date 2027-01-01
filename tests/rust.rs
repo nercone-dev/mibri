@@ -408,6 +408,7 @@ fn array_of_a_block(out: &mut [u32]) {
 }
 
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "a panic ends a program for WebAssembly")]
 fn which_array_a_name_is_cannot_depend_on_the_kernel() {
     let message = "cannot depend on a value of the kernel";
     refuses(swapped_arrays, message);

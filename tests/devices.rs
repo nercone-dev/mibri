@@ -179,11 +179,14 @@ fn sum(inputs: &[Buffer<u32>], out: &Buffer<u32>) -> Invocation {
 #[test]
 fn a_kernel_takes_many_buffers() -> mibri::Result<()> {
     let device = Devices::tested();
-    let inputs = (0..15u32).map(|number| device.buffer_from(&[1 << number, 3 << number, 5 << number]));
+    // (Every browser binds eight buffers.)
+    let count = if device.info().backend == BackendKind::WebGPU { 7 } else { 15u32 };
+    let inputs = (0..count).map(|number| device.buffer_from(&[1 << number, 3 << number, 5 << number]));
     let inputs = inputs.collect::<mibri::Result<Vec<_>>>()?;
     let out = device.buffer::<u32>(3)?;
     device.run(sum(&inputs, &out), 3)?;
-    assert_eq!(out.read()?, [0x7fff, 3 * 0x7fff, 5 * 0x7fff]);
+    let all = (1 << count) - 1;
+    assert_eq!(out.read()?, [all, 3 * all, 5 * all]);
     Ok(())
 }
 
@@ -474,7 +477,13 @@ fn table(out: &mut [u32]) {
 fn every_invocation_has_arrays_of_its_own() -> mibri::Result<()> {
     let device = Devices::tested();
     let out = device.buffer::<u32>(3000)?;
-    device.run(table(&out), 3000)?;
+    let outcome = device.run(table(&out), 3000);
+    if device.info().backend == BackendKind::WebGPU {
+        // The array has 16 KiB, and WebGPU promises room for 8.
+        assert!(matches!(outcome, Err(Error::Invalid(_))), "{outcome:?}");
+        return Ok(());
+    }
+    outcome?;
     let expected: Vec<u32> = (1..=3000u32).map(|i| i.wrapping_mul(4095 * 4096 / 2)).collect();
     assert_eq!(out.read()?, expected);
     Ok(())
@@ -561,6 +570,7 @@ fn exchanges_hold_under_contention() -> mibri::Result<()> {
 }
 
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "WebAssembly starts no threads")]
 fn threads_share_a_device() -> mibri::Result<()> {
     let device = Devices::tested();
     let shared = device.buffer::<u32>(4)?;
@@ -595,6 +605,7 @@ fn count_up(counters: &mut [u32]) {
 }
 
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "WebAssembly starts no threads")]
 fn threads_make_and_drop_buffers_at_once() -> mibri::Result<()> {
     let device = Devices::tested();
     let work = |thread: u32| -> mibri::Result<()> {
@@ -680,7 +691,9 @@ impl Nest {
 #[test]
 fn conditions_hold_however_deep_they_are() -> mibri::Result<()> {
     let device = Devices::tested();
-    for depth in [1, 30, 79, 80, 81, 100, 120] {
+    // (WGSL goes 127 levels deep, and a condition is two in the browsers of today.)
+    let deepest = if device.info().backend == BackendKind::WebGPU { 30 } else { 120 };
+    for depth in [1, 30, 79, 80, 81, 100, 120].into_iter().filter(|depth| *depth <= deepest) {
         let out = device.buffer::<u32>(16)?;
         device.run(Nest::invocation(depth, &out), 16)?;
         let expected: Vec<u32> = (0..16).map(|i| if i == 7 { 7 } else { 0 }).collect();

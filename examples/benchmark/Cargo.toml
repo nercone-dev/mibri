@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# For programs in a browser.
+webgpu = ["mibri/webgpu"]
+
 [dependencies]
 mibri = { path = "../.." }
 

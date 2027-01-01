@@ -7,6 +7,7 @@
 | [precompiling.md](precompiling.md) | Compiling kernels together with your program |
 | [algorithms.md](algorithms.md) | Sums, scans, sorting, matrix products and more, ready to use |
 | [rendering.md](rendering.md) | Drawing triangles with shaders, and showing pictures in windows |
+| [web.md](web.md) | Programs in a browser: WebGPU, waiting, canvases, and WebAssembly on the processor |
 | [platforms.md](platforms.md) | What each backend needs, what was tested, and where devices differ |
 
 The API reference (`cargo doc --open`) lists every type and function.

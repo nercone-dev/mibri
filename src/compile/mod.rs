@@ -10,12 +10,15 @@ pub mod ptx;
 pub mod rust;
 #[cfg(feature = "vulkan")]
 pub mod spirv;
+#[cfg(feature = "webgpu")]
+pub mod wgsl;
 
 use crate::error::{Error, Result};
 use crate::ir::{Fingerprint, Kernel};
 
 /// What a kernel can be compiled to ahead of time.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum Format {
     /// A Rust function, for processors.
     Rust,
@@ -27,6 +30,8 @@ pub enum Format {
     PTX,
     /// C++ for AMD's GPUs, which HIP compiles.
     HIP,
+    /// Source in the WebGPU Shading Language.
+    WGSL,
 }
 
 impl Format {
@@ -38,6 +43,7 @@ impl Format {
             Self::SPIRV => "spirv",
             Self::PTX => "ptx",
             Self::HIP => "hip",
+            Self::WGSL => "wgsl",
         }
     }
 
@@ -67,6 +73,8 @@ impl Format {
             Self::PTX => Ok(ptx::Writer::write(kernel)?.into_bytes()),
             #[cfg(feature = "hip")]
             Self::HIP => Ok(c::Writer::hip(kernel)?.into_bytes()),
+            #[cfg(feature = "webgpu")]
+            Self::WGSL => Ok(wgsl::Writer::write(kernel)?.into_bytes()),
             #[allow(unreachable_patterns)]
             other => Err(Error::Unavailable(format!("this build writes no kernels as {}", other.name()))),
         }

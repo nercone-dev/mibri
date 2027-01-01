@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/mibri-macros", "tests/precompiled", "examples/benchmark", "examples/window"]
+members = [".", "crates/mibri-macros", "tests/precompiled", "examples/benchmark", "examples/window", "examples/web"]
 default-members = [".", "crates/mibri-macros"]
 
 [workspace.package]
@@ -36,6 +36,9 @@ vulkan = []
 cuda = []
 hip = []
 metal = []
+# Not on by default: a program for WebAssembly that has it only starts together with
+# `mibri.js`. Elsewhere it only translates kernels.
+webgpu = []
 
 [dependencies]
 # (Just this version: the macros write calls of `mibri::support`.)

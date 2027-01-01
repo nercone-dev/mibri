@@ -1,0 +1,18 @@
+[package]
+name = "mibri-web"
+description = "Shows a turning triangle in a page, with WebGPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# (For a page alone.)
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+mibri = { path = "../..", default-features = false, features = ["webgpu"] }
+
+[lints]
+workspace = true
