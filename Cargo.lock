@@ -515,32 +515,32 @@ dependencies = [
 
 [[package]]
 name = "mibri"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "mibri-macros",
 ]
 
 [[package]]
 name = "mibri-benchmark"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "mibri",
 ]
 
 [[package]]
 name = "mibri-macros"
-version = "2.0.0"
+version = "3.0.0"
 
 [[package]]
 name = "mibri-precompiled-tests"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "mibri",
 ]
 
 [[package]]
 name = "mibri-window"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "mibri",
  "raw-window-handle",

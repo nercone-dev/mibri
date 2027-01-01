@@ -4,7 +4,7 @@ members = [".", "crates/mibri-macros", "tests/precompiled", "examples/benchmark"
 default-members = [".", "crates/mibri-macros"]
 
 [workspace.package]
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -39,7 +39,7 @@ metal = []
 
 [dependencies]
 # (Just this version: the macros write calls of `mibri::support`.)
-mibri-macros = { path = "crates/mibri-macros", version = "=2.0.0" }
+mibri-macros = { path = "crates/mibri-macros", version = "=3.0.0" }
 
 [lints]
 workspace = true
